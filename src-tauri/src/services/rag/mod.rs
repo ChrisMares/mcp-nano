@@ -244,7 +244,7 @@ impl RagService {
             return Ok(results);
         }
 
-        let device = self.embedders.device_mode();
+        let device = self.embedders.reranker.device().label();
         let docs: Vec<&str> = results.iter().map(|r| r.document.as_str()).collect();
         let total_chars: usize = docs.iter().map(|d| d.len()).sum();
         let max_chars = docs.iter().map(|d| d.len()).max().unwrap_or(0);

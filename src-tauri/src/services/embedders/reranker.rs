@@ -119,21 +119,18 @@ impl Reranker {
                 run_start.elapsed().as_millis()
             );
 
-            let (out_shape, logits) = outputs["logits"].try_extract_tensor::<f32>()?;
-            let num_labels = if out_shape.len() >= 2 {
-                out_shape[1] as usize
-            } else {
-                1
-            }
-            .max(1);
-
-            for b in 0..batch {
-                let base = b * num_labels;
-                let score = if num_labels == 1 {
-                    logits[base]
-                } else {
-                    logits.get(base + 1).copied().unwrap_or(logits[base])
-                };
+            let (out_shape, logits) = outputs
+                .get("logits")
+                .context("missing logits output")?
+                .try_extract_tensor::<f32>()?;
+            let num_labels = match &out_shape[..] {
+                [n] | [n, 1] if *n == batch as i64 => 1,
+                [n, 2] if *n == batch as i64 => 2,
+                _ => anyhow::bail!("unexpected reranker logits shape {out_shape:?}"),
+            };
+            for row in logits.chunks_exact(num_labels) {
+                let score = row[num_labels - 1];
+                anyhow::ensure!(score.is_finite(), "non-finite reranker score");
                 scores.push(score);
             }
         }

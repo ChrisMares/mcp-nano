@@ -150,6 +150,26 @@ fn embedder_state_reports_selected_device() {
 
     let state = EmbedderState::load(&models_dir).expect("load embedder state");
     eprintln!("embedder device_mode={}", state.device_mode());
+    let statuses = state.model_statuses();
+    let forced_cpu =
+        std::env::var("MCP_NANO_DEVICE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cpu"));
+    for status in &statuses[1..] {
+        eprintln!(
+            "{}: {}, reason={:?}",
+            status.role, status.device, status.cpu_reason
+        );
+        assert_eq!(status.device == "CPU", status.cpu_reason.is_some());
+        if forced_cpu {
+            assert_eq!(status.device, "CPU");
+            assert!(status
+                .cpu_reason
+                .as_deref()
+                .unwrap()
+                .contains("MCP_NANO_DEVICE"));
+        }
+    }
+    assert_eq!(statuses[1].device, state.dense.device().label());
+    assert_eq!(statuses[2].device, state.reranker.device().label());
     assert!(
         state.device_mode().starts_with("CPU")
             || state.device_mode() == "CUDA (GPU)"
@@ -162,4 +182,27 @@ fn embedder_state_reports_selected_device() {
         .encode_query("GPU device selection test")
         .expect("encode query");
     assert_eq!(embedding.len(), state.dense.dim());
+    let docs = [
+        "Rust programming language",
+        "A recipe for chocolate cake with icing",
+    ];
+    let vectors = state.dense.encode_documents(&docs, 2).unwrap();
+    let scores = state.reranker.rerank("Rust programming", &docs, 2).unwrap();
+    assert_eq!(vectors.len(), docs.len());
+    assert_eq!(scores.len(), docs.len());
+    assert!(scores[0] > scores[1]);
+    if state.dense.device().is_gpu() {
+        let cpu = dense_ready().unwrap();
+        let reference = cpu.encode_documents(&docs, 2).unwrap();
+        for (actual, expected) in vectors.iter().zip(reference) {
+            assert!(cosine(actual, &expected) > 0.999);
+        }
+    }
+    if state.reranker.device().is_gpu() {
+        let cpu = reranker_ready().unwrap();
+        let reference = cpu.rerank("Rust programming", &docs, 2).unwrap();
+        for (actual, expected) in scores.iter().zip(reference) {
+            assert!((actual - expected).abs() < 0.1, "{actual} vs {expected}");
+        }
+    }
 }

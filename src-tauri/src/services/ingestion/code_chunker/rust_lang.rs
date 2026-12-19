@@ -13,7 +13,7 @@ use super::helpers::{
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, Parameter, RustFields};
 
 const FUNCTION_NODE_TYPES: &[&str] = &["function_item"];
-const TYPE_NODE_TYPES: &[&str] = &["struct_item", "enum_item", "trait_item"];
+const TYPE_NODE_TYPES: &[&str] = &["struct_item", "enum_item", "trait_item", "type_item"];
 
 pub fn extract_dependencies<'a>(root: Node<'a>, source: &[u8]) -> Vec<String> {
     collect_dependencies(root, |node, deps| {
@@ -51,7 +51,11 @@ fn extract_parameters<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> 
     let mut cursor = node.walk();
     for param in node.named_children(&mut cursor) {
         if param.kind() == "self_parameter" {
-            params.push(Parameter::new("self", node_text(&param, source).trim()));
+            let receiver = node_text(&param, source);
+            params.push(Parameter::new(
+                "self",
+                receiver.trim_end_matches("self").trim(),
+            ));
             continue;
         }
         if param.kind() == "parameter" {

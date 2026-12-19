@@ -132,16 +132,23 @@ fn parse_qualified_name_from_declarator<'a>(
     if text.is_empty() {
         return (None, None);
     }
+    let strip = |s: &str| -> String {
+        let mut t = s.trim();
+        while let Some(stripped) = t.strip_prefix(|c| c == '*' || c == '&') {
+            t = stripped.trim();
+        }
+        t.to_string()
+    };
     if !text.contains("::") {
-        return (Some(text.to_string()), None);
+        return (Some(strip(text)), None);
     }
     let parts: Vec<&str> = text.split("::").filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
         return (None, None);
     }
-    let last = parts.last().copied().map(|s| s.to_string());
+    let last = parts.last().copied().map(strip);
     let second_last = if parts.len() > 1 {
-        Some(parts[parts.len() - 2].to_string())
+        Some(strip(parts[parts.len() - 2]))
     } else {
         None
     };

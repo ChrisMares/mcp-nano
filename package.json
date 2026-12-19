@@ -1,7 +1,7 @@
 {
   "name": "mcp-nano",
   "private": true,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,7 +12,7 @@
     "tauri": "tauri",
     "tauri:dev:gpu": "tauri dev --features gpu",
     "tauri:build:windows": "tauri build --features directml",
-    "tauri:build:gpu": "tauri build --features gpu",
+    "tauri:build:gpu": "node src-tauri/scripts/build-gpu.mjs",
     "ensure:qdrant": "bash src-tauri/scripts/download-qdrant.sh",
     "download:qdrant": "bash src-tauri/scripts/download-qdrant.sh --force",
     "test": "vitest run",

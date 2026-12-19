@@ -13,6 +13,8 @@ pub(super) const TYPE_DECLARATION_TYPES: &[&str] = &[
     "interface_declaration",
     "type_alias_declaration",
     "enum_declaration",
+    // `namespace` declarations; inner members are still extracted individually.
+    "internal_module",
 ];
 
 pub use super::js::extract_dependencies;

@@ -150,11 +150,15 @@ impl DenseEmbedder {
             run_start.elapsed().as_millis()
         );
 
-        let (out_shape, hidden) = outputs["last_hidden_state"].try_extract_tensor::<f32>()?;
-        let hidden_dim = *out_shape.last().unwrap_or(&(self.dim as i64)) as usize;
-        if hidden_dim == 0 {
-            return Err(anyhow!("last_hidden_state has zero hidden dimension"));
-        }
+        let (out_shape, hidden) = outputs
+            .get("last_hidden_state")
+            .context("missing last_hidden_state output")?
+            .try_extract_tensor::<f32>()?;
+        let hidden_dim = self.dim;
+        anyhow::ensure!(
+            hidden_dim > 0 && out_shape[..] == [batch as i64, seq_len as i64, hidden_dim as i64],
+            "unexpected last_hidden_state shape {out_shape:?}"
+        );
 
         // Mask-aware mean pool over seq_len.
         let mut pooled = Vec::with_capacity(batch);
@@ -177,6 +181,10 @@ impl DenseEmbedder {
                     *v /= count;
                 }
             }
+            anyhow::ensure!(
+                acc.iter().all(|v| v.is_finite()),
+                "non-finite dense embedding"
+            );
             pooled.push(acc);
         }
         Ok(pooled)
@@ -275,27 +283,39 @@ pub(crate) fn build_session(model_path: &Path, device: InferenceDevice) -> Resul
 
     let mut builder = match device {
         InferenceDevice::Cuda => {
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             {
+                let mut cuda = ort::ep::CUDA::default();
+                if let Some(id) = gpu_device_id()? {
+                    cuda = cuda.with_device_id(id);
+                }
                 builder
-                    .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+                    .with_execution_providers([cuda.build().error_on_failure()])
                     .map_err(|e| anyhow!("registering CUDA execution provider: {e}"))?
             }
-            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
             {
                 let _ = builder;
                 return Err(anyhow!(
-                    "CUDA requested but this build does not include the ORT CUDA EP (Linux only)"
+                    "CUDA requested but this build does not include the ORT CUDA EP"
                 ));
             }
         }
         InferenceDevice::DirectMl => {
             #[cfg(all(feature = "directml", target_os = "windows"))]
             {
+                let mut dml = ort::ep::DirectML::default().with_performance_preference(
+                    ort::ep::directml::PerformancePreference::HighPerformance,
+                );
+                if let Some(id) = gpu_device_id()? {
+                    dml = dml.with_device_id(id);
+                }
                 builder
-                    .with_execution_providers([ort::ep::DirectML::default()
-                        .build()
-                        .error_on_failure()])
+                    .with_memory_pattern(false)
+                    .map_err(|e| anyhow!("disabling DirectML memory patterns: {e}"))?
+                    .with_parallel_execution(false)
+                    .map_err(|e| anyhow!("enabling sequential DirectML execution: {e}"))?
+                    .with_execution_providers([dml.build().error_on_failure()])
                     .map_err(|e| anyhow!("registering DirectML execution provider: {e}"))?
             }
             #[cfg(not(all(feature = "directml", target_os = "windows")))]
@@ -309,9 +329,69 @@ pub(crate) fn build_session(model_path: &Path, device: InferenceDevice) -> Resul
         InferenceDevice::Cpu => builder,
     };
 
-    builder
+    let profile = if device.is_gpu() {
+        let dir = tempfile::tempdir().context("creating ONNX probe directory")?;
+        builder = builder
+            .with_profiling(dir.path().join("probe"))
+            .map_err(|e| anyhow!("enabling ONNX probe profiling: {e}"))?;
+        Some(dir)
+    } else {
+        None
+    };
+    let mut session = builder
         .commit_from_file(model_path)
-        .map_err(|e| anyhow!("commit ONNX model {}: {e}", model_path.display()))
+        .map_err(|e| anyhow!("commit ONNX model {}: {e}", model_path.display()))?;
+    if let Some(_dir) = profile {
+        verify_gpu_assignment(&mut session, device)?;
+    }
+    Ok(session)
+}
+
+#[cfg(any(
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows")),
+    all(feature = "directml", target_os = "windows")
+))]
+fn gpu_device_id() -> Result<Option<i32>> {
+    std::env::var("MCP_NANO_GPU_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            v.trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|id| *id >= 0)
+                .context("MCP_NANO_GPU_ID must be a nonnegative adapter index")
+        })
+        .transpose()
+}
+
+fn verify_gpu_assignment(session: &mut Session, device: InferenceDevice) -> Result<()> {
+    use ort::ep::ExecutionProvider;
+    let expected = match device {
+        InferenceDevice::Cuda => ort::ep::CUDA::default().name(),
+        InferenceDevice::DirectMl => ort::ep::DirectML::default().name(),
+        InferenceDevice::Cpu => return Ok(()),
+    };
+    session.run(inputs! {
+        "input_ids" => Tensor::from_array(([1, 3], vec![101_i64, 100, 102]))?,
+        "attention_mask" => Tensor::from_array(([1, 3], vec![1_i64; 3]))?,
+        "token_type_ids" => Tensor::from_array(([1, 3], vec![0_i64; 3]))?,
+    })?;
+    let path = session.end_profiling()?;
+    let events: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+    let kernels = events
+        .iter()
+        .filter(|event| {
+            let args = &event["args"];
+            args["provider"] == expected
+                && !args["op_name"]
+                    .as_str()
+                    .is_some_and(|op| op.starts_with("Memcpy"))
+        })
+        .count();
+    anyhow::ensure!(kernels > 0, "ONNX ran no compute kernels on {expected}");
+    tracing::info!("ONNX probe ran {kernels} kernels on {expected}");
+    Ok(())
 }
 
 fn read_hidden_size(config_path: &Path) -> Option<usize> {

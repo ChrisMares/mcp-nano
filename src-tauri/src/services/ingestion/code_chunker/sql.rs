@@ -12,8 +12,7 @@ use regex::Regex;
 use tree_sitter::Node;
 
 use super::helpers::{
-    build_remainder_code, byte_slice_text, collect_dependencies, find_child_of_kind, new_chunk,
-    node_text,
+    build_remainder_code, byte_slice_text, collect_dependencies, new_chunk, node_text,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, SqlFields};
 
@@ -86,7 +85,7 @@ fn sql_object_re() -> &'static Regex {
 
 fn dollar_tag_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\$[A-Za-z_]*\$").expect("dollar tag regex must compile"))
+    RE.get_or_init(|| Regex::new(r"^\$(?:[A-Za-z_]\w*)?\$").expect("dollar tag regex must compile"))
 }
 
 pub fn extract_dependencies<'a>(root: Node<'a>, source: &[u8]) -> Vec<String> {
@@ -118,11 +117,59 @@ fn prev_named_sibling<'a>(node: &Node<'a>) -> Option<Node<'a>> {
 
 fn strip_brackets(name: &str) -> String {
     let trimmed = name.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('`') && trimmed.ends_with('`'))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
         trimmed[1..trimmed.len() - 1].to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+/// First table `object_reference` in pre-order: one whose parent is a
+/// `relation`/`from`/statement node, not a `field` (`u.username`) or
+/// `invocation` (`COUNT(...)`) — those reuse the kind for column prefixes.
+fn find_first_object_reference<'a>(node: &Node<'a>) -> Option<Node<'a>> {
+    if node.kind() == "object_reference" {
+        let parent_kind = node.parent().map(|p| p.kind());
+        if !matches!(parent_kind, Some("field") | Some("invocation")) {
+            return Some(*node);
+        }
+    }
+    for i in 0..node.child_count() as u32 {
+        if let Some(child) = node.child(i) {
+            if let Some(found) = find_first_object_reference(&child) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// `REFERENCES <name>` targets in `code`, de-duplicated in order — the
+/// per-statement counterpart of [`extract_dependencies`].
+fn infer_reference_deps(code: &str) -> Vec<String> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\bREFERENCES\s+([^\s(]+)").unwrap());
+    let mut deps = Vec::new();
+    let mut quoted = None;
+    for caps in re.captures_iter(code) {
+        if inside_spans(
+            caps.get(0).unwrap().start(),
+            quoted.get_or_insert_with(|| find_quoted_spans(code)),
+        ) {
+            continue;
+        }
+        let dep = caps[1]
+            .trim_end_matches([';', ',', ')'])
+            .replace(['[', ']', '`', '"'], "");
+        if !dep.is_empty() && !deps.contains(&dep) {
+            deps.push(dep);
+        }
+    }
+    deps
 }
 
 fn identifier_children<'a>(obj_ref: &Node<'a>) -> Vec<Node<'a>> {
@@ -248,9 +295,11 @@ fn extract_chunks_impl<'a>(
         if let Some(inner) = inner {
             let inner_kind = inner.kind();
             if STATEMENT_NODE_TYPES.contains(&inner_kind) {
-                let chunk = statement_chunk(node, &inner, source, file_path, deps, database_name);
+                let end = statement_end(node);
+                let chunk =
+                    statement_chunk(node, &inner, source, file_path, deps, database_name, end);
                 chunks.push((chunk, false));
-                spans.push((node.start_byte(), statement_end(node)));
+                spans.push((node.start_byte(), end));
                 return;
             }
         }
@@ -260,9 +309,15 @@ fn extract_chunks_impl<'a>(
     if node.kind() == "ERROR" {
         if let Some(parent) = node.parent() {
             if parent.kind() == "program" {
-                let chunk = inferred_chunk(node_text(node, source), file_path, deps, database_name);
+                let end = node.end_byte();
+                let chunk = inferred_chunk(
+                    byte_slice_text(source, node.start_byte(), end),
+                    file_path,
+                    deps,
+                    database_name,
+                );
                 chunks.push((chunk, true));
-                spans.push((node.start_byte(), node.end_byte()));
+                spans.push((node.start_byte(), end));
                 return;
             }
         }
@@ -290,23 +345,219 @@ fn statement_end<'a>(stmt_node: &Node<'a>) -> usize {
     }
 }
 
+pub(super) fn parse_script(
+    parser: &mut tree_sitter::Parser,
+    text: &str,
+    file_path: &str,
+    database_name: Option<&str>,
+) -> Vec<CodeChunk> {
+    static BATCH: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let batch = BATCH.get_or_init(|| Regex::new(r"(?im)^[ \t]*(GO|/)[ \t]*\r?$").unwrap());
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let quoted = find_quoted_spans(text);
+    for delimiter in batch.find_iter(text) {
+        if inside_spans(delimiter.start(), &quoted) {
+            continue;
+        }
+        let segment = text[start..delimiter.start()]
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .trim();
+        start = delimiter.end();
+        let kind = infer_statement_type(segment);
+        if matches!(
+            kind.strip_prefix("CREATE OR REPLACE ")
+                .or_else(|| kind.strip_prefix("CREATE ")),
+            Some("PROCEDURE" | "FUNCTION" | "TRIGGER" | "PACKAGE BODY" | "TYPE BODY")
+        ) || (kind == "CREATE VIEW" && delimiter.as_str().trim().eq_ignore_ascii_case("GO"))
+        {
+            chunks.push(inferred_chunk(
+                segment.to_string(),
+                file_path,
+                &[],
+                database_name,
+            ));
+        } else {
+            parse_segment(
+                parser,
+                segment,
+                file_path,
+                database_name,
+                &mut chunks,
+                delimiter.as_str().trim() == "/",
+            );
+        }
+    }
+    parse_segment(
+        parser,
+        &text[start..],
+        file_path,
+        database_name,
+        &mut chunks,
+        false,
+    );
+    merge_alter_table_chunks(chunks, file_path, &[], database_name)
+}
+
+fn parse_segment(
+    parser: &mut tree_sitter::Parser,
+    text: &str,
+    file_path: &str,
+    database_name: Option<&str>,
+    chunks: &mut Vec<CodeChunk>,
+    slash_terminated: bool,
+) {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?im)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|TRIGGER)\b|^(?:GRANT|REVOKE)\b")
+            .expect("routine create regex must compile")
+    });
+    let mut parse = |segment: &str, chunks: &mut Vec<CodeChunk>| {
+        if !segment.trim().is_empty() {
+            if let Some(tree) = parser.parse(segment, None) {
+                chunks.extend(extract_chunks(
+                    tree.root_node(),
+                    segment.as_bytes(),
+                    file_path,
+                    &[],
+                    database_name,
+                ));
+            }
+        }
+    };
+    let mut start = 0;
+    let mut pos = 0;
+    let quoted = find_quoted_spans(text);
+    while let Some(m) = re.find_at(text, pos) {
+        pos = m.end();
+        if inside_spans(m.start(), &quoted) {
+            continue;
+        }
+        let end = if slash_terminated && matches!(text.as_bytes()[m.start()], b'C' | b'c') {
+            Some(text.len())
+        } else {
+            routine_end(text, pos, &quoted)
+        };
+        if let Some(end) = end {
+            parse(&text[start..m.start()], chunks);
+            pos = end;
+            chunks.push(inferred_chunk(
+                text[m.start()..pos].to_string(),
+                file_path,
+                &[],
+                database_name,
+            ));
+            start = pos;
+        }
+    }
+    parse(&text[start..], chunks);
+}
+
+fn routine_end(text: &str, start: usize, quoted: &[(usize, usize)]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0;
+    let mut quoted_body = false;
+    let mut quotes = quoted[quoted.partition_point(|&(_, end)| end <= start)..]
+        .iter()
+        .peekable();
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(&&(begin, end)) = quotes.peek() {
+            if i == begin {
+                quoted_body |= bytes[i] == b'$';
+                i = end;
+                quotes.next();
+                continue;
+            }
+        }
+        match bytes[i] {
+            b';' if depth == 0 => return Some(i + 1),
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let word_start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &text[word_start..i];
+                if depth == 0 && word.eq_ignore_ascii_case("CREATE") {
+                    return None;
+                }
+                if word.eq_ignore_ascii_case("BEGIN") {
+                    if !matches!(
+                        next_word(bytes, i).as_deref(),
+                        Some("TRAN") | Some("TRANSACTION")
+                    ) {
+                        depth += 1;
+                    }
+                } else if word.eq_ignore_ascii_case("CASE") && depth > 0 {
+                    depth += 1;
+                } else if word.eq_ignore_ascii_case("END") && depth > 0 {
+                    let next = next_word(bytes, i);
+                    if !matches!(next.as_deref(), Some("IF" | "LOOP" | "WHILE" | "REPEAT")) {
+                        depth -= 1;
+                        if next.as_deref() == Some("CASE") {
+                            i = text.len() - text[i..].trim_start().len() + 4;
+                        }
+                        if depth == 0 {
+                            let tail = text[i..].trim_start();
+                            let end = text.len() - tail.len();
+                            return Some(if tail.starts_with(';') {
+                                end + 1
+                            } else if tail.starts_with("$$") || tail.starts_with("//") {
+                                end + 2
+                            } else {
+                                i
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => i += 1,
+        }
+    }
+    quoted_body.then_some(text.trim_end().len())
+}
+
+/// Next word after byte `i` (skipping whitespace), uppercased, if any.
+fn next_word(bytes: &[u8], mut i: usize) -> Option<String> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        let s = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return Some(String::from_utf8_lossy(&bytes[s..i]).to_uppercase());
+    }
+    None
+}
+
 fn statement_chunk<'a>(
     stmt_node: &Node<'a>,
     inner_node: &Node<'a>,
     source: &[u8],
     file_path: &str,
-    deps: &[String],
+    _deps: &[String],
     database_name: Option<&str>,
+    end: usize,
 ) -> CodeChunk {
-    let code = byte_slice_text(source, stmt_node.start_byte(), statement_end(stmt_node));
+    let code = byte_slice_text(source, stmt_node.start_byte(), end);
 
     let mut schema_name: Option<String> = None;
     let mut object_name: Option<String> = None;
-    if let Some(obj_ref) = find_child_of_kind(inner_node, "object_reference") {
+    // Search the whole `statement`: `from` (and its `relation`) is a sibling
+    // of `select`/`delete` under `statement`, not a child of the inner node.
+    if let Some(obj_ref) = find_first_object_reference(stmt_node) {
         let (s, n) = extract_schema_and_name(&obj_ref, source);
         schema_name = s;
         object_name = n;
     }
+
+    // Per-statement dependencies (REFERENCES targets in this statement only),
+    // not the file-wide set.
+    let stmt_deps = extract_dependencies(*inner_node, source);
 
     let identifier = object_name
         .clone()
@@ -317,7 +568,7 @@ fn statement_chunk<'a>(
         schema_name,
         database_name: database_name.map(str::to_string),
     };
-    sql_chunk(file_path, &identifier, code, deps, fields)
+    sql_chunk(file_path, &identifier, code, &stmt_deps, fields)
 }
 
 fn sql_chunk(
@@ -341,10 +592,11 @@ fn sql_chunk(
 fn inferred_chunk(
     code: String,
     file_path: &str,
-    deps: &[String],
+    _deps: &[String],
     database_name: Option<&str>,
 ) -> CodeChunk {
     let (schema_name, object_name) = infer_schema_and_object_name(&code);
+    let stmt_deps = infer_reference_deps(&code);
     let identifier = object_name.clone().unwrap_or_else(|| "unknown".to_string());
     let fields = SqlFields {
         statement_type: Some(infer_statement_type(&code)),
@@ -352,7 +604,7 @@ fn inferred_chunk(
         schema_name,
         database_name: database_name.map(str::to_string),
     };
-    sql_chunk(file_path, &identifier, code, deps, fields)
+    sql_chunk(file_path, &identifier, code, &stmt_deps, fields)
 }
 
 fn regex_split_sql_text(
@@ -365,7 +617,7 @@ fn regex_split_sql_text(
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let dollar_spans = find_dollar_quoted_spans(trimmed);
+    let dollar_spans = find_quoted_spans(trimmed);
     let re = sql_object_re();
     // `find_iter` isn't enough because the position of interest is the
     // *DDL keyword* (capture group 2), not the start of the overall match
@@ -410,41 +662,60 @@ fn regex_split_sql_text(
     chunks
 }
 
-fn find_dollar_quoted_spans(text: &str) -> Vec<(usize, usize)> {
+fn find_quoted_spans(text: &str) -> Vec<(usize, usize)> {
     let re = dollar_tag_re();
     let mut spans = Vec::new();
-    // Index-based iteration over byte positions, but `text` ASCII by use-case.
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        // Skip single-quoted strings so `$$` inside is ignored.
-        if bytes[i] == b'\'' {
+        if bytes[i..].starts_with(b"--") || bytes[i..].starts_with(b"/*") {
+            let marker = if bytes[i] == b'-' { "\n" } else { "*/" };
+            let end = text[i + 2..]
+                .find(marker)
+                .map_or(bytes.len(), |n| i + 2 + n + marker.len());
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let start = i;
+            let quote = bytes[i];
             i += 1;
             while i < bytes.len() {
-                if bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                if bytes[i] == quote && bytes.get(i + 1) == Some(&quote) {
                     i += 2;
                     continue;
                 }
-                if bytes[i] == b'\'' {
+                if bytes[i] == quote {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
+            spans.push((start, i));
             continue;
         }
         if bytes[i] == b'$' {
-            // Need to match the dollar-tag regex starting at byte i.
-            if let Some(m) = re.find_at(text, i) {
-                if m.start() == i {
-                    let tag = m.as_str();
-                    let body_start = i + tag.len();
-                    if let Some(close) = text[tag.len() + i..].find(tag) {
-                        let close_byte = body_start + close;
-                        spans.push((body_start, close_byte));
-                        i = close_byte + tag.len();
-                        continue;
-                    }
+            if let Some(m) = re.find(&text[i..]) {
+                let tag = m.as_str();
+                // `DELIMITER $$` is a client directive, not a quoted body.
+                if text[..i]
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("DELIMITER"))
+                    || bytes[..i].last().is_some_and(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b';')
+                    })
+                {
+                    i += tag.len();
+                    continue;
+                }
+                let body_start = i + tag.len();
+                if let Some(close) = text[tag.len() + i..].find(tag) {
+                    let close_byte = body_start + close;
+                    i = close_byte + tag.len();
+                    spans.push((body_start - tag.len(), i));
+                    continue;
                 }
             }
         }
@@ -454,13 +725,15 @@ fn find_dollar_quoted_spans(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn inside_spans(pos: usize, spans: &[(usize, usize)]) -> bool {
-    spans.iter().any(|(s, e)| *s <= pos && pos < *e)
+    spans
+        .get(spans.partition_point(|&(_, end)| end <= pos))
+        .is_some_and(|&(start, _)| start <= pos)
 }
 
 fn merge_alter_table_chunks(
     chunks: Vec<CodeChunk>,
     file_path: &str,
-    deps: &[String],
+    _deps: &[String],
     database_name: Option<&str>,
 ) -> Vec<CodeChunk> {
     let mut result: Vec<CodeChunk> = Vec::new();
@@ -497,7 +770,9 @@ fn merge_alter_table_chunks(
             schema_name,
             database_name: database_name.map(str::to_string),
         };
-        result.push(sql_chunk(file_path, &key, codes.join("\n\n"), deps, fields));
+        let joined = codes.join("\n\n");
+        let merged_deps = infer_reference_deps(&joined);
+        result.push(sql_chunk(file_path, &key, joined, &merged_deps, fields));
     }
     result
 }
@@ -678,7 +953,7 @@ fn infer_schema_and_object_name(code: &str) -> (Option<String>, Option<String>) 
 }
 
 fn parse_qualified_name(raw: &str) -> (Option<String>, Option<String>) {
-    let clean = raw.replace(['[', ']'], "");
+    let clean = raw.replace(['[', ']', '`', '"'], "");
     let parts: Vec<&str> = clean.split('.').collect();
     if parts.len() >= 2 {
         (

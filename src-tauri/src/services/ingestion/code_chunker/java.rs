@@ -18,6 +18,8 @@ const TYPE_NODE_TYPES: &[&str] = &[
     "class_declaration",
     "interface_declaration",
     "enum_declaration",
+    "record_declaration",
+    "annotation_type_declaration",
 ];
 
 pub fn extract_dependencies<'a>(root: Node<'a>, source: &[u8]) -> Vec<String> {
@@ -133,6 +135,12 @@ fn extract_impl<'a>(
     if TYPE_NODE_TYPES.contains(&node.kind()) {
         let fields = JavaFields {
             class_name: field_text(node, "name", source),
+            // Record components are the record's `parameters` field.
+            parameters: if node.kind() == "record_declaration" {
+                extract_parameters(node.child_by_field_name("parameters").as_ref(), source)
+            } else {
+                Vec::new()
+            },
             namespace: namespace.map(str::to_string),
             ..Default::default()
         };

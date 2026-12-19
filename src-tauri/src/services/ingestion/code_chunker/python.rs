@@ -264,6 +264,7 @@ fn extract_parameters<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> 
     };
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
+        .filter(|c| !c.is_extra())
         .map(|c| {
             Parameter::new(
                 parameter_name(&c, source),

@@ -59,6 +59,24 @@ GPU Mode:
 npm run tauri:dev:gpu
 ```
 
+The default development build uses CPU. Linux releases offer CPU, CUDA 12
+and CUDA 13 installers. The Windows installer enables DirectML.
+GPU development builds try CUDA on Linux and
+CUDA followed by DirectML on Windows. Each model runs a startup probe and
+falls back independently. Settings shows the selected provider and any CPU
+fallback reason for each model. The header reports the dense embedder.
+
+| Variable | When | Values |
+| --- | --- | --- |
+| `MCP_NANO_DEVICE` | App startup | `auto` (default), `cpu`, `cuda`, `directml`. Explicit GPU choices fall back to CPU if unavailable. |
+| `MCP_NANO_GPU_ID` | App startup | Optional zero-based adapter index. CUDA uses the order after `CUDA_VISIBLE_DEVICES` filtering. DirectML uses DXGI adapter order and prefers high performance when unset. |
+| `ORT_CUDA_VERSION` | Build | `12` or `13`. Leave unset for toolkit detection; ONNX Runtime defaults to 12 if detection fails. |
+
+CUDA requires the matching major version of the runtime libraries and cuDNN 9.
+For example, `ORT_CUDA_VERSION=13 npm run tauri:dev:gpu` selects CUDA 13 on
+Linux. Changing this variable after building cannot change the provider binary.
+BM25, tokenization and pooling use CPU even with GPU inference enabled.
+
 ## Build
 
 ### Prerequisites (one-time)

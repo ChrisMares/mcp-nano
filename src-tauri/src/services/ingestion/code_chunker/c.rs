@@ -169,12 +169,39 @@ fn extract_param_type_from_text(param_text: &str, name: Option<&str>) -> String 
     param_text.to_string()
 }
 
+fn declarator_pointer_suffix<'a>(node: &Node<'a>, source: &[u8]) -> String {
+    let mut suffix = String::new();
+    let mut current = Some(*node);
+    while let Some(n) = current {
+        match n.kind() {
+            "pointer_declarator" => {
+                suffix.push('*');
+                current = n.child_by_field_name("declarator");
+            }
+            "reference_declarator" => {
+                suffix.push_str(if source[n.start_byte()..n.end_byte()].starts_with(b"&&") {
+                    "&&"
+                } else {
+                    "&"
+                });
+                current = n.named_child(0);
+            }
+            _ => break,
+        }
+    }
+    suffix
+}
+
 pub(super) fn extract_return_type<'a>(node: &Node<'a>, source: &[u8]) -> Option<String> {
+    let suffix = node
+        .child_by_field_name("declarator")
+        .map(|d| declarator_pointer_suffix(&d, source))
+        .unwrap_or_default();
     if let Some(tn) = node.child_by_field_name("type") {
-        return Some(node_text(&tn, source));
+        return Some(format!("{}{}", node_text(&tn, source), suffix));
     }
     if let Some(specs) = node.child_by_field_name("declaration_specifiers") {
-        return Some(node_text(&specs, source));
+        return Some(format!("{}{}", node_text(&specs, source), suffix));
     }
     let declarator = node.child_by_field_name("declarator");
     let mut cursor = node.walk();
@@ -191,7 +218,7 @@ pub(super) fn extract_return_type<'a>(node: &Node<'a>, source: &[u8]) -> Option<
                 | "enum_specifier"
                 | "union_specifier"
         ) {
-            return Some(node_text(&child, source));
+            return Some(format!("{}{}", node_text(&child, source), suffix));
         }
     }
     None

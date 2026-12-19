@@ -176,16 +176,28 @@ Cargo features in `src-tauri/Cargo.toml`:
 
 | Feature | OS | Runtime requirement |
 | --- | --- | --- |
-| `cuda` | Linux | CUDA ≥ 12.8 + cuDNN ≥ 9 on the **user** machine |
+| `cuda` | Linux or Windows x64 | Matching CUDA 12 or 13 runtime libraries and cuDNN 9 |
 | `directml` | Windows | DirectML / recent GPU drivers (no CUDA toolkit) |
-| `gpu` | both | Enables both EPs; runtime picks per OS, falls back to CPU |
+| `gpu` | both | CUDA on Linux; CUDA then DirectML on Windows; CPU fallback per model |
 
 ```bash
 # Convenience script
 npm run tauri:build:gpu
-# equivalent:
-npm run tauri -- build --features gpu
+# Pick a specific ONNX Runtime CUDA build on Linux
+ORT_CUDA_VERSION=13 npm run tauri:build:gpu
 ```
+
+The packaging script selects DirectML for Windows and includes ONNX Runtime's
+shared and CUDA provider libraries beside the executable for Linux x64.
+The release workflow also builds a CPU-only Linux variant. CUDA 12 and 13 use
+different provider binaries; build each variant separately. For a manual
+Windows CUDA build, distribute the corresponding `onnxruntime_providers_cuda.dll`
+and `onnxruntime_providers_shared.dll` beside the executable.
+
+At startup `MCP_NANO_DEVICE=auto` tries the compiled providers in order. Set
+`cuda` or `directml` to try only that GPU provider before CPU, and optionally
+set `MCP_NANO_GPU_ID` to a zero-based adapter index. Settings reports the
+provider for each model. Only the synthetic startup probe is profiled.
 
 Force CPU at runtime even on a GPU build:
 
@@ -193,6 +205,20 @@ Force CPU at runtime even on a GPU build:
 export MCP_NANO_DEVICE=cpu   # Linux
 set MCP_NANO_DEVICE=cpu      # Windows cmd
 ```
+
+### GitHub releases
+
+Pull requests to `main` and pushes to `main` run checks for Linux CPU,
+Linux CUDA 12, Linux CUDA 13 and Windows DirectML. To publish a new stable
+release, update the version in `package.json`, `src-tauri/Cargo.toml` and
+`src-tauri/tauri.conf.json` together, including the corresponding lockfiles.
+The version must be higher than every existing stable `vX.Y.Z` tag.
+
+On `main`, a push or manual run with a new version builds three Linux
+formats per variant (`.deb`, `.rpm`, `.AppImage`) and two Windows formats
+(`.msi`, `.exe`). One publish job checks all 11 assets and creates the release
+at the tested commit. Existing versions only run checks. Hosted runners can
+exercise CPU fallback; confirming GPU execution requires compatible hardware.
 
 ### Output artifacts
 
@@ -387,7 +413,7 @@ Nothing binds on public interfaces; Qdrant and MCP are localhost-only.
 
 **GPU (optional):**
 
-- Linux CUDA build: user must have compatible NVIDIA driver + CUDA 12.8+ and cuDNN 9+ libraries on `LD_LIBRARY_PATH` / system paths.
+- Linux CUDA build: user must have a compatible NVIDIA driver, matching CUDA 12 or 13 libraries and cuDNN 9 on `LD_LIBRARY_PATH` / system paths.
 - Windows DirectML build: current GPU drivers are enough; falls back to CPU automatically on failure.
 
 ---

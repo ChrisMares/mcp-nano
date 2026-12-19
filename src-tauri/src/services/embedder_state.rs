@@ -19,54 +19,41 @@ pub struct EmbedderState {
     pub bm25: Bm25Embedder,
     device_mode: String,
     cpu_reason: Option<String>,
+    reranker_cpu_reason: Option<String>,
 }
 
 impl EmbedderState {
     /// Load all three embedders from `resources/models/{arctic-embed-xs,minilm-l6-v2}`.
     pub fn load(models_dir: &Path) -> Result<Self> {
-        let (device, device_mode, cpu_reason) = Self::embedding_device();
-
-        let (dense, reranker, device_mode, cpu_reason) = match Self::load_models(models_dir, device)
-        {
-            Ok((dense, reranker)) if device.is_gpu() => {
-                if let Err(error) = dense.encode_query("GPU capability check") {
-                    tracing::warn!(
-                        "{} embedding cannot run this model; using CPU: {error}",
-                        device.label()
-                    );
-                    let (dense, reranker) = Self::load_models(models_dir, InferenceDevice::Cpu)?;
-                    (
-                        dense,
-                        reranker,
-                        device.fallback_label().to_string(),
-                        Some(format!(
-                            "{} capability check failed: {error}",
-                            device.label()
-                        )),
-                    )
-                } else {
-                    (dense, reranker, device_mode, cpu_reason)
-                }
-            }
-            Ok((dense, reranker)) => (dense, reranker, device_mode, cpu_reason),
-            Err(error) if device.is_gpu() => {
-                tracing::warn!(
-                    "{} embedding unavailable; using CPU: {error:#}",
-                    device.label()
+        let preference = std::env::var("MCP_NANO_DEVICE").unwrap_or_default();
+        let (devices, reason) = Self::embedding_devices(&preference);
+        let (dense, cpu_reason) =
+            Self::load_model("dense embedder", &devices, reason.clone(), |target| {
+                let model =
+                    DenseEmbedder::load_with_device(&models_dir.join("arctic-embed-xs"), target)?;
+                let vector = model.encode_query("Embedding capability check")?;
+                anyhow::ensure!(
+                    vector.iter().any(|v| *v != 0.0),
+                    "empty or all-zero embedding"
                 );
-                let (dense, reranker) = Self::load_models(models_dir, InferenceDevice::Cpu)?;
-                (
-                    dense,
-                    reranker,
-                    device.fallback_label().to_string(),
-                    Some(format!(
-                        "{} initialization failed: {error:#}",
-                        device.label()
-                    )),
-                )
-            }
-            Err(error) => return Err(error),
-        };
+                Ok(model)
+            })?;
+        let (reranker, reranker_cpu_reason) =
+            Self::load_model("reranker", &devices, reason, |target| {
+                let model = Reranker::load_with_device(&models_dir.join("minilm-l6-v2"), target)?;
+                let scores = model.rerank("capability check", &["test document"], 1)?;
+                anyhow::ensure!(scores.len() == 1, "missing reranker result");
+                Ok(model)
+            })?;
+        let device_mode = match devices.first() {
+            Some(device) if !dense.device().is_gpu() => device.fallback_label(),
+            _ => dense.device().label(),
+        }
+        .to_string();
+        info!(
+            "Inference ready: dense={device_mode}, reranker={}",
+            reranker.device().label()
+        );
 
         Ok(Self {
             dense,
@@ -74,18 +61,55 @@ impl EmbedderState {
             bm25: Bm25Embedder::new(),
             device_mode,
             cpu_reason,
+            reranker_cpu_reason,
         })
     }
 
-    fn load_models(
-        models_dir: &Path,
-        device: InferenceDevice,
-    ) -> Result<(DenseEmbedder, Reranker)> {
-        let dense = DenseEmbedder::load_with_device(&models_dir.join("arctic-embed-xs"), device)
-            .context("loading dense embedder")?;
-        let reranker = Reranker::load_with_device(&models_dir.join("minilm-l6-v2"), device)
-            .context("loading reranker")?;
-        Ok((dense, reranker))
+    fn load_model<T>(
+        role: &str,
+        devices: &[InferenceDevice],
+        reason: Option<String>,
+        load: impl Fn(InferenceDevice) -> Result<T>,
+    ) -> Result<(T, Option<String>)> {
+        let mut failures = Vec::new();
+        for &device in devices {
+            info!("Trying {role} on {}", device.label());
+            match load(device) {
+                Ok(model) => return Ok((model, None)),
+                Err(error) => {
+                    tracing::warn!("{} {role} failed: {error:#}", device.label());
+                    let cause = error.root_cause().to_string();
+                    let summary = if let Some((_, detail)) = cause.split_once("CUDA failure ") {
+                        format!(
+                            "CUDA failure {}",
+                            detail.split(';').next().unwrap_or("").trim()
+                        )
+                    } else if cause.contains("libonnxruntime_providers_cuda")
+                        || cause.contains("onnxruntime_providers_cuda.dll")
+                    {
+                        "Check the CUDA provider, matching CUDA runtime and cuDNN libraries.".into()
+                    } else if cause.len() > 240 {
+                        "Initialization or inference failed. See the application log for details."
+                            .into()
+                    } else {
+                        cause
+                    };
+                    failures.push(format!("{} {role}: {summary}", device.label()));
+                }
+            }
+        }
+        let reason = if failures.is_empty() {
+            reason
+        } else {
+            Some(failures.join("; "))
+        };
+        let model = load(InferenceDevice::Cpu).with_context(|| {
+            format!(
+                "loading {role} on CPU after: {}",
+                reason.as_deref().unwrap_or("CPU selection")
+            )
+        })?;
+        Ok((model, reason))
     }
 
     pub fn device_mode(&self) -> &str {
@@ -110,56 +134,33 @@ impl EmbedderState {
                 role: "Reranking".to_string(),
                 model: "MS MARCO MiniLM L6 v2".to_string(),
                 device: self.reranker.device().label().to_string(),
-                cpu_reason: self.cpu_reason.clone(),
+                cpu_reason: self.reranker_cpu_reason.clone(),
             },
         ]
     }
 
-    fn embedding_device() -> (InferenceDevice, String, Option<String>) {
-        if std::env::var("MCP_NANO_DEVICE")
-            .ok()
-            .is_some_and(|value| value.eq_ignore_ascii_case("cpu"))
-        {
-            info!("Embedding device: CPU (requested by MCP_NANO_DEVICE)");
-            return (
-                InferenceDevice::Cpu,
-                InferenceDevice::Cpu.label().to_string(),
-                Some("CPU was requested by MCP_NANO_DEVICE.".to_string()),
-            );
-        }
-
-        #[cfg(all(feature = "directml", target_os = "windows"))]
-        {
-            info!("Embedding device: DirectML (GPU)");
-            (
-                InferenceDevice::DirectMl,
-                InferenceDevice::DirectMl.label().to_string(),
-                None,
-            )
-        }
-
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        {
-            info!("Embedding device: CUDA (GPU 0)");
-            (
+    fn embedding_devices(preference: &str) -> (Vec<InferenceDevice>, Option<String>) {
+        let devices = match preference.trim().to_ascii_lowercase().as_str() {
+            "cpu" => return (vec![], Some("CPU was requested by MCP_NANO_DEVICE.".into())),
+            "cuda" => vec![InferenceDevice::Cuda],
+            "directml" => vec![InferenceDevice::DirectMl],
+            "" | "auto" | "gpu" => vec![
+                #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
                 InferenceDevice::Cuda,
-                InferenceDevice::Cuda.label().to_string(),
-                None,
-            )
+                #[cfg(all(feature = "directml", target_os = "windows"))]
+                InferenceDevice::DirectMl,
+            ],
+            _ => {
+                return (
+                    vec![],
+                    Some("Invalid MCP_NANO_DEVICE. Use auto, cpu, cuda or directml.".into()),
+                )
+            }
+        };
+        if devices.is_empty() {
+            return (devices, Some("This build does not include a GPU execution provider for this operating system.".into()));
         }
-
-        #[cfg(not(any(
-            all(feature = "directml", target_os = "windows"),
-            all(feature = "cuda", target_os = "linux"),
-        )))]
-        {
-            info!("Embedding device: CPU (no GPU EP enabled for this OS/build)");
-            (
-                InferenceDevice::Cpu,
-                InferenceDevice::Cpu.label().to_string(),
-                Some("This build does not include a GPU execution provider for this operating system.".to_string()),
-            )
-        }
+        (devices, None)
     }
 
     /// Resolve the models directory from the app environment.
@@ -176,5 +177,64 @@ impl EmbedderState {
                 .map(|d| d.join("models"))
                 .map_err(|e| format!("failed to resolve resource dir: {e}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_failure_only_retries_the_affected_model() {
+        for gpu in [InferenceDevice::Cuda, InferenceDevice::DirectMl] {
+            let (dense, reason) = EmbedderState::load_model("dense", &[gpu], None, Ok).unwrap();
+            assert_eq!(dense, gpu);
+            assert_eq!(reason, None);
+            let (reranker, reason) =
+                EmbedderState::load_model("reranker", &[gpu], None, |device| {
+                    anyhow::ensure!(!device.is_gpu(), "probe failed");
+                    Ok(device)
+                })
+                .unwrap();
+            assert_eq!(reranker, InferenceDevice::Cpu);
+            assert!(reason.unwrap().contains("probe failed"));
+        }
+    }
+
+    #[test]
+    fn failed_cpu_retry_reports_both_errors() {
+        let error =
+            EmbedderState::load_model::<()>("dense", &[InferenceDevice::Cuda], None, |device| {
+                anyhow::bail!("{} failed", device.label())
+            })
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("CUDA (GPU) failed"));
+        assert!(message.contains("CPU failed"));
+    }
+
+    #[test]
+    fn device_preference_and_provider_order() {
+        assert!(EmbedderState::embedding_devices(" CPU ").0.is_empty());
+        assert_eq!(
+            EmbedderState::embedding_devices("CUDA").0,
+            [InferenceDevice::Cuda]
+        );
+        assert_eq!(
+            EmbedderState::embedding_devices("DirectML").0,
+            [InferenceDevice::DirectMl]
+        );
+        let (chosen, reason) = EmbedderState::load_model(
+            "dense",
+            &[InferenceDevice::Cuda, InferenceDevice::DirectMl],
+            None,
+            |device| {
+                anyhow::ensure!(device != InferenceDevice::Cuda, "missing CUDA");
+                Ok(device)
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen, InferenceDevice::DirectMl);
+        assert!(reason.is_none());
     }
 }

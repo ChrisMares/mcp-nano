@@ -1,48 +1,85 @@
 name: Release
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - id: v
-        run: echo "version=$(jq -r .version src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+        name: Check version and release eligibility
+        shell: bash
+        run: |
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$(jq -er '.version' package.json)" == "$version" ]]
+          [[ "$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"])')" == "$version" ]]
+          latest=$(git tag --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen++')
+          publish=false
+          if [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" != pull_request ]] &&
+             [[ -z "$latest" || "$(printf '%s\n' "$latest" "v$version" | sort -V | tail -1)" == "v$version" && "$latest" != "v$version" ]]; then
+            publish=true
+          fi
+          echo "Version $version, latest tag ${latest:-none}, publish=$publish"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
-  release:
+  build:
     needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
+            variant: linux-cpu
             args: ""
+          - os: ubuntu-24.04
+            variant: linux-cuda12
+            cuda: "12"
+            args: "--features cuda"
+          - os: ubuntu-24.04
+            variant: linux-cuda13
+            cuda: "13"
+            args: "--features cuda"
           - os: windows-latest
+            variant: windows-directml
             args: "--features directml"
+    name: Check and build ${{ matrix.variant }}
     runs-on: ${{ matrix.os }}
     env:
       AWS_LC_SYS_PREBUILT_NASM: "1"
+      ORT_CUDA_VERSION: ${{ matrix.cuda || '' }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev rpm
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -57,17 +94,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: src-tauri
+          key: ${{ matrix.variant }}
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: src-tauri/resources/models
-          key: models-d8c8652-233902d
+          key: models-${{ hashFiles('src-tauri/scripts/download-models.sh') }}
           enableCrossOsArchive: true
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: src-tauri/binaries
-          key: qdrant-1.18.3-${{ runner.os }}
+          key: qdrant-${{ runner.os }}-${{ hashFiles('src-tauri/scripts/download-qdrant.sh') }}
 
       - run: npm ci
 
@@ -80,7 +118,7 @@ jobs:
         run: bash src-tauri/scripts/download-qdrant.sh
 
       - name: Check frontend
-        if: runner.os == 'Linux'
+        if: matrix.variant == 'linux-cpu'
         run: |
           npm run typecheck
           npm run lint
@@ -89,28 +127,88 @@ jobs:
       - name: Check backend
         shell: bash
         working-directory: src-tauri
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
-          cargo clippy --all-targets ${{ matrix.args }} -- -D warnings
-          cargo test --all-targets --no-fail-fast ${{ matrix.args }}
+          cargo clippy --locked --all-targets ${{ matrix.args }} -- -D warnings
+          cargo test --locked --all-targets --no-fail-fast ${{ matrix.args }}
 
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5
+      - name: Build installers
+        if: needs.version.outputs.publish == 'true'
+        shell: bash
+        run: |
+          if [[ "${{ matrix.variant }}" == linux-cpu ]]; then
+            npm run tauri -- build
+          else
+            npm run tauri:build:gpu
+          fi
+
+      - name: Verify and stage installers
+        if: needs.version.outputs.publish == 'true'
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          mkdir -p installers
+          cd src-tauri/target/release/bundle
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            formats=(deb rpm AppImage)
+          else
+            formats=(msi exe)
+          fi
+          for format in "${formats[@]}"; do
+            matches=( */*."$format" )
+            if [[ ${#matches[@]} != 1 ]]; then
+              echo "::error::Expected one $format installer, found ${#matches[@]}"
+              exit 1
+            fi
+            file=${matches[0]}
+            if [[ "$format" == deb && -n "$ORT_CUDA_VERSION" ]]; then
+              dpkg-deb -x "$file" "$RUNNER_TEMP/check-deb"
+              bin="$RUNNER_TEMP/check-deb/usr/bin"
+              test -s "$bin/libonnxruntime_providers_shared.so"
+              readelf -d "$bin/libonnxruntime_providers_cuda.so" > "$RUNNER_TEMP/cuda-deps"
+              grep -F "[libcudart.so.$ORT_CUDA_VERSION]" "$RUNNER_TEMP/cuda-deps"
+            fi
+            cp "$file" "$GITHUB_WORKSPACE/installers/${VARIANT}-${file##*/}"
+          done
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: needs.version.outputs.publish == 'true'
         with:
-          tagName: v${{ needs.version.outputs.version }}
-          releaseName: mcp-nano v${{ needs.version.outputs.version }}
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+          name: installers-${{ matrix.variant }}
+          path: installers/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
 
   publish:
-    needs: [version, release]
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Publish release
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: installers-*
+          path: installers
+          merge-multiple: true
+      - name: Publish new version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "v${{ needs.version.outputs.version }}" --repo "${{ github.repository }}" --draft=false --latest
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          for variant in linux-cpu linux-cuda12 linux-cuda13 windows-directml; do
+            if [[ "$variant" == windows-directml ]]; then
+              formats=(msi exe)
+            else
+              formats=(deb rpm AppImage)
+            fi
+            for format in "${formats[@]}"; do
+              test -s installers/"$variant"-*."$format"
+            done
+          done
+          gh release create "$TAG" installers/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "mcp-nano $TAG" --generate-notes --latest

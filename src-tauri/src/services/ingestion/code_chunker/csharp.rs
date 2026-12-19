@@ -94,7 +94,10 @@ fn declaration_chunk<'a>(
     match node.kind() {
         "method_declaration" => {
             fields.function_name = name;
-            fields.return_type = field_text(node, "type", source);
+            // Return type is the `returns` field (e.g. `generic_name` Task<T>),
+            // not `type` (which is a parameter field).
+            fields.return_type =
+                field_text(node, "returns", source).or_else(|| field_text(node, "type", source));
             fields.parameters = parameter_list(node.child_by_field_name("parameters"), source);
             let mut current = node.parent();
             while let Some(parent) = current {
@@ -140,7 +143,8 @@ fn declaration_chunk<'a>(
         }
         "delegate_declaration" => {
             fields.class_name = name;
-            fields.return_type = field_text(node, "type", source);
+            fields.return_type =
+                field_text(node, "returns", source).or_else(|| field_text(node, "type", source));
             fields.parameters = parameter_list(node.child_by_field_name("parameters"), source);
         }
         _ => fields.class_name = name,

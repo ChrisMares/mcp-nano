@@ -120,7 +120,7 @@ fn match_dollar_tag(chars: &[char], i: usize) -> Option<usize> {
         if c == '$' {
             return Some(j - i + 1);
         }
-        if !c.is_ascii_alphabetic() && c != '_' {
+        if !c.is_ascii_alphabetic() && c != '_' && !(j > i + 1 && c.is_ascii_digit()) {
             return None;
         }
         j += 1;
@@ -148,8 +148,12 @@ fn find_subseq(haystack: &[char], needle: &[char], from: usize) -> Option<usize>
 /// identifiers `[name] -> name`. Returns `(cleaned_text, database_name)`.
 /// Direct port of `chunk_helpers.strip_sql_boilerplate`.
 pub fn strip_sql_boilerplate(text: &str) -> (String, Option<String>) {
+    sql_boilerplate(text, false)
+}
+
+pub(super) fn sql_boilerplate(text: &str, keep_batches: bool) -> (String, Option<String>) {
     static BRACKET_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = BRACKET_RE.get_or_init(|| Regex::new(r"\[([^\]]*)\]").unwrap());
+    let re = BRACKET_RE.get_or_init(|| Regex::new(r"\[([a-zA-Z_][^\]\r\n]*)\]").unwrap());
 
     let mut cleaned: Vec<String> = Vec::new();
     let mut database: Option<String> = None;
@@ -159,7 +163,7 @@ pub fn strip_sql_boilerplate(text: &str) -> (String, Option<String>) {
 
     for line in text.split('\n') {
         let stripped = line.trim().trim_start_matches('\u{feff}').to_uppercase();
-        if stripped == "GO" || stripped == "/" {
+        if !keep_batches && (stripped == "GO" || stripped == "/") {
             continue;
         }
         if matches!(
@@ -179,7 +183,14 @@ pub fn strip_sql_boilerplate(text: &str) -> (String, Option<String>) {
     }
     let joined = cleaned.join("\n");
     let result = re.replace_all(&joined, |c: &regex::Captures| {
-        c.get(1).unwrap().as_str().to_string()
+        let name = c.get(1).unwrap().as_str();
+        if joined[..c.get(0).unwrap().start()]
+            .ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        {
+            format!(" {name}")
+        } else {
+            name.to_string()
+        }
     });
     (result.to_string(), database)
 }
@@ -448,6 +459,17 @@ pub fn node_text<'a>(node: &Node<'a>, source_bytes: &[u8]) -> String {
     byte_slice_text(source_bytes, node.start_byte(), node.end_byte())
 }
 
+/// Span of `node`, expanded to its parent `export_statement` when present so
+/// the bare `export` keyword does not survive in the file remainder.
+pub fn span_with_export<'a>(node: &Node<'a>) -> (usize, usize) {
+    if let Some(parent) = node.parent() {
+        if parent.kind() == "export_statement" {
+            return (parent.start_byte(), parent.end_byte());
+        }
+    }
+    (node.start_byte(), node.end_byte())
+}
+
 /// For JS/TS `variable_declarator` nodes, expand the removal span to the
 /// enclosing `lexical_declaration`/`variable_declaration` when the declarator
 /// is the only one in that declaration. Mirrors `chunk_helpers.get_declarator_removal_span`.
@@ -471,11 +493,11 @@ pub fn get_declarator_removal_span<'a>(declarator: &Node<'a>) -> (usize, usize) 
                         }
                     }
                 }
-                return (outer.start_byte(), outer.end_byte());
+                return span_with_export(&outer);
             }
         }
     }
-    (declarator.start_byte(), declarator.end_byte())
+    span_with_export(declarator)
 }
 
 /// Strip the surrounding quote/backtick from a JS/TS import source string.

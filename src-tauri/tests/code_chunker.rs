@@ -594,6 +594,10 @@ fn python_functions_classes_signatures_and_remainder() {
     );
     assert_eq!(df.return_type.as_deref(), Some("dict[str, object]"));
     assert_eq!(df.decorators, vec!["@traced(\"sync\")"]);
+    assert_eq!(
+        describe.chunk_metadata()["parameters"],
+        r#"item: Annotated[str, "display"], /, count: int = 1, *labels: str, enabled: bool = True, **options: object"#
+    );
 
     let service = chunks
         .iter()
@@ -742,11 +746,16 @@ fn sql_postgresql_oracle_sqlite_dialects() {
         .iter()
         .find(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("create_audit_trigger")))
         .unwrap();
-    assert!(audit.code.contains("$fn$"));
+    assert!(audit.code.ends_with("$fn$ LANGUAGE plpgsql;"));
     assert!(audit.code.contains("$body$"));
 
     let ora = sql_chunks(&sample("sample_oracle.sql"));
-    assert_eq!(ora.len(), 15);
+    assert_eq!(ora.len(), 17);
+    assert_eq!(sql_of_type(&ora, "GRANT").len(), 3);
+    assert_eq!(sql_of_type(&ora, "REVOKE").len(), 1);
+    assert!(sql_of_type(&ora, "CREATE OR REPLACE PROCEDURE")[0]
+        .code
+        .ends_with("END generate_monthly_report;"));
     assert_eq!(sql_of_type(&ora, "CREATE TABLESPACE").len(), 1);
     assert_eq!(sql_of_type(&ora, "CREATE SEQUENCE").len(), 2);
     assert!(ora.iter().any(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.statement_type.as_deref() == Some("CREATE OR REPLACE PACKAGE"))));
@@ -756,7 +765,12 @@ fn sql_postgresql_oracle_sqlite_dialects() {
     }
 
     let lite = sql_chunks(&sample("sample_sqlite.sql"));
-    assert_eq!(lite.len(), 16);
+    assert_eq!(lite.len(), 24);
+    assert_eq!(sql_of_type(&lite, "INSERT").len(), 6);
+    assert_eq!(sql_of_type(&lite, "SELECT").len(), 2);
+    assert!(sql_of_type(&lite, "CREATE TRIGGER")
+        .iter()
+        .all(|c| c.code.ends_with("END;")));
     assert_eq!(sql_of_type(&lite, "CREATE TABLE").len(), 6);
     assert_eq!(sql_of_type(&lite, "CREATE VIRTUAL TABLE").len(), 1);
     assert_eq!(sql_of_type(&lite, "CREATE TRIGGER").len(), 5);
@@ -874,4 +888,528 @@ fn cpp_class_in_dot_h_header_gets_a_class_chunk_and_member_symbols() {
         method.qualified_symbol().as_deref(),
         Some("SessionImpl::isRestored")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Constructs found by probing every language (records, exports, namespaces,
+// React memo/hooks, SQL dialects, pointer returns, typed parameters)
+// ---------------------------------------------------------------------------
+
+fn chunk_src(file: &str, src: &str) -> Vec<CodeChunk> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(file);
+    std::fs::write(&path, src).unwrap();
+    chunk_file(&path, "probe")
+}
+
+#[test]
+fn java_record_is_a_type_chunk_with_components() {
+    let chunks = chunk_src(
+        "A.java",
+        "package com.example;\npublic record Point(int x, int y) { public int sum() { return x + y; } }\n",
+    );
+    let record = chunks
+        .iter()
+        .find(|c| c.r#type == "record_declaration")
+        .expect("record chunk");
+    assert_eq!(record.symbol().as_deref(), Some("Point"));
+    assert!(record.chunk_metadata()["parameters"]
+        .as_str()
+        .unwrap()
+        .contains("x"));
+    let sum = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("sum"))
+        .expect("sum method");
+    assert_eq!(sum.qualified_symbol().as_deref(), Some("Point.sum"));
+}
+
+#[test]
+fn csharp_async_generic_return_type() {
+    let chunks = chunk_src(
+        "a.cs",
+        "using System.Collections.Generic;\npublic class Repository<T> where T : class { public async Task<T> GetAsync(int id) { return await Task.FromResult<T>(default); } }\n",
+    );
+    let m = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("GetAsync"))
+        .expect("GetAsync");
+    assert_eq!(
+        m.chunk_metadata()["return_type"].as_str().unwrap(),
+        "Task<T>"
+    );
+}
+
+#[test]
+fn js_exports_do_not_leave_bare_export_remainder() {
+    let chunks = chunk_src(
+        "a.js",
+        "export const fetchUser = async (id) => { return id; };\nexport async function loadAll(ids) { return ids; }\n",
+    );
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("fetchUser")));
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("loadAll")));
+    assert!(!chunks.iter().any(|c| c.code.trim() == "export"));
+}
+
+#[test]
+fn ts_namespace_chunk_and_inner_function() {
+    let chunks = chunk_src(
+        "a.ts",
+        "export namespace Utils { export function helper(x: number): number { return x; } }\n",
+    );
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("Utils")));
+    let helper = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("helper"))
+        .expect("helper");
+    assert_eq!(helper.qualified_symbol().as_deref(), Some("Utils.helper"));
+}
+
+#[test]
+fn react_class_memo_and_hook_components() {
+    let chunks = chunk_src(
+        "a.tsx",
+        "import React from \"react\";\nexport class Legacy extends React.Component { render() { return <div/>; } }\nexport const MemoCard = React.memo(function MemoCard({title}) { return <div>{title}</div>; });\nexport const useThing = () => { const [v, setV] = React.useState(0); return v; };\n",
+    );
+    for name in ["Legacy", "MemoCard", "useThing"] {
+        assert!(
+            chunks.iter().any(|c| c.symbol().as_deref() == Some(name)),
+            "missing {name}"
+        );
+    }
+    let hook = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("useThing"))
+        .unwrap();
+    assert!(hook.chunk_embedding_text().contains("useState"));
+}
+
+#[test]
+fn sql_mysql_backticks_and_select_object() {
+    let chunks = sql_chunks(&sample("sample_mysql.sql"));
+    let select = sql_of_type(&chunks, "SELECT");
+    assert_eq!(select.len(), 1);
+    assert_eq!(sql_obj_names(&select), HashSet::from(["users".to_string()]));
+    assert!(chunks.iter().all(|c| !matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref().is_some_and(|n| n.contains('`')))));
+}
+
+#[test]
+fn sql_tsql_select_update_delete_objects_and_per_statement_deps() {
+    let chunks = sql_chunks(&sample("sample_tsql.sql"));
+    assert_eq!(
+        sql_obj_names(&sql_of_type(&chunks, "SELECT")),
+        HashSet::from(["Employees".to_string()])
+    );
+    assert_eq!(
+        sql_obj_names(&sql_of_type(&chunks, "UPDATE")),
+        HashSet::from(["Employees".to_string()])
+    );
+    assert_eq!(
+        sql_obj_names(&sql_of_type(&chunks, "DELETE")),
+        HashSet::from(["Employees".to_string()])
+    );
+    // Only the CREATE TABLE with a REFERENCES clause depends on Departments.
+    assert!(
+        chunks
+            .iter()
+            .filter(|c| c.dependencies.contains(&"dbo.Departments".to_string()))
+            .count()
+            == 1
+    );
+}
+
+#[test]
+fn rust_type_alias_and_self_parameter() {
+    let chunks = chunk_src(
+        "a.rs",
+        "pub type Meters = f64;\npub struct MyType;\nimpl MyType { pub fn greet(&self) -> String { \"hi\".into() } }\n",
+    );
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("Meters")));
+    let greet = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("greet"))
+        .unwrap();
+    assert!(matches!(&greet.kind, CodeChunkKind::Rust(f) if f.parameters[0].r#type == "&"));
+    let chunks = chunk_src("a.rs", "impl A { fn change(&mut self) {} }");
+    let change = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("change"))
+        .unwrap();
+    assert!(matches!(&change.kind, CodeChunkKind::Rust(f) if f.parameters[0].r#type == "&mut"));
+}
+
+#[test]
+fn react_memo_uses_first_argument_and_only_collects_hooks() {
+    let chunks = chunk_src(
+        "card.tsx",
+        r#"
+        import React from "react";
+        export const Card = React.memo(() => {
+            React.useState(1);
+            api.user();
+            return <div/>;
+        }, function equal(a, b) { return a === b; });
+        const username = () => "a";
+        class Other extends ComponentFactory {}
+    "#,
+    );
+    let card = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("Card"))
+        .unwrap();
+    assert_eq!(card.chunk_metadata()["hooks_used"], "useState");
+    assert!(!chunks
+        .iter()
+        .any(|c| matches!(c.symbol().as_deref(), Some("username" | "Other"))));
+}
+
+#[test]
+fn sql_routines_keep_exact_boundaries() {
+    let first = "CREATE FUNCTION f() RETURNS int AS $fn1$ SELECT 1 $fn1$ LANGUAGE SQL;";
+    let second = "CREATE PROCEDURE p() BEGIN\nCREATE TABLE tmp (n int);\nSELECT CASE WHEN 1=1 THEN 'END' ELSE 'x' END;\nINSERT INTO tmp VALUES (2);\nEND;";
+    let chunks = chunk_src(
+        "a.sql",
+        &format!("{first}\nSELECT * FROM before_p;\n{second}\nSELECT * FROM after_p;"),
+    );
+    assert_eq!(sql_of_type(&chunks, "CREATE FUNCTION")[0].code, first);
+    assert_eq!(sql_of_type(&chunks, "CREATE PROCEDURE")[0].code, second);
+    assert_eq!(
+        sql_obj_names(&sql_of_type(&chunks, "SELECT")),
+        HashSet::from(["before_p".into(), "after_p".into()])
+    );
+    assert_eq!(chunks.len(), 4);
+}
+
+#[test]
+fn c_pointer_return_type() {
+    let chunks = chunk_src("a.c", "int *alloc_array(int n) { return 0; }\n");
+    let f = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("alloc_array"))
+        .unwrap();
+    assert_eq!(f.chunk_metadata()["return_type"].as_str().unwrap(), "int*");
+}
+
+#[test]
+fn cpp_operator_name_and_reference_return() {
+    let chunks = chunk_src(
+        "a.cpp",
+        "class Counter { public: Counter& operator++() { return *this; } };\n",
+    );
+    let op = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("operator++"))
+        .unwrap();
+    assert_eq!(
+        op.chunk_metadata()["return_type"].as_str().unwrap(),
+        "Counter&"
+    );
+    let chunks = chunk_src("move.cpp", "Widget&& take() { return std::move(value); }");
+    let take = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("take"))
+        .unwrap();
+    assert_eq!(take.chunk_metadata()["return_type"], "Widget&&");
+}
+
+#[test]
+fn python_typed_parameter_metadata() {
+    let chunks = chunk_src(
+        "a.py",
+        "from dataclasses import dataclass\n@dataclass\nclass User:\n    name: str\n    async def fetch(self, key: str) -> dict[str, object]: return {}\n",
+    );
+    let fetch = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("fetch"))
+        .unwrap();
+    let embed = fetch.chunk_embedding_text();
+    assert!(embed.contains("key: str"), "{embed}");
+    assert!(!embed.contains("key:key"), "{embed}");
+}
+
+// ---------------------------------------------------------------------------
+// Real-world files downloaded from GitHub (serde, redis, fmt, junit, axios,
+// redux-toolkit, react-redux, dotnet/runtime, requests, postgres)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn realworld_serde_de_mod_traits_and_impls() {
+    let chunks = chunk_file(&sample("realworld_serde_de_mod.rs"), "realworld");
+    assert!(
+        chunks.len() > 20,
+        "expected many chunks, got {}",
+        chunks.len()
+    );
+    for name in [
+        "Deserialize",
+        "DeserializeOwned",
+        "DeserializeSeed",
+        "Unexpected",
+    ] {
+        assert!(
+            chunks.iter().any(|c| c.symbol().as_deref() == Some(name)),
+            "missing {name}"
+        );
+    }
+    let deserialize = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("deserialize_in_place"))
+        .expect("deserialize_in_place");
+    assert_eq!(
+        deserialize.qualified_symbol().as_deref(),
+        Some("Deserialize::deserialize_in_place")
+    );
+}
+
+#[test]
+fn realworld_redis_adlist_c_functions() {
+    let chunks = chunk_file(&sample("realworld_redis_adlist.c"), "realworld");
+    let create = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("listCreate"))
+        .expect("listCreate");
+    assert_eq!(
+        create.chunk_metadata()["return_type"].as_str().unwrap(),
+        "list*"
+    );
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("listInsertNode")));
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("listInitIterator")));
+    assert!(chunks
+        .iter()
+        .all(|c| c.dependencies.contains(&"adlist.h".to_string())));
+}
+
+#[test]
+fn realworld_fmt_os_cpp_classes_and_members() {
+    let chunks = chunk_file(&sample("realworld_fmt_os.cc"), "realworld");
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("system_message")));
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("utf8_system_category")));
+    let name = chunks
+        .iter()
+        .find(|c| c.qualified_symbol().as_deref() == Some("utf8_system_category::name"))
+        .expect("name()");
+    assert_eq!(
+        name.chunk_metadata()["return_type"].as_str().unwrap(),
+        "char*"
+    );
+}
+
+#[test]
+fn realworld_junit_test_annotation() {
+    let chunks = chunk_file(&sample("realworld_junit_Test.java"), "realworld");
+    let ann = chunks
+        .iter()
+        .find(|c| c.r#type == "annotation_type_declaration")
+        .expect("annotation_type_declaration chunk");
+    assert_eq!(ann.symbol().as_deref(), Some("Test"));
+    assert_eq!(
+        ann.chunk_metadata()["namespace"].as_str().unwrap(),
+        "org.junit.jupiter.api"
+    );
+}
+
+#[test]
+fn realworld_axios_class_methods() {
+    let chunks = chunk_file(&sample("realworld_axios_Axios.js"), "realworld");
+    let request = chunks
+        .iter()
+        .find(|c| c.qualified_symbol().as_deref() == Some("Axios.request"))
+        .expect("Axios.request");
+    assert!(request.chunk_embedding_text().contains("request"));
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("generateHTTPMethod")));
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("isHeadersBucket")));
+}
+
+#[test]
+fn realworld_toolkit_create_slice_types() {
+    let chunks = chunk_file(&sample("realworld_toolkit_createSlice.ts"), "realworld");
+    for name in [
+        "Slice",
+        "CreateSliceOptions",
+        "ReducerType",
+        "InjectIntoConfig",
+    ] {
+        assert!(
+            chunks.iter().any(|c| c.symbol().as_deref() == Some(name)),
+            "missing {name}"
+        );
+    }
+    assert!(chunks.len() > 20);
+}
+
+#[test]
+fn realworld_react_redux_connect_component() {
+    let chunks = chunk_file(&sample("realworld_reactredux_connect.tsx"), "realworld");
+    let connect = chunks
+        .iter()
+        .find(|c| c.symbol().as_deref() == Some("ConnectFunction"))
+        .expect("ConnectFunction");
+    assert!(
+        connect.chunk_embedding_text().contains("useMemo"),
+        "{}",
+        connect.chunk_embedding_text()
+    );
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("useIsomorphicLayoutEffectWithArgs")));
+}
+
+#[test]
+fn realworld_dotnet_list_methods() {
+    let chunks = chunk_file(&sample("realworld_dotnet_List.cs"), "realworld");
+    let add = chunks
+        .iter()
+        .find(|c| c.qualified_symbol().as_deref() == Some("List.Add"))
+        .expect("List.Add");
+    assert_eq!(
+        add.chunk_metadata()["return_type"].as_str().unwrap(),
+        "void"
+    );
+    assert!(chunks
+        .iter()
+        .any(|c| c.qualified_symbol().as_deref() == Some("List.BinarySearch")));
+    assert!(chunks
+        .iter()
+        .any(|c| c.qualified_symbol().as_deref() == Some("List.AsReadOnly")));
+}
+
+#[test]
+fn realworld_requests_models_python() {
+    let chunks = chunk_file(&sample("realworld_requests_models.py"), "realworld");
+    assert!(chunks
+        .iter()
+        .any(|c| c.symbol().as_deref() == Some("Request")));
+    let hook = chunks
+        .iter()
+        .find(|c| c.qualified_symbol().as_deref() == Some("RequestHooksMixin.register_hook"))
+        .expect("register_hook");
+    assert!(
+        hook.chunk_embedding_text().contains("event: str"),
+        "{}",
+        hook.chunk_embedding_text()
+    );
+}
+
+#[test]
+fn realworld_postgres_select_sql_statements() {
+    let chunks = sql_chunks(&sample("realworld_postgres_select.sql"));
+    assert!(
+        chunks.len() > 20,
+        "expected many SQL chunks, got {}",
+        chunks.len()
+    );
+    let selects = sql_of_type(&chunks, "SELECT");
+    assert!(selects.iter().any(
+        |c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("onek"))
+    ));
+    assert!(selects.iter().any(
+        |c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("person"))
+    ));
+    assert!(chunks.iter().all(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref().is_none_or(|n| !n.contains('*') && !n.contains('`')))));
+}
+
+#[test]
+fn realworld_pg_create_procedure_procedures_and_functions() {
+    let chunks = sql_chunks(&sample("realworld_pg_create_procedure.sql"));
+    assert_eq!(sql_of_type(&chunks, "CREATE FUNCTION").len(), 1);
+    assert_eq!(sql_of_type(&chunks, "CREATE PROCEDURE").len(), 22);
+    assert_eq!(sql_of_type(&chunks, "CREATE OR REPLACE PROCEDURE").len(), 1);
+    let procs = sql_of_type(&chunks, "CREATE PROCEDURE");
+    assert!(procs
+        .iter()
+        .all(|p| p.code.ends_with("$$;") || p.code.ends_with("END;")));
+    assert!(procs.iter().any(|p| p.code.contains("b[1] + b[2]")));
+    assert!(procs.iter().any(
+        |c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("ptest1"))
+    ));
+    let funcs = sql_of_type(&chunks, "CREATE FUNCTION");
+    let func = funcs
+        .iter()
+        .find(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("cp_testfunc1")))
+        .unwrap();
+    assert!(func.code.ends_with("$$ SELECT a $$;"));
+}
+
+#[test]
+fn realworld_tsql_procedures_and_functions() {
+    let chunks = sql_chunks(&sample("realworld_tsql_procs.sql"));
+    assert_eq!(chunks.len(), 3);
+    let procs = sql_of_type(&chunks, "CREATE PROCEDURE");
+    assert_eq!(procs.len(), 2);
+    assert!(procs.iter().any(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("SearchForStockItems") && f.schema_name.as_deref() == Some("Website"))));
+    assert!(procs.iter().any(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("InsertCustomerOrders") && f.schema_name.as_deref() == Some("Website"))));
+    // Bodies stay attached to their headers through the matching END.
+    assert!(procs.iter().all(|c| c.code.trim_end().ends_with("END;")));
+    let funcs = sql_of_type(&chunks, "CREATE FUNCTION");
+    assert_eq!(funcs.len(), 1);
+    assert!(
+        matches!(&funcs[0].kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("CalculateCustomerPrice") && f.schema_name.as_deref() == Some("Website"))
+    );
+    assert!(funcs[0].code.trim_end().ends_with("END;"));
+}
+
+#[test]
+fn realworld_mysql_procedures_and_functions() {
+    let chunks = sql_chunks(&sample("realworld_mysql_procs.sql"));
+    assert_eq!(sql_of_type(&chunks, "CREATE PROCEDURE").len(), 4);
+    assert_eq!(sql_of_type(&chunks, "CREATE OR REPLACE PROCEDURE").len(), 2);
+    assert_eq!(sql_of_type(&chunks, "CREATE FUNCTION").len(), 5);
+    assert_eq!(sql_of_type(&chunks, "CREATE OR REPLACE FUNCTION").len(), 4);
+    assert!(sql_of_type(&chunks, "CREATE FUNCTION")
+        .iter()
+        .all(|f| f.code.ends_with(';') && !f.code.contains("SELECT")));
+    assert!(sql_of_type(&chunks, "SELECT")
+        .iter()
+        .any(|c| c.code.contains("f1('world')")));
+    let procs = sql_of_type(&chunks, "CREATE PROCEDURE");
+    let proc1 = procs
+        .iter()
+        .find(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("proc1")))
+        .unwrap();
+    assert!(proc1.code.contains("BEGIN"));
+    assert!(proc1.code.contains("END"));
+}
+
+#[test]
+fn realworld_oracle_plsql_packages_and_type_bodies() {
+    let chunks = sql_chunks(&sample("realworld_oracle_plsql.sql"));
+    assert_eq!(chunks.len(), 11);
+    assert_eq!(sql_of_type(&chunks, "SELECT").len(), 2);
+    let procs = sql_of_type(&chunks, "CREATE OR REPLACE PROCEDURE");
+    assert_eq!(procs.len(), 1);
+    assert!(procs[0].code.contains("v_st.next_token()"));
+    assert!(procs[0].code.ends_with("end;"));
+    assert_eq!(sql_of_type(&chunks, "CREATE OR REPLACE PACKAGE").len(), 1);
+    assert_eq!(
+        sql_of_type(&chunks, "CREATE OR REPLACE PACKAGE BODY").len(),
+        1
+    );
+    assert!(sql_of_type(&chunks, "CREATE TYPE").len() >= 4);
+    assert!(sql_of_type(&chunks, "CREATE OR REPLACE TYPE BODY").len() >= 2);
+    let pkgs = sql_of_type(&chunks, "CREATE OR REPLACE PACKAGE");
+    let pkg = pkgs
+        .iter()
+        .find(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("randomizer")))
+        .unwrap();
+    assert!(pkg.code.contains("randomizer"));
 }

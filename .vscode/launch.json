@@ -17,8 +17,7 @@
       "preLaunchTask": "ui:dev",
       "env": {
         "RUST_LOG": "info,mcp_nano_lib=debug",
-        "RUST_BACKTRACE": "1",
-        "ORT_CUDA_VERSION": "12"
+        "RUST_BACKTRACE": "1"
       }
     },
     {
@@ -56,8 +55,7 @@
       "preLaunchTask": "ui:build",
       "env": {
         "RUST_LOG": "info,mcp_nano_lib=debug",
-        "RUST_BACKTRACE": "1",
-        "ORT_CUDA_VERSION": "12"
+        "RUST_BACKTRACE": "1"
       }
     }
   ]

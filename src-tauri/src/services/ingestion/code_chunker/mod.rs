@@ -232,12 +232,11 @@ fn chunk_with_language(file_path: &Path, lang: Language) -> Vec<CodeChunk> {
     let mut database_name: Option<String> = None;
     let mut processed_source = source;
     if lang == Language::Sql {
-        let (clean, db) = helpers::strip_sql_boilerplate(&processed_source);
+        let (clean, db) = helpers::sql_boilerplate(&processed_source, true);
         processed_source = helpers::strip_sql_comments(&clean);
         database_name = db;
     }
 
-    let source_bytes = processed_source.into_bytes();
     let mut parser = Parser::new();
     if let Err(e) = parser.set_language(&lang.tree_sitter_language()) {
         tracing::error!(
@@ -246,6 +245,15 @@ fn chunk_with_language(file_path: &Path, lang: Language) -> Vec<CodeChunk> {
         );
         return Vec::new();
     }
+    if lang == Language::Sql {
+        return sql::parse_script(
+            &mut parser,
+            &processed_source,
+            file_path.to_str().unwrap_or(""),
+            database_name.as_deref(),
+        );
+    }
+    let source_bytes = processed_source.into_bytes();
     let Some(tree) = parser.parse(&source_bytes, None) else {
         return Vec::new();
     };

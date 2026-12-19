@@ -11,7 +11,7 @@ use tree_sitter::Node;
 
 use super::helpers::{
     chunks_with_remainder, collect_dependencies, get_declarator_removal_span, has_child_of_kind,
-    new_chunk, node_text, strip_js_import_source,
+    new_chunk, node_text, span_with_export, strip_js_import_source,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, JavaScriptFields, Parameter};
 
@@ -194,13 +194,28 @@ fn extract_impl<'a>(
         if let Some(name_node) = node.child_by_field_name("name") {
             let class_name = if is_method {
                 find_enclosing_class_name(node, source)
+            } else if matches!(dialect, Dialect::TypeScript) {
+                // `namespace Utils { function helper() {} }`: inner functions
+                // belong to the enclosing `internal_module`.
+                let mut current = node.parent();
+                let mut found = None;
+                while let Some(parent) = current {
+                    if parent.kind() == "internal_module" {
+                        found = parent
+                            .child_by_field_name("name")
+                            .map(|n| node_text(&n, source));
+                        break;
+                    }
+                    current = parent.parent();
+                }
+                found
             } else {
                 None
             };
             let name = node_text(&name_node, source);
             let fields = function_fields(node, name, class_name, is_method, source, dialect);
             chunks.push(dialect.chunk(file_path, fields, node_text(node, source), kind, deps));
-            spans.push((node.start_byte(), node.end_byte()));
+            spans.push(span_with_export(node));
         }
     }
 
@@ -225,7 +240,7 @@ fn extract_impl<'a>(
                 ..Default::default()
             };
             chunks.push(dialect.chunk(file_path, fields, node_text(node, source), kind, deps));
-            spans.push((node.start_byte(), node.end_byte()));
+            spans.push(span_with_export(node));
         }
     }
 

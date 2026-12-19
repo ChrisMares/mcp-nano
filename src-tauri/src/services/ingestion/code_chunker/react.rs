@@ -4,6 +4,7 @@ use tree_sitter::Node;
 
 use super::helpers::{
     chunks_with_remainder, field_text, get_declarator_removal_span, new_chunk, node_text,
+    span_with_export,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, Parameter, ReactFields};
 
@@ -24,6 +25,30 @@ fn is_exported<'a>(node: &Node<'a>) -> bool {
     node.parent()
         .map(|p| p.kind() == "export_statement")
         .unwrap_or(false)
+}
+
+/// True when a class's `extends` clause names a `Component` (e.g.
+/// `React.Component` / `Component`). The grammar nests this under
+/// `class_heritage`/`extends_clause`, not a `superclass` field.
+fn has_component_superclass<'a>(node: &Node<'a>, source: &[u8]) -> bool {
+    super::helpers::find_child_of_kind(node, "class_heritage")
+        .and_then(|heritage| heritage.named_child(0))
+        .filter(|n| n.kind() == "extends_clause")
+        .and_then(|n| n.child_by_field_name("value"))
+        .is_some_and(|base| {
+            matches!(
+                node_text(&base, source).rsplit('.').next(),
+                Some("Component" | "PureComponent")
+            )
+        })
+}
+
+fn is_hook(name: &str) -> bool {
+    name == "use"
+        || name
+            .strip_prefix("use")
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
 }
 
 fn extract_props<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> Vec<Parameter> {
@@ -70,11 +95,18 @@ fn extract_props<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> Vec<P
 fn collect_hooks<'a>(node: &Node<'a>, source: &[u8], hooks: &mut Vec<String>) {
     if node.kind() == "call_expression" {
         if let Some(func) = node.child_by_field_name("function") {
-            if func.kind() == "identifier" {
-                let name = node_text(&func, source);
-                if name.starts_with("use") && !hooks.contains(&name) {
-                    hooks.push(name);
-                }
+            // Bare `useState(...)` or `React.useState(...)` / `useThing(...)`.
+            let name = if func.kind() == "identifier" {
+                node_text(&func, source)
+            } else if func.kind() == "member_expression" {
+                func.child_by_field_name("property")
+                    .map(|p| node_text(&p, source))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if is_hook(&name) && !hooks.contains(&name) {
+                hooks.push(name);
             }
         }
     }
@@ -161,6 +193,7 @@ fn extract_functional_component<'a>(
 
 fn extract_functional_component_from_declarator<'a>(
     declarator: &Node<'a>,
+    function: &Node<'a>,
     source: &[u8],
     file_path: &str,
     deps: &[String],
@@ -169,14 +202,11 @@ fn extract_functional_component_from_declarator<'a>(
     let Some(component_name) = field_text(declarator, "name", source) else {
         return;
     };
-    let Some(initializer) = declarator.child_by_field_name("value") else {
-        return;
-    };
     let exported = declarator
         .parent()
         .map(|p| is_exported(&p))
         .unwrap_or(false);
-    let mut fields = function_fields(&initializer, component_name.clone(), source, None, exported);
+    let mut fields = function_fields(function, component_name.clone(), source, None, exported);
     if let Some(type_text) = field_text(declarator, "type", source) {
         if type_text.contains("PropsWithChildren") {
             fields.props.push(Parameter::new("children", "unknown"));
@@ -189,9 +219,56 @@ fn extract_functional_component_from_declarator<'a>(
         "functional_component",
         deps,
     ));
-    if let Some(body) = initializer.child_by_field_name("body") {
+    if let Some(body) = function.child_by_field_name("body") {
         extract_inner_functions(&body, source, file_path, &component_name, deps, chunks);
     }
+}
+
+fn memo_function<'a>(call: &Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+    let func = call.child_by_field_name("function")?;
+    let is_memo = match func.kind() {
+        "identifier" => node_text(&func, source) == "memo",
+        "member_expression" => func
+            .child_by_field_name("property")
+            .is_some_and(|p| node_text(&p, source) == "memo"),
+        _ => false,
+    };
+    if !is_memo {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let found = args
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+        .filter(|child| matches!(child.kind(), "function_expression" | "arrow_function"));
+    found
+}
+
+/// Hook chunk for a `use*` arrow/function declarator.
+fn extract_hook_from_declarator<'a>(
+    declarator: &Node<'a>,
+    function: &Node<'a>,
+    source: &[u8],
+    file_path: &str,
+    deps: &[String],
+    chunks: &mut Vec<CodeChunk>,
+) {
+    let Some(name) = field_text(declarator, "name", source) else {
+        return;
+    };
+    let exported = declarator
+        .parent()
+        .map(|p| is_exported(&p))
+        .unwrap_or(false);
+    let fields = function_fields(function, name, source, None, exported);
+    chunks.push(make_chunk(
+        file_path,
+        fields,
+        node_text(declarator, source),
+        "hook",
+        deps,
+    ));
 }
 
 fn extract_inner_functions<'a>(
@@ -312,10 +389,10 @@ fn extract_react<'a>(
         if let Some(name) = field_text(node, "name", source) {
             let first_char = name.chars().next().unwrap_or(' ');
             if first_char.is_uppercase() && contains_jsx(node) {
-                spans.push((node.start_byte(), node.end_byte()));
+                spans.push(span_with_export(node));
                 extract_functional_component(node, source, file_path, deps, chunks);
-            } else if name.starts_with("use") && first_char.is_lowercase() {
-                spans.push((node.start_byte(), node.end_byte()));
+            } else if is_hook(&name) {
+                spans.push(span_with_export(node));
                 let fields = function_fields(node, name, source, None, is_exported(node));
                 chunks.push(make_chunk(
                     file_path,
@@ -327,11 +404,9 @@ fn extract_react<'a>(
             }
         }
     } else if node.kind() == "class_declaration" {
-        if let Some(superclass) = field_text(node, "superclass", source) {
-            if superclass.contains("Component") {
-                spans.push((node.start_byte(), node.end_byte()));
-                extract_class_component(node, source, file_path, deps, chunks);
-            }
+        if has_component_superclass(node, source) {
+            spans.push(span_with_export(node));
+            extract_class_component(node, source, file_path, deps, chunks);
         }
     } else if node.kind() == "lexical_declaration" {
         let mut cursor = node.walk();
@@ -342,18 +417,28 @@ fn extract_react<'a>(
             let name_node = child.child_by_field_name("name");
             let initializer = child.child_by_field_name("value");
             if let (Some(name_node), Some(init)) = (name_node, initializer) {
-                let starts_upper = node_text(&name_node, source)
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_uppercase);
+                let name = node_text(&name_node, source);
+                let starts_upper = name.chars().next().is_some_and(char::is_uppercase);
                 if matches!(init.kind(), "arrow_function" | "function_expression")
                     && starts_upper
                     && contains_jsx(&init)
                 {
                     spans.push(get_declarator_removal_span(&child));
                     extract_functional_component_from_declarator(
-                        &child, source, file_path, deps, chunks,
+                        &child, &init, source, file_path, deps, chunks,
                     );
+                } else if starts_upper && init.kind() == "call_expression" {
+                    if let Some(function) = memo_function(&init, source) {
+                        spans.push(get_declarator_removal_span(&child));
+                        extract_functional_component_from_declarator(
+                            &child, &function, source, file_path, deps, chunks,
+                        );
+                    }
+                } else if matches!(init.kind(), "arrow_function" | "function_expression")
+                    && is_hook(&name)
+                {
+                    spans.push(get_declarator_removal_span(&child));
+                    extract_hook_from_declarator(&child, &init, source, file_path, deps, chunks);
                 }
             }
         }
