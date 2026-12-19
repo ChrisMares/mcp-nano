@@ -41,9 +41,11 @@ download_and_verify() {
 
 windows_path() {
   local path="$1"
-  if [[ "$path" =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
-    local drive="${BASH_REMATCH[1]^^}"
-    local rest="${BASH_REMATCH[2]//\//\\}"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$path"
+  elif [[ "$path" =~ ^/(mnt/)?([a-zA-Z])/(.*)$ ]]; then
+    local drive="${BASH_REMATCH[2]^^}"
+    local rest="${BASH_REMATCH[3]//\//\\}"
     printf '%s:\\%s' "$drive" "$rest"
   else
     printf '%s' "$path"
@@ -82,8 +84,10 @@ if [[ "$force_download" == true || ! -f "$windows_destination" ]]; then
   elif command -v powershell.exe >/dev/null 2>&1; then
     windows_archive_path="$(windows_path "$WINDOWS_ARCHIVE_PATH")"
     windows_extract_dir="$(windows_path "$WINDOWS_EXTRACT_DIR")"
-    powershell.exe -NoProfile -Command \
-      "Expand-Archive -LiteralPath '$windows_archive_path' -DestinationPath '$windows_extract_dir' -Force"
+    QDRANT_ZIP="$windows_archive_path" QDRANT_OUT="$windows_extract_dir" \
+      WSLENV="QDRANT_ZIP:QDRANT_OUT${WSLENV:+:$WSLENV}" \
+      powershell.exe -NoProfile -NonInteractive -Command \
+        '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:QDRANT_ZIP -DestinationPath $env:QDRANT_OUT -Force'
   else
     printf 'Could not extract %s: install unzip or use Windows PowerShell\n' "$WINDOWS_ARCHIVE" >&2
     exit 1
