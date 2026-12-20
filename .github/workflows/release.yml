@@ -136,9 +136,9 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.variant }}" == linux-cpu ]]; then
-            npm run tauri -- build
+            npm run tauri -- build --verbose
           else
-            npm run tauri:build:gpu
+            npm run tauri:build:gpu -- --verbose
           fi
 
       - name: Verify and stage installers
@@ -169,6 +169,12 @@ jobs:
               test -s "$bin/libonnxruntime_providers_shared.so"
               readelf -d "$bin/libonnxruntime_providers_cuda.so" > "$RUNNER_TEMP/cuda-deps"
               grep -F "[libcudart.so.$ORT_CUDA_VERSION]" "$RUNNER_TEMP/cuda-deps"
+            elif [[ "$format" == AppImage && -n "$ORT_CUDA_VERSION" ]]; then
+              "./$file" --appimage-extract 'usr/bin/libonnxruntime_providers_*.so'
+              for provider in shared cuda; do
+                name="libonnxruntime_providers_${provider}.so"
+                cmp "squashfs-root/usr/bin/$name" "../$name"
+              done
             fi
             cp "$file" "$GITHUB_WORKSPACE/installers/${VARIANT}-${file##*/}"
           done

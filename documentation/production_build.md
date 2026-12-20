@@ -189,6 +189,11 @@ ORT_CUDA_VERSION=13 npm run tauri:build:gpu
 
 The packaging script selects DirectML for Windows and includes ONNX Runtime's
 shared and CUDA provider libraries beside the executable for Linux x64.
+For AppImage, the script adds those providers after `linuxdeploy` scans
+dependencies, then packages the completed AppDir with Tauri's cached
+AppImage plugin. This keeps CUDA and cuDNN on the host. To retry packaging
+an existing CUDA build without recompiling, run
+`npm run tauri:build:gpu -- --bundle-only --bundles appimage --verbose`.
 The release workflow also builds a CPU-only Linux variant. CUDA 12 and 13 use
 different provider binaries; build each variant separately. For a manual
 Windows CUDA build, distribute the corresponding `onnxruntime_providers_cuda.dll`
