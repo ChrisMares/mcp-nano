@@ -25,7 +25,7 @@ impl std::error::Error for GpuInferenceError {}
 
 pub(super) enum ModelBackend<T> {
     Local(T),
-    Gpu(GpuBackend<T>),
+    Gpu(Box<GpuBackend<T>>),
 }
 
 pub(super) struct GpuBackend<T> {
@@ -72,12 +72,12 @@ impl<T> ModelBackend<T> {
         worker
             .receive::<()>()?
             .map_err(|message| anyhow!(message))?;
-        Ok(Self::Gpu(GpuBackend {
+        Ok(Self::Gpu(Box::new(GpuBackend {
             worker: Mutex::new(Some(worker)),
             directory: model_dir.to_owned(),
             fallback: OnceLock::new(),
             on_change: None,
-        }))
+        })))
     }
 
     pub(super) fn enable_fallback(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
@@ -106,7 +106,7 @@ impl<T> ModelBackend<T> {
             on_change,
         } = match self {
             Self::Local(model) => return run(model),
-            Self::Gpu(gpu) => gpu,
+            Self::Gpu(gpu) => gpu.as_ref(),
         };
         let mut guard = worker
             .lock()
@@ -294,12 +294,12 @@ mod tests {
 
     #[test]
     fn failed_cpu_load_is_fatal_for_ingestion_and_does_not_report_a_switch() {
-        let backend = ModelBackend::Gpu(GpuBackend {
+        let backend = ModelBackend::Gpu(Box::new(GpuBackend {
             worker: Mutex::new(None),
             directory: PathBuf::new(),
             fallback: OnceLock::new(),
             on_change: Some(Arc::new(|| panic!("CPU was not loaded"))),
-        });
+        }));
         let error = backend
             .infer((), |_, _| anyhow::bail!("load failure"), |_: &()| Ok(()))
             .unwrap_err();
@@ -318,7 +318,7 @@ mod tests {
             let changes = Arc::new(AtomicUsize::new(0));
             let count = changes.clone();
             let loads = AtomicUsize::new(0);
-            let backend = ModelBackend::Gpu(GpuBackend {
+            let backend = ModelBackend::Gpu(Box::new(GpuBackend {
                 worker: Mutex::new(Some(
                     GpuWorker::start(Command::new("/bin/sh").args(["-c", script])).unwrap(),
                 )),
@@ -327,7 +327,7 @@ mod tests {
                 on_change: Some(Arc::new(move || {
                     count.fetch_add(1, Ordering::SeqCst);
                 })),
-            });
+            }));
             std::thread::scope(|scope| {
                 for n in 0..8 {
                     let backend = &backend;
