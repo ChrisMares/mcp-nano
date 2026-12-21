@@ -148,7 +148,9 @@ fn embedder_state_reports_selected_device() {
         return;
     }
 
-    let state = EmbedderState::load(&models_dir).expect("load embedder state");
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_mcp-nano"));
+    let state = EmbedderState::load_with_worker(&models_dir, Some(executable))
+        .expect("load embedder state");
     eprintln!("embedder device_mode={}", state.device_mode());
     let statuses = state.model_statuses();
     let forced_cpu =

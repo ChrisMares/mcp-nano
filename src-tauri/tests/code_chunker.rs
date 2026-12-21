@@ -48,6 +48,41 @@ fn sample_dependencies(
     extract(tree.root_node(), &bytes)
 }
 
+#[test]
+fn c_and_cpp_extract_functions_around_a_deep_expression() {
+    let source = format!(
+        "int deep(int x) {{ return {}x; }}\nint after(void) {{ return 1; }}\n",
+        "x + ".repeat(20_000)
+    );
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            for language in [code_chunker::Language::C, code_chunker::Language::Cpp] {
+                let mut parser = Parser::new();
+                parser
+                    .set_language(&language.tree_sitter_language())
+                    .unwrap();
+                let bytes = source.as_bytes();
+                let tree = parser.parse(bytes, None).unwrap();
+                let root = tree.root_node();
+                assert!(!root.has_error());
+                let chunks = language.extract_chunks(root, bytes, "deep.c", &[], None);
+                let names: Vec<_> = chunks
+                    .iter()
+                    .filter_map(|chunk| match &chunk.kind {
+                        CodeChunkKind::C(fields) => fields.function_name.as_deref(),
+                        CodeChunkKind::Cpp(fields) => fields.function_name.as_deref(),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(names, ["deep", "after"]);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 fn sql_chunks(path: &Path) -> Vec<CodeChunk> {
     chunk_file(path, "test_repo")
         .into_iter()

@@ -285,13 +285,16 @@ pub fn walk_preorder<'a, F>(root: Node<'a>, mut visit: F)
 where
     F: FnMut(Node<'a>),
 {
-    let mut stack: Vec<Node<'a>> = vec![root];
-    while let Some(node) = stack.pop() {
-        visit(node);
-        let mut cursor = node.walk();
-        let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
-        for child in children.into_iter().rev() {
-            stack.push(child);
+    let mut cursor = root.walk();
+    loop {
+        visit(cursor.node());
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
         }
     }
 }

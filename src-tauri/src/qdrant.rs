@@ -38,10 +38,16 @@ fn hide_console(_command: &mut Command) {}
 #[cfg(target_os = "linux")]
 fn set_parent_death_signal(command: &mut Command) {
     use std::os::unix::process::CommandExt;
+    let parent = std::process::id() as libc::pid_t;
     // SAFETY: prctl is async-signal-safe and touches no parent state.
     unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
             Ok(())
         });
     }
@@ -239,10 +245,7 @@ fn clear_pidfile(app: &AppHandle) {
     }
 }
 
-/// Stop a sidecar left over from a previous run, using the recorded PID.
-/// The PID is only stopped if it still runs our bundled binary (Linux: exact
-/// path; Windows: image name), so a recycled PID never hits an unrelated
-/// process.
+#[cfg(windows)]
 fn kill_from_pidfile(app: &AppHandle, bin: &Path) {
     let Ok(path) = pidfile_path(app) else {
         return;
@@ -254,37 +257,15 @@ fn kill_from_pidfile(app: &AppHandle, bin: &Path) {
         let _ = fs::remove_file(&path);
         return;
     };
-    #[cfg(target_os = "linux")]
-    let pid_is_ours = pid_runs_binary(pid, bin);
-    #[cfg(not(target_os = "linux"))]
-    let pid_is_ours = {
-        let _ = bin;
-        true
-    };
-    if pid > 1 && pid_is_ours {
+    if pid > 1 {
         warn!("killing Qdrant from pidfile pid={pid}");
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-            std::thread::sleep(Duration::from_millis(300));
-            if Path::new(&format!("/proc/{pid}")).exists() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        }
-        #[cfg(windows)]
-        {
-            let image = bin.file_name().unwrap_or_default().to_string_lossy();
-            let mut command = Command::new("taskkill");
-            hide_console(&mut command);
-            let _ = command
-                .args(["/F", "/PID", &pid.to_string(), "/FI"])
-                .arg(format!("IMAGENAME eq {image}"))
-                .status();
-        }
+        let image = bin.file_name().unwrap_or_default().to_string_lossy();
+        let mut command = Command::new("taskkill");
+        hide_console(&mut command);
+        let _ = command
+            .args(["/F", "/PID", &pid.to_string(), "/FI"])
+            .arg(format!("IMAGENAME eq {image}"))
+            .status();
         std::thread::sleep(Duration::from_millis(200));
     }
     let _ = fs::remove_file(&path);
@@ -329,8 +310,13 @@ fn qdrant_binary() -> Result<PathBuf, String> {
 pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
     let storage = storage_path(app)?;
     let bin = qdrant_binary()?;
+    #[cfg(target_os = "linux")]
+    {
+        recover_orphaned_sidecars(&storage)?;
+        clear_pidfile(app);
+    }
+    #[cfg(windows)]
     kill_from_pidfile(app, &bin);
-    kill_orphaned_sidecars(&bin);
 
     let snapshots = storage.join("snapshots");
     fs::create_dir_all(&snapshots)
@@ -384,7 +370,11 @@ pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
         assign_kill_on_close_job(&spawned);
 
         let pid = spawned.id();
-        write_pidfile(app, pid)?;
+        if let Err(error) = write_pidfile(app, pid) {
+            let _ = spawned.kill();
+            let _ = spawned.wait();
+            return Err(error);
+        }
         info!(
             "Qdrant started (pid {pid}, attempt {attempt}) binary={} http://127.0.0.1:{http_port} grpc={grpc_port}; storage={} log={}",
             bin.display(),
@@ -401,8 +391,6 @@ pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
                     "Qdrant exited immediately with {status} (attempt {attempt}). Last log lines:\n{tail}"
                 );
                 warn!("{last_err}");
-                kill_from_pidfile(app, &bin);
-                kill_orphaned_sidecars(&bin);
             }
             Ok(None) => {
                 let watch_pid = pid;
@@ -481,83 +469,120 @@ pub fn shutdown(app: &AppHandle) {
                     }
                     Err(error) => warn!("failed to kill Qdrant sidecar (pid {pid}): {error}"),
                 }
+                clear_pidfile(app);
             }
         }
     }
-    clear_pidfile(app);
 }
 
-/// True when `pid` is running exactly the executable at `bin`.
 #[cfg(target_os = "linux")]
-fn pid_runs_binary(pid: u32, bin: &Path) -> bool {
-    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+fn is_orphaned_sidecar(process: &Path, storage: &Path) -> bool {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let Ok(exe) = fs::read_link(process.join("exe")) else {
         return false;
     };
-    let Ok(bin) = fs::canonicalize(bin) else {
+    let Some(name) = exe.file_name().and_then(OsStr::to_str) else {
         return false;
     };
-    // The kernel appends " (deleted)" when the binary was replaced on disk
-    // (e.g. after a rebuild) while the old process kept running.
-    let exe = exe.to_string_lossy();
-    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
-    Path::new(exe) == bin
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    if !matches!(name, "qdrant" | "qdrant-x86_64-unknown-linux-gnu") {
+        return false;
+    }
+    let Ok(status) = fs::read_to_string(process.join("status")) else {
+        return false;
+    };
+    let Some(parent) = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if fs::read_link(format!("/proc/{parent}/exe")).is_ok_and(|exe| {
+        matches!(
+            exe.file_name().and_then(OsStr::to_str),
+            Some("mcp-nano" | "mcp-nano (deleted)")
+        )
+    }) {
+        return false;
+    }
+    let Ok(env) = fs::read(process.join("environ")) else {
+        return false;
+    };
+    let value = |key: &[u8]| {
+        env.split(|&byte| byte == 0)
+            .find_map(|entry| entry.strip_prefix(key))
+    };
+    let configured_path =
+        |key: &[u8]| value(key).and_then(|path| fs::canonicalize(OsStr::from_bytes(path)).ok());
+    value(b"QDRANT__SERVICE__HOST=") == Some(b"127.0.0.1")
+        && configured_path(b"QDRANT__STORAGE__STORAGE_PATH=").as_deref() == Some(storage)
+        && configured_path(b"QDRANT__STORAGE__SNAPSHOTS_PATH=").as_deref()
+            == Some(&storage.join("snapshots"))
 }
 
-/// PIDs of running processes whose executable is our bundled Qdrant binary.
-/// A system-wide or user-installed Qdrant is never matched.
 #[cfg(target_os = "linux")]
-fn list_our_qdrant_pids(bin: &Path) -> Vec<u32> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut pids = Vec::new();
-    for entry in entries.flatten() {
-        let pid: u32 = match entry.file_name().to_string_lossy().parse() {
-            Ok(p) if p > 1 => p,
-            _ => continue,
+fn recover_orphaned_sidecars(storage: &Path) -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let storage = fs::canonicalize(storage)
+        .map_err(|error| format!("Failed to resolve Qdrant storage path: {error}"))?;
+    let processes = fs::read_dir("/proc")
+        .map_err(|error| format!("Failed to check for orphaned Qdrant processes: {error}"))?;
+    for process in processes.flatten() {
+        let Ok(pid) = process.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+            continue;
         };
-        if pid_runs_binary(pid, bin) {
-            pids.push(pid);
+        let path = process.path();
+        if pid <= 1 || !is_orphaned_sidecar(&path, &storage) {
+            continue;
+        }
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw_fd == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(format!(
+                "Could not recover orphaned Qdrant (PID {pid}): {error}"
+            ));
+        }
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as _) };
+        if !is_orphaned_sidecar(&path, &storage) {
+            continue;
+        }
+        info!("Recovering Qdrant storage: stopping orphaned Qdrant (PID {pid})");
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(format!(
+                "Could not stop orphaned Qdrant (PID {pid}): {error}"
+            ));
+        }
+        let mut descriptor = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 10_000) };
+        if ready <= 0 || descriptor.revents & libc::POLLIN == 0 {
+            return Err(format!(
+                "The old Qdrant process (PID {pid}) still has the index open. Restart MCP Nano after it exits."
+            ));
         }
     }
-    pids
-}
-
-#[cfg(not(target_os = "linux"))]
-fn list_our_qdrant_pids(_bin: &Path) -> Vec<u32> {
-    Vec::new()
-}
-
-fn kill_orphaned_sidecars(bin: &Path) {
-    let pids = list_our_qdrant_pids(bin);
-    if pids.is_empty() {
-        return;
-    }
-    for pid in &pids {
-        warn!("killing orphaned Qdrant sidecar pid={pid}");
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-    }
-    for _ in 0..20 {
-        if list_our_qdrant_pids(bin).is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    for pid in list_our_qdrant_pids(bin) {
-        warn!("force-killing Qdrant sidecar pid={pid}");
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    }
-    for _ in 0..20 {
-        if list_our_qdrant_pids(bin).is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(200));
+    Ok(())
 }
 
 /// Full frontend status: the tracked readiness flags plus on-disk locations.
@@ -762,10 +787,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn pid_runs_binary_matches_only_the_exact_executable() {
-        let me = std::process::id();
-        let exe = std::env::current_exe().unwrap();
-        assert!(pid_runs_binary(me, &exe));
-        assert!(!pid_runs_binary(me, Path::new("/usr/bin/qdrant")));
+    fn recovery_matches_storage_even_from_a_different_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("qdrant");
+        let snapshots = storage.join("snapshots");
+        fs::create_dir_all(&snapshots).unwrap();
+        std::os::unix::fs::symlink("/old/installation/qdrant (deleted)", dir.path().join("exe"))
+            .unwrap();
+        fs::write(dir.path().join("status"), "PPid:\t0\n").unwrap();
+        fs::write(
+            dir.path().join("environ"),
+            format!(
+                "QDRANT__SERVICE__HOST=127.0.0.1\0QDRANT__STORAGE__STORAGE_PATH={}\0QDRANT__STORAGE__SNAPSHOTS_PATH={}\0",
+                storage.display(),
+                snapshots.display()
+            ),
+        )
+        .unwrap();
+
+        assert!(is_orphaned_sidecar(
+            dir.path(),
+            &storage.canonicalize().unwrap()
+        ));
+        assert!(!is_orphaned_sidecar(
+            dir.path(),
+            &dir.path().canonicalize().unwrap()
+        ));
     }
 }

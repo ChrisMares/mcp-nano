@@ -112,8 +112,7 @@ fn install_panic_hook() {
              backtrace:\n{bt}\n",
             chrono_lite_now()
         );
-        eprintln!("{dump}");
-        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), dump.as_bytes());
         if let Some(dir) = LOG_DIR.get() {
             let path = dir.join("last-panic.log");
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -174,12 +173,18 @@ fn init_logging(app: &tauri::AppHandle) {
                 match OpenOptions::new().create(true).append(true).open(&log_path) {
                     Ok(f) => {
                         file_writer = Some(Arc::new(Mutex::new(f)));
-                        eprintln!(
+                        let _ = writeln!(
+                            io::stderr(),
                             "[mcp-nano] debug log file: {} (level={log_level})",
                             log_path.display()
                         );
                     }
-                    Err(e) => eprintln!("[mcp-nano] failed to open debug log file: {e}"),
+                    Err(e) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "[mcp-nano] failed to open debug log file: {e}"
+                        );
+                    }
                 }
             }
         }
@@ -225,6 +230,7 @@ fn init_logging(app: &tauri::AppHandle) {
 
 #[cfg(not(debug_assertions))]
 mod prod_logging {
+    use std::io::{IsTerminal, Write};
     use std::sync::OnceLock;
 
     use flexi_logger::{
@@ -247,6 +253,7 @@ mod prod_logging {
                 crate::install_panic_hook();
                 match Logger::try_with_str("info")
                     .unwrap()
+                    .panic_if_error_channel_is_broken(false)
                     .log_to_file(
                         FileSpec::default()
                             .directory(&log_dir)
@@ -262,14 +269,20 @@ mod prod_logging {
                     .write_mode(WriteMode::Async)
                     .format_for_files(flexi_logger::detailed_format)
                     .format_for_stderr(flexi_logger::detailed_format)
-                    .duplicate_to_stderr(Duplicate::Warn)
+                    .duplicate_to_stderr(if std::io::stderr().is_terminal() {
+                        Duplicate::Warn
+                    } else {
+                        Duplicate::None
+                    })
                     .start()
                 {
                     Ok(handle) => {
                         let _ = LOGGER_HANDLE.set(handle);
                         info!("Log directory: {}", log_dir.display());
                     }
-                    Err(e) => eprintln!("Logger init failed: {e}"),
+                    Err(e) => {
+                        let _ = writeln!(std::io::stderr(), "Logger init failed: {e}");
+                    }
                 }
                 return;
             }
@@ -277,6 +290,7 @@ mod prod_logging {
         crate::install_panic_hook();
         if let Ok(handle) = Logger::try_with_str("info")
             .unwrap()
+            .panic_if_error_channel_is_broken(false)
             .format_for_stderr(flexi_logger::detailed_format)
             .duplicate_to_stderr(Duplicate::Info)
             .start()
@@ -293,13 +307,45 @@ fn init_logging(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    let missing_dev_server = tauri::is_dev()
+        && context.config().build.dev_url.as_ref().is_some_and(|url| {
+            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+                && !url.socket_addrs(|| None).is_ok_and(|addresses| {
+                    addresses.iter().any(|address| {
+                        std::net::TcpStream::connect_timeout(
+                            address,
+                            std::time::Duration::from_millis(300),
+                        )
+                        .is_ok()
+                    })
+                })
+        });
+    if missing_dev_server {
+        context.config_mut().app.windows.clear();
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_existing_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             init_logging(app.handle());
+            if missing_dev_server {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                let message = "This MCP Nano build needs the local development server. \
+                               Launch the packaged app from your Apps menu, \
+                               or use `npm run tauri dev` in the checkout.";
+                error!("{message}");
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(message)
+                    .title("MCP Nano development server unavailable")
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| handle.exit(1));
+                return Ok(());
+            }
             #[cfg(unix)]
             exit_on_signal(app.handle());
             if let Some(window) = app.get_webview_window("main") {
@@ -343,11 +389,15 @@ pub fn run() {
                 }
                 Err(error) => {
                     error!("Qdrant failed to start: {error}");
+                    let summary = error
+                        .lines()
+                        .next()
+                        .unwrap_or("Unknown error")
+                        .trim_end_matches(". Last log lines:");
                     qdrant::publish_status(app.handle(), |s| {
-                        s.qdrant_error = Some(
-                            "Qdrant failed to start. See qdrant-sidecar.log in the logs folder."
-                                .to_string(),
-                        );
+                        s.qdrant_error = Some(format!(
+                            "Qdrant failed to start: {summary}. See the app logs for details."
+                        ));
                     });
                 }
             }
@@ -369,7 +419,17 @@ pub fn run() {
                         .await;
 
                         match result {
-                            Ok(Ok(state)) => {
+                            Ok(Ok(mut state)) => {
+                                let handle = app_handle.clone();
+                                state.on_device_change(Arc::new(move || {
+                                    if let Some(models) = handle.try_state::<Arc<EmbedderState>>() {
+                                        qdrant::publish_status(&handle, |s| {
+                                            s.embedding_device =
+                                                Some(models.device_mode().to_owned());
+                                            s.model_statuses = models.model_statuses();
+                                        });
+                                    }
+                                }));
                                 let device_mode = state.device_mode().to_string();
                                 let model_statuses = state.model_statuses();
                                 info!(
@@ -501,13 +561,13 @@ pub fn run() {
             website::clear_website_cache,
             website::embed_website,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
-        .run(|app, event| {
+        .run(move |app, event| {
             match event {
                 // Start the splash timer only after Tauri has created and
                 // displayed the configured windows, not while setup is blocked.
-                RunEvent::Ready => start_splash_watcher(app),
+                RunEvent::Ready if !missing_dev_server => start_splash_watcher(app),
                 RunEvent::Exit => {
                     if let Some(cancel) = app.try_state::<CancellationToken>() {
                         cancel.cancel();

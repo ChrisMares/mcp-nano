@@ -18,7 +18,7 @@ use tracing::{debug, error, info};
 
 use crate::models::request::EmbeddingOptions;
 use crate::services::embedder_state::EmbedderState;
-use crate::services::embedders::EncodeDocuments;
+use crate::services::embedders::{EncodeDocuments, GpuInferenceError};
 use crate::services::file_filters::{self, IngestFilter};
 use crate::services::ingestion;
 use crate::services::ingestion::{
@@ -411,6 +411,7 @@ impl IngestionService {
             })
         };
 
+        let file_cancel = cancel.child_token();
         let file_futures = file_paths
             .iter()
             .enumerate()
@@ -423,13 +424,13 @@ impl IngestionService {
                 let embedding_options = &embedding_options;
                 let extract_dir = &extract_dir;
                 let repo_name = repo_name_for_dispatch;
-                let cancel = cancel.clone();
+                let cancel = file_cancel.clone();
                 let strip_root = strip_root.as_deref();
                 async move {
                     // A cancelled zip stops before the next file starts; the
                     // worker deletes the partially written data afterwards.
                     if cancel.is_cancelled() {
-                        return;
+                        return Ok(());
                     }
                     let file_name = file_name_or(path, "unknown");
                     let rel = path
@@ -459,7 +460,6 @@ impl IngestionService {
                     .await;
 
                     let file_t0 = std::time::Instant::now();
-                    // One bad file must not abort the whole zip job.
                     let target = FileTarget {
                         path,
                         repo_path: Some(&repo_path),
@@ -493,7 +493,10 @@ impl IngestionService {
                         }
                         Err(e) => {
                             if crate::worker::is_job_cancelled(&e) || cancel.is_cancelled() {
-                                return;
+                                return Ok(());
+                            }
+                            if e.is::<GpuInferenceError>() {
+                                return Err(e);
                             }
                             error!(
                                 "process_zip_upload: skip file={rel} elapsed_ms={file_ms}: {e:#}"
@@ -517,18 +520,27 @@ impl IngestionService {
                             .await;
                         }
                     }
+                    Ok(())
                 }
             })
             .collect::<Vec<_>>();
 
-        stream::iter(file_futures)
-            .buffer_unordered(concurrency)
-            .for_each(|_| async {})
-            .await;
+        let mut files = stream::iter(file_futures).buffer_unordered(concurrency);
+        let mut gpu_error = None;
+        while let Some(result) = files.next().await {
+            if let Err(error) = result {
+                file_cancel.cancel();
+                gpu_error.get_or_insert(error);
+            }
+        }
+        drop(files);
 
         // Stop before reporting success: the worker deletes the archive and
         // extraction dir, then marks the job CANCELLED.
         ensure_not_cancelled(&cancel)?;
+        if let Some(error) = gpu_error {
+            return Err(error);
+        }
 
         let processed = processed.load(Ordering::SeqCst);
         let errors = errors.into_inner().unwrap_or_default();
@@ -1054,6 +1066,7 @@ impl IngestionService {
             Some(format!("Upserting {} chunks to Qdrant", chunks.len())),
         )
         .await;
+        ensure_not_cancelled(cancel)?;
 
         self.qdrant
             .upsert_items(

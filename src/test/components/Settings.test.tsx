@@ -8,6 +8,28 @@ const { useBackendStatus } = vi.hoisted(() => ({ useBackendStatus: vi.fn() }))
 vi.mock('@/hooks/use-backend-status', () => ({ useBackendStatus }))
 
 import Settings from '@/pages/Settings'
+import EmbeddingDeviceBadge from '@/components/header/EmbeddingDeviceBadge'
+
+describe('Embedding device badge', () => {
+  it('updates the dense device and explains a runtime fallback', () => {
+    useBackendStatus.mockReturnValue({
+      embedders_ready: true,
+      embedding_device: 'CUDA (GPU)',
+      model_statuses: [{ role: 'Reranking', cpu_reason: 'Reranker unavailable' }],
+    })
+    const { rerender } = renderWithProviders(<EmbeddingDeviceBadge />)
+    expect(screen.getByRole('status')).toHaveAccessibleName('Embedding device: CUDA (GPU)')
+
+    useBackendStatus.mockReturnValue({
+      embedders_ready: true,
+      embedding_device: 'CPU (GPU fallback)',
+      model_statuses: [{ role: 'Dense', cpu_reason: 'Insufficient GPU memory.' }],
+    })
+    rerender(<EmbeddingDeviceBadge />)
+    expect(screen.getByRole('status')).toHaveTextContent('CPU fallback')
+    expect(screen.getByRole('status')).toHaveAccessibleName(/Insufficient GPU memory/)
+  })
+})
 
 describe('Settings', () => {
   it('shows each model and its CPU reason', () => {

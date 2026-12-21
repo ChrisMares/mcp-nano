@@ -1,17 +1,16 @@
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use ort::inputs;
-use ort::session::Session;
 use tokenizers::Tokenizer;
 use tracing::info;
 
 use super::dense::{
-    build_bert_input_tensors, build_session, clamp_text_for_tokenize,
-    load_tokenizer_with_truncation, InferenceDevice, MAX_SEQ_LEN,
+    build_bert_input_tensors, build_session, clamp_text_for_tokenize, inference_run_error,
+    load_tokenizer_with_truncation, InferenceDevice, ModelSession, MAX_SEQ_LEN,
 };
+use super::gpu_worker::ModelBackend;
 
 /// Cross-encoder reranker wrapping an ONNX BERT sequence-classification model.
 ///
@@ -24,7 +23,12 @@ use super::dense::{
 /// Sequences are truncated to [`MAX_SEQ_LEN`] (512) — without this, long
 /// codebase chunks (e.g. minified JS) allocate multi‑GB tensors and OOM.
 pub struct Reranker {
-    session: Mutex<Session>,
+    backend: ModelBackend<RerankerModel>,
+    device: InferenceDevice,
+}
+
+pub(super) struct RerankerModel {
+    session: ModelSession,
     tokenizer: Tokenizer,
     device: InferenceDevice,
 }
@@ -35,23 +39,36 @@ impl Reranker {
     }
 
     pub fn load_with_device(model_dir: &Path, device: InferenceDevice) -> Result<Self> {
-        let weights = model_dir.join("model.onnx");
-        let tokenizer_path = model_dir.join("tokenizer.json");
+        Self::load_with_worker(model_dir, device, None)
+    }
 
-        let tokenizer = load_tokenizer_with_truncation(&tokenizer_path)?;
-
-        let session = build_session(&weights, device)
-            .with_context(|| format!("loading ONNX session {}", weights.display()))?;
-
-        Ok(Self {
-            session: Mutex::new(session),
-            tokenizer,
-            device,
-        })
+    pub(crate) fn load_with_worker(
+        model_dir: &Path,
+        device: InferenceDevice,
+        executable: Option<&Path>,
+    ) -> Result<Self> {
+        let backend = if device.is_gpu() {
+            ModelBackend::gpu(executable, model_dir, "reranker", device)?
+        } else {
+            ModelBackend::Local(RerankerModel::load(model_dir, device)?)
+        };
+        Ok(Self { backend, device })
     }
 
     pub fn device(&self) -> InferenceDevice {
-        self.device
+        if self.fallback_reason().is_some() {
+            InferenceDevice::Cpu
+        } else {
+            self.device
+        }
+    }
+
+    pub(crate) fn fallback_reason(&self) -> Option<&str> {
+        self.backend.reason()
+    }
+
+    pub(crate) fn enable_fallback(&mut self, notify: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.backend.enable_fallback(notify);
     }
 
     /// Score each (query, document) pair. Returns one f32 per document,
@@ -61,10 +78,41 @@ impl Reranker {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
+        self.backend.infer(
+            (query, documents, batch_size),
+            RerankerModel::load,
+            |model| model.rerank(query, documents, batch_size),
+        )
+    }
+}
+
+impl RerankerModel {
+    pub(super) fn load(model_dir: &Path, device: InferenceDevice) -> Result<Self> {
+        let weights = model_dir.join("model.onnx");
+        let tokenizer_path = model_dir.join("tokenizer.json");
+
+        let tokenizer = load_tokenizer_with_truncation(&tokenizer_path)?;
+
+        let session = build_session(&weights, device)
+            .with_context(|| format!("loading ONNX session {}", weights.display()))?;
+
+        Ok(Self {
+            session,
+            tokenizer,
+            device,
+        })
+    }
+
+    pub(super) fn rerank(
+        &self,
+        query: &str,
+        documents: &[impl AsRef<str>],
+        batch_size: usize,
+    ) -> Result<Vec<f32>> {
         let query_clipped = clamp_text_for_tokenize(query);
         let pair_texts: Vec<String> = documents
             .iter()
-            .map(|d| clamp_text_for_tokenize(d))
+            .map(|d| clamp_text_for_tokenize(d.as_ref()))
             .collect();
         let total_batches = pair_texts.len().div_ceil(batch_size.max(1));
         info!(
@@ -103,16 +151,15 @@ impl Reranker {
                 build_bert_input_tensors(&encodings, seq_len)?;
             let tokenize_ms = tok_start.elapsed().as_millis();
 
-            let mut session = self
-                .session
-                .lock()
-                .map_err(|_| anyhow!("reranker session lock poisoned"))?;
+            let mut session = self.session.lock_for_batch(batch, seq_len)?;
             let run_start = Instant::now();
-            let outputs = session.run(inputs! {
-                "input_ids" => input_ids,
-                "attention_mask" => attention_mask,
-                "token_type_ids" => token_type_ids,
-            })?;
+            let outputs = session
+                .run(inputs! {
+                    "input_ids" => input_ids,
+                    "attention_mask" => attention_mask,
+                    "token_type_ids" => token_type_ids,
+                })
+                .map_err(|error| inference_run_error(self.device, error))?;
             info!(
                 "reranker ORT run device={} batch={batch_idx}/{total_batches} size={batch} seq_len={seq_len} tokenize_ms={tokenize_ms} run_ms={}",
                 self.device.label(),

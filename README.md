@@ -66,6 +66,14 @@ CUDA followed by DirectML on Windows. Each model runs a startup probe and
 falls back independently. Settings shows the selected provider and any CPU
 fallback reason for each model. The header reports the dense embedder.
 
+CUDA checks available VRAM before loading a model and before each batch,
+allowing 768 MiB for the desktop and other applications. This is an estimate;
+other processes can still allocate memory during inference. If the check
+fails, GPU inference returns an error, or a GPU worker exits, MCP Nano
+retries the affected request on CPU. That model stays on CPU until restart.
+Set `MCP_NANO_DEVICE=cpu` before launch to avoid GPU allocation entirely
+for both models.
+
 | Variable | When | Values |
 | --- | --- | --- |
 | `MCP_NANO_DEVICE` | App startup | `auto` (default), `cpu`, `cuda`, `directml`. Explicit GPU choices fall back to CPU if unavailable. |

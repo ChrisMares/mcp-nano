@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
@@ -10,7 +10,11 @@ use ort::value::Tensor;
 use tokenizers::{Tokenizer, TruncationParams, TruncationStrategy};
 use tracing::debug;
 
+use super::gpu_worker::ModelBackend;
 use super::traits::{EncodeDocuments, EncodeQuery};
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+use super::cuda_memory::CudaMemory;
 
 /// BERT / MiniLM positional limit used by the bundled ONNX models.
 pub(crate) const MAX_SEQ_LEN: usize = 512;
@@ -34,13 +38,19 @@ pub(crate) fn clamp_text_for_tokenize(text: &str) -> String {
 /// The bundled model is `Snowflake/snowflake-arctic-embed-xs` (384-dim, 22M
 /// params) exported as ONNX.
 pub struct DenseEmbedder {
-    session: Mutex<Session>,
-    tokenizer: Tokenizer,
+    backend: ModelBackend<DenseModel>,
     dim: usize,
     device: InferenceDevice,
     /// Optional instruction prepended to queries (Snowflake/arctic-embed
     /// convention). Empty for models that don't use query prefixes.
     query_instruction: String,
+}
+
+pub(super) struct DenseModel {
+    session: ModelSession,
+    tokenizer: Tokenizer,
+    dim: usize,
+    device: InferenceDevice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,28 +90,26 @@ impl DenseEmbedder {
     }
 
     pub fn load_with_device(model_dir: &Path, device: InferenceDevice) -> Result<Self> {
-        let weights = model_dir.join("model.onnx");
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        let config_path = model_dir.join("config.json");
+        Self::load_with_worker(model_dir, device, None)
+    }
 
-        let tokenizer = load_tokenizer_with_truncation(&tokenizer_path)?;
-
-        let dim = read_hidden_size(&config_path).unwrap_or(384);
-
-        let session = build_session(&weights, device)
-            .with_context(|| format!("loading ONNX session {}", weights.display()))?;
-
-        // Snowflake/arctic-embed-xs does not require a query prefix per its
-        // model card. The field is kept as an extension point for models that
-        // do (e.g. some BGE/E5 variants prefix queries with "query: ").
-        let query_instruction = String::new();
+    pub(crate) fn load_with_worker(
+        model_dir: &Path,
+        device: InferenceDevice,
+        executable: Option<&Path>,
+    ) -> Result<Self> {
+        let dim = read_hidden_size(&model_dir.join("config.json")).unwrap_or(384);
+        let backend = if device.is_gpu() {
+            ModelBackend::gpu(executable, model_dir, "dense", device)?
+        } else {
+            ModelBackend::Local(DenseModel::load(model_dir, device)?)
+        };
 
         Ok(Self {
-            session: Mutex::new(session),
-            tokenizer,
+            backend,
             dim,
             device,
-            query_instruction,
+            query_instruction: String::new(),
         })
     }
 
@@ -110,14 +118,45 @@ impl DenseEmbedder {
     }
 
     pub fn device(&self) -> InferenceDevice {
-        self.device
+        if self.fallback_reason().is_some() {
+            InferenceDevice::Cpu
+        } else {
+            self.device
+        }
     }
 
-    fn encode_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    pub(crate) fn fallback_reason(&self) -> Option<&str> {
+        self.backend.reason()
+    }
+
+    pub(crate) fn enable_fallback(&mut self, notify: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.backend.enable_fallback(notify);
+    }
+}
+
+impl DenseModel {
+    pub(super) fn load(model_dir: &Path, device: InferenceDevice) -> Result<Self> {
+        let weights = model_dir.join("model.onnx");
+        let tokenizer = load_tokenizer_with_truncation(&model_dir.join("tokenizer.json"))?;
+        let dim = read_hidden_size(&model_dir.join("config.json")).unwrap_or(384);
+        let session = build_session(&weights, device)
+            .with_context(|| format!("loading ONNX session {}", weights.display()))?;
+        Ok(Self {
+            session,
+            tokenizer,
+            dim,
+            device,
+        })
+    }
+
+    fn encode_batch(&self, texts: &[impl AsRef<str>]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let clipped: Vec<String> = texts.iter().map(|t| clamp_text_for_tokenize(t)).collect();
+        let clipped: Vec<String> = texts
+            .iter()
+            .map(|t| clamp_text_for_tokenize(t.as_ref()))
+            .collect();
         let encodings = self
             .tokenizer
             .encode_batch(clipped, true)
@@ -134,16 +173,15 @@ impl DenseEmbedder {
         let (input_ids, attention_mask_t, token_type_ids, attention_mask) =
             build_bert_input_tensors(&encodings, seq_len)?;
 
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| anyhow!("dense embedder session lock poisoned"))?;
+        let mut session = self.session.lock_for_batch(batch, seq_len)?;
         let run_start = Instant::now();
-        let outputs = session.run(inputs! {
-            "input_ids" => input_ids,
-            "attention_mask" => attention_mask_t,
-            "token_type_ids" => token_type_ids,
-        })?;
+        let outputs = session
+            .run(inputs! {
+                "input_ids" => input_ids,
+                "attention_mask" => attention_mask_t,
+                "token_type_ids" => token_type_ids,
+            })
+            .map_err(|error| inference_run_error(self.device, error))?;
         debug!(
             "dense ORT run device={} batch={batch} seq_len={seq_len} elapsed_ms={}",
             self.device.label(),
@@ -190,7 +228,11 @@ impl DenseEmbedder {
         Ok(pooled)
     }
 
-    fn encode(&self, texts: &[String], batch_size: usize) -> Result<Vec<Vec<f32>>> {
+    pub(super) fn encode(
+        &self,
+        texts: &[impl AsRef<str>],
+        batch_size: usize,
+    ) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(batch_size.max(1)) {
             out.extend(self.encode_batch(chunk)?);
@@ -206,7 +248,7 @@ impl EncodeQuery for DenseEmbedder {
         } else {
             format!("{}{}", self.query_instruction, query)
         };
-        let mut vecs = self.encode(&[text], 1)?;
+        let mut vecs = self.encode_documents(&[&text], 1)?;
         Ok(vecs.remove(0))
     }
 
@@ -217,8 +259,13 @@ impl EncodeQuery for DenseEmbedder {
 
 impl EncodeDocuments for DenseEmbedder {
     fn encode_documents(&self, documents: &[&str], batch_size: usize) -> Result<Vec<Vec<f32>>> {
-        let owned: Vec<String> = documents.iter().map(|s| s.to_string()).collect();
-        self.encode(&owned, batch_size)
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.backend
+            .infer((documents, batch_size), DenseModel::load, |model| {
+                model.encode(documents, batch_size)
+            })
     }
 }
 
@@ -264,7 +311,54 @@ pub(crate) fn build_bert_input_tensors(
     Ok((input_ids, attention_mask_t, token_type_ids, attention_mask))
 }
 
-pub(crate) fn build_session(model_path: &Path, device: InferenceDevice) -> Result<Session> {
+pub(super) struct ModelSession {
+    session: Mutex<Session>,
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    cuda_memory: Option<CudaMemory>,
+}
+
+impl ModelSession {
+    pub(super) fn lock_for_batch(
+        &self,
+        _batch: usize,
+        _seq_len: usize,
+    ) -> Result<MutexGuard<'_, Session>> {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("ONNX session lock poisoned"))?;
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if let Some(memory) = &self.cuda_memory {
+            memory.check_batch(_batch, _seq_len)?;
+        }
+        Ok(session)
+    }
+}
+
+pub(super) fn inference_run_error(device: InferenceDevice, error: ort::Error) -> anyhow::Error {
+    if !device.is_gpu() {
+        return error.into();
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    if [
+        "failed to allocate",
+        "out of memory",
+        "out_of_memory",
+        "e_outofmemory",
+        "0x8007000e",
+    ]
+    .iter()
+    .any(|pattern| message.contains(pattern))
+    {
+        return anyhow::Error::from(error).context(format!(
+            "{} could not allocate GPU memory. Free GPU memory and retry, or start MCP Nano with MCP_NANO_DEVICE=cpu.",
+            device.label()
+        ));
+    }
+    anyhow::Error::from(error).context(format!("{} inference failed", device.label()))
+}
+
+pub(super) fn build_session(model_path: &Path, device: InferenceDevice) -> Result<ModelSession> {
     // Use most of the machine for CPU EP; GPU EP ignores this for the heavy
     // kernels but still benefits tokenizer/pre/post on the host.
     let threads = std::thread::available_parallelism()
@@ -281,14 +375,17 @@ pub(crate) fn build_session(model_path: &Path, device: InferenceDevice) -> Resul
         .with_intra_threads(threads)
         .map_err(|e| anyhow!("setting intra threads: {e}"))?;
 
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    let mut cuda_memory = None;
     let mut builder = match device {
         InferenceDevice::Cuda => {
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             {
-                let mut cuda = ort::ep::CUDA::default();
-                if let Some(id) = gpu_device_id()? {
-                    cuda = cuda.with_device_id(id);
-                }
+                let id = gpu_device_id()?.unwrap_or(0);
+                cuda_memory = Some(CudaMemory::new(id)?);
+                let cuda = ort::ep::CUDA::default()
+                    .with_device_id(id)
+                    .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested);
                 builder
                     .with_execution_providers([cuda.build().error_on_failure()])
                     .map_err(|e| anyhow!("registering CUDA execution provider: {e}"))?
@@ -344,7 +441,11 @@ pub(crate) fn build_session(model_path: &Path, device: InferenceDevice) -> Resul
     if let Some(_dir) = profile {
         verify_gpu_assignment(&mut session, device)?;
     }
-    Ok(session)
+    Ok(ModelSession {
+        session: Mutex::new(session),
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        cuda_memory,
+    })
 }
 
 #[cfg(any(

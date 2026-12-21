@@ -7,7 +7,7 @@ use super::c::{
 };
 use super::helpers::{
     chunks_with_remainder, find_child_of_kind, has_child_of_kind, member_chunk,
-    nearest_ancestor_name, node_text,
+    nearest_ancestor_name, node_text, walk_preorder,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, CppFields};
 
@@ -29,11 +29,13 @@ pub fn extract_chunks<'a>(
     deps: &[String],
 ) -> Vec<CodeChunk> {
     chunks_with_remainder(source, file_path, deps, |chunks, spans| {
-        extract_impl(&node, source, file_path, deps, chunks, spans)
+        walk_preorder(node, |node| {
+            extract_node(&node, source, file_path, deps, chunks, spans);
+        });
     })
 }
 
-fn extract_impl<'a>(
+fn extract_node<'a>(
     node: &Node<'a>,
     source: &[u8],
     file_path: &str,
@@ -92,11 +94,6 @@ fn extract_impl<'a>(
                 CodeChunkKind::Cpp,
             ));
         }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        extract_impl(&child, source, file_path, deps, chunks, spans);
     }
 }
 

@@ -6,7 +6,9 @@
 
 use tree_sitter::Node;
 
-use super::helpers::{chunks_with_remainder, collect_dependencies, new_chunk, node_text};
+use super::helpers::{
+    chunks_with_remainder, collect_dependencies, new_chunk, node_text, walk_preorder,
+};
 use crate::services::ingestion::types::{CFields, CodeChunk, CodeChunkKind, Parameter};
 
 const FUNCTION_NODE_TYPES: &[&str] = &["function_definition"];
@@ -53,22 +55,17 @@ pub(super) fn extract_declarator_name<'a>(
     node: Option<&Node<'a>>,
     source: &[u8],
 ) -> Option<String> {
-    let node = node?;
+    let mut pending = vec![*node?];
     let mut name: Option<String> = None;
-    if matches!(
-        node.kind(),
-        "identifier" | "field_identifier" | "type_identifier"
-    ) {
-        name = Some(node_text(node, source));
-    }
-    if matches!(node.kind(), "parameter_list" | "parameter_declaration") {
-        return name;
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(cn) = extract_declarator_name(Some(&child), source) {
-            name = Some(cn);
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" | "field_identifier" | "type_identifier" => {
+                name = Some(node_text(&node, source));
+            }
+            "parameter_list" | "parameter_declaration" => continue,
+            _ => {}
         }
+        push_named_children(node, &mut pending);
     }
     name
 }
@@ -102,20 +99,23 @@ fn extract_function_name_from_declarator<'a>(
 }
 
 pub(super) fn find_parameters_node<'a>(node: Option<&Node<'a>>) -> Option<Node<'a>> {
-    let node = node?;
-    if let Some(pn) = node.child_by_field_name("parameters") {
-        return Some(pn);
-    }
-    if node.kind() == "parameter_list" {
-        return Some(*node);
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(found) = find_parameters_node(Some(&child)) {
-            return Some(found);
+    let mut pending = vec![*node?];
+    while let Some(node) = pending.pop() {
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            return Some(parameters);
         }
+        if node.kind() == "parameter_list" {
+            return Some(node);
+        }
+        push_named_children(node, &mut pending);
     }
     None
+}
+
+fn push_named_children<'a>(node: Node<'a>, pending: &mut Vec<Node<'a>>) {
+    let start = pending.len();
+    pending.extend(node.named_children(&mut node.walk()));
+    pending[start..].reverse();
 }
 
 pub(super) fn extract_parameters<'a>(
@@ -231,11 +231,13 @@ pub fn extract_chunks<'a>(
     deps: &[String],
 ) -> Vec<CodeChunk> {
     chunks_with_remainder(source, file_path, deps, |chunks, spans| {
-        extract_impl(&node, source, file_path, deps, chunks, spans)
+        walk_preorder(node, |node| {
+            extract_node(&node, source, file_path, deps, chunks, spans);
+        });
     })
 }
 
-fn extract_impl<'a>(
+fn extract_node<'a>(
     node: &Node<'a>,
     source: &[u8],
     file_path: &str,
@@ -268,9 +270,5 @@ fn extract_impl<'a>(
             CodeChunkKind::C(fields),
         ));
         spans.push((node.start_byte(), node.end_byte()));
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        extract_impl(&child, source, file_path, deps, chunks, spans);
     }
 }

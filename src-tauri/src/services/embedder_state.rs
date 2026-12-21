@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tracing::info;
@@ -25,12 +26,19 @@ pub struct EmbedderState {
 impl EmbedderState {
     /// Load all three embedders from `resources/models/{arctic-embed-xs,minilm-l6-v2}`.
     pub fn load(models_dir: &Path) -> Result<Self> {
+        Self::load_with_worker(models_dir, None)
+    }
+
+    pub fn load_with_worker(models_dir: &Path, executable: Option<&Path>) -> Result<Self> {
         let preference = std::env::var("MCP_NANO_DEVICE").unwrap_or_default();
         let (devices, reason) = Self::embedding_devices(&preference);
         let (dense, cpu_reason) =
             Self::load_model("dense embedder", &devices, reason.clone(), |target| {
-                let model =
-                    DenseEmbedder::load_with_device(&models_dir.join("arctic-embed-xs"), target)?;
+                let model = DenseEmbedder::load_with_worker(
+                    &models_dir.join("arctic-embed-xs"),
+                    target,
+                    executable,
+                )?;
                 let vector = model.encode_query("Embedding capability check")?;
                 anyhow::ensure!(
                     vector.iter().any(|v| *v != 0.0),
@@ -40,7 +48,11 @@ impl EmbedderState {
             })?;
         let (reranker, reranker_cpu_reason) =
             Self::load_model("reranker", &devices, reason, |target| {
-                let model = Reranker::load_with_device(&models_dir.join("minilm-l6-v2"), target)?;
+                let model = Reranker::load_with_worker(
+                    &models_dir.join("minilm-l6-v2"),
+                    target,
+                    executable,
+                )?;
                 let scores = model.rerank("capability check", &["test document"], 1)?;
                 anyhow::ensure!(scores.len() == 1, "missing reranker result");
                 Ok(model)
@@ -55,14 +67,21 @@ impl EmbedderState {
             reranker.device().label()
         );
 
-        Ok(Self {
+        let mut state = Self {
             dense,
             reranker,
             bm25: Bm25Embedder::new(),
             device_mode,
             cpu_reason,
             reranker_cpu_reason,
-        })
+        };
+        state.on_device_change(Arc::new(|| {}));
+        Ok(state)
+    }
+
+    pub(crate) fn on_device_change(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
+        self.dense.enable_fallback(notify.clone());
+        self.reranker.enable_fallback(notify);
     }
 
     fn load_model<T>(
@@ -113,6 +132,9 @@ impl EmbedderState {
     }
 
     pub fn device_mode(&self) -> &str {
+        if self.dense.fallback_reason().is_some() {
+            return "CPU (GPU fallback)";
+        }
         &self.device_mode
     }
 
@@ -128,13 +150,13 @@ impl EmbedderState {
                 role: "Dense".to_string(),
                 model: "Snowflake Arctic Embed XS".to_string(),
                 device: self.dense.device().label().to_string(),
-                cpu_reason: self.cpu_reason.clone(),
+                cpu_reason: self.dense.fallback_reason().map(str::to_owned).or_else(|| self.cpu_reason.clone()),
             },
             ModelStatusResponse {
                 role: "Reranking".to_string(),
                 model: "MS MARCO MiniLM L6 v2".to_string(),
                 device: self.reranker.device().label().to_string(),
-                cpu_reason: self.reranker_cpu_reason.clone(),
+                cpu_reason: self.reranker.fallback_reason().map(str::to_owned).or_else(|| self.reranker_cpu_reason.clone()),
             },
         ]
     }

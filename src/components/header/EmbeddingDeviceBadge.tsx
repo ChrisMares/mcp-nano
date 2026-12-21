@@ -23,9 +23,10 @@ const EmbeddingDeviceBadge: React.FC = () => {
   const device = status?.embedding_device ?? null;
   const ready = status?.embedders_ready ?? false;
 
+  const reason = status?.model_statuses?.find((model) => model.role === "Dense")?.cpu_reason;
   const label = ready ? shortLabel(device) : "…";
   const title = ready
-    ? `Embedding device: ${device ?? "unknown"}`
+    ? [`Embedding device: ${device ?? "unknown"}`, reason].filter(Boolean).join(". ")
     : "Embedders loading…";
   const gpu = ready && isGpu(device) && !isFallback(device);
   const fallback = ready && isFallback(device);
@@ -56,7 +57,7 @@ const EmbeddingDeviceBadge: React.FC = () => {
                 : "bg-muted-foreground"
         }`}
       />
-      <span className="font-semibold">{label}</span>
+      <span className="font-semibold">{fallback ? "CPU fallback" : label}</span>
     </span>
   );
 };
