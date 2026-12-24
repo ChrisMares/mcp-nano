@@ -548,24 +548,25 @@ impl IngestionService {
         let collected_extractions = extractions.into_inner().unwrap_or_default();
 
         if is_codebase && !collected_extractions.is_empty() {
-            if let Some(repo) = repo_name_for_dispatch.filter(|s| !s.is_empty()) {
-                let file_count = collected_extractions.len();
-                progress(99, Some("Resolving code graph...".to_string())).await;
-                match self
-                    .graph
-                    .index_repo_extractions_with_cancel(repo, collected_extractions, &cancel)
-                    .await
-                {
-                    Ok(summary) => info!(
-                        "process_zip_upload: graph indexed repo={repo} files={file_count} resolved={} failed={}",
-                        summary.resolved,
-                        summary.failed
-                    ),
-                    Err(e) if crate::worker::cancel::is_job_cancelled(&e) => {
-                        return Err(e);
-                    }
-                    Err(e) => error!("process_zip_upload: graph index failed for {repo}: {e:#}"),
+            let repo = repo_name_for_dispatch
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(STANDALONE_REPO);
+            let file_count = collected_extractions.len();
+            progress(99, Some("Resolving code graph...".to_string())).await;
+            match self
+                .graph
+                .index_repo_extractions_with_cancel(repo, collected_extractions, &cancel)
+                .await
+            {
+                Ok(summary) => info!(
+                    "process_zip_upload: graph indexed repo={repo} files={file_count} resolved={} failed={}",
+                    summary.resolved,
+                    summary.failed
+                ),
+                Err(e) if crate::worker::cancel::is_job_cancelled(&e) => {
+                    return Err(e);
                 }
+                Err(e) => error!("process_zip_upload: graph index failed for {repo}: {e:#}"),
             }
         }
 
@@ -711,6 +712,14 @@ impl IngestionService {
                         "process_code_file_upload: graph index failed for {graph_repo}/{resolved_graph_path}: {e:#}"
                     );
                 }
+            } else if let Err(e) = self
+                .graph
+                .delete_file(graph_repo, &resolved_graph_path)
+                .await
+            {
+                error!(
+                    "process_code_file_upload: graph cleanup failed for {graph_repo}/{resolved_graph_path}: {e:#}"
+                );
             }
         }
         finish_upload(
@@ -894,28 +903,33 @@ impl IngestionService {
             let t0 = std::time::Instant::now();
             let (mut code_chunks, maybe_ext) =
                 catch_sync_panic(&format!("code chunker {path_display}"), || {
-                    let docs = ingestion::code_chunker::chunk_file_to_documents(
-                        &path_buf,
-                        repo,
-                        name_override.as_deref(),
-                        &self.code_splitter,
-                        CODE_CHUNK_SIZE,
-                    );
-                    let ext = ingestion::code_chunker::read_file_text(&path_buf)
-                        .ok()
-                        .and_then(|src| {
+                    match ingestion::code_chunker::read_file_text(&path_buf) {
+                        Ok(src) => {
                             let lang = ingestion::code_chunker::language_for_file(
                                 &path_buf,
                                 Some(&src),
-                            )?;
-                            let e = graph::extract_file(graph_repo, graph_path, lang, &src);
-                            if e.nodes.is_empty() {
-                                None
-                            } else {
-                                Some(e)
-                            }
-                        });
-                    (docs, ext)
+                            );
+                            let docs = ingestion::code_chunker::chunk_source_to_documents(
+                                &path_buf,
+                                &src,
+                                lang,
+                                repo,
+                                name_override.as_deref(),
+                                &self.code_splitter,
+                                CODE_CHUNK_SIZE,
+                            );
+                            let ext = lang.and_then(|l| {
+                                let e = graph::extract_file(graph_repo, graph_path, l, &src);
+                                if e.nodes.is_empty() {
+                                    None
+                                } else {
+                                    Some(e)
+                                }
+                            });
+                            (docs, ext)
+                        }
+                        Err(_) => (Vec::new(), None),
+                    }
                 })?;
             if let Some(ref ext) = maybe_ext {
                 for chunk in &mut code_chunks {
@@ -1094,7 +1108,7 @@ impl IngestionService {
         );
 
         let texts: Vec<String> = chunks.iter().map(|c| c.chunk_embedding_text()).collect();
-        let documents: Vec<String> = chunks.iter().map(|c| c.content.clone()).collect();
+        let documents: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
 
         // Each forward pass pads to its longest input, so batching texts of
         // similar length avoids wasting compute on padding tokens. Results are
@@ -1151,9 +1165,31 @@ impl IngestionService {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let mut meta = c.chunk_metadata();
+                let mut meta = serde_json::Map::new();
                 for (k, v) in &extra_meta {
-                    meta.insert(k.clone(), v.clone());
+                    if !is_reserved_payload_key(k) {
+                        meta.insert(k.clone(), v.clone());
+                    }
+                }
+                for (k, v) in c.chunk_metadata() {
+                    meta.insert(k, v);
+                }
+                // Re-apply authoritative extra_meta fields (like path/repo_name/group)
+                // without overwriting chunk-specific fields like content/node_id/chunk_index.
+                for key in [
+                    "file_name",
+                    "path",
+                    "doc_type",
+                    "repo_name",
+                    "group",
+                    "file_lines",
+                    "file_bytes",
+                    "zip_filename",
+                    "created_at",
+                ] {
+                    if let Some(v) = extra_meta.get(key) {
+                        meta.insert(key.to_string(), v.clone());
+                    }
                 }
                 if !meta.contains_key("chunk_index") {
                     meta.insert("chunk_index".into(), serde_json::Value::from(i as i64));
@@ -1162,9 +1198,23 @@ impl IngestionService {
             })
             .collect();
 
+        let repo_scope = extra_meta
+            .get("repo_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let path_scope = extra_meta
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let ids: Vec<Uuid> = chunks
             .iter()
-            .map(|c| Uuid::parse_str(&c.id).unwrap_or_else(|_| Uuid::new_v4()))
+            .enumerate()
+            .map(|(i, c)| {
+                Uuid::parse_str(&c.id).unwrap_or_else(|_| {
+                    let key = format!("{collection}|{repo_scope}|{path_scope}|{}|{i}", c.id);
+                    Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
+                })
+            })
             .collect();
 
         progress(
@@ -1238,6 +1288,7 @@ fn split_document_chunks_with_progress(
     // reported count never moves backwards.
     let completed = AtomicUsize::new(0);
     let output_chunks = AtomicUsize::new(0);
+    let report_guard = std::sync::Mutex::new(0usize);
     let per_document: Vec<Vec<ingestion::DocumentChunk>> = chunks
         .into_par_iter()
         .map(|chunk| {
@@ -1264,15 +1315,17 @@ fn split_document_chunks_with_progress(
                 }
             }
             output_chunks.fetch_add(doc_out.len(), Ordering::SeqCst);
-            // Avoid one database/event write per PDF page while preserving
-            // useful visibility for very large documents.
             let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
             if done == total || done.is_multiple_of(100) {
-                report(ChunkingProgress {
-                    completed: done,
-                    total,
-                    output_chunks: output_chunks.load(Ordering::SeqCst),
-                });
+                let mut high = report_guard.lock().unwrap_or_else(|e| e.into_inner());
+                if done > *high {
+                    *high = done;
+                    report(ChunkingProgress {
+                        completed: done,
+                        total,
+                        output_chunks: output_chunks.load(Ordering::SeqCst),
+                    });
+                }
             }
             doc_out
         })
@@ -1384,6 +1437,31 @@ pub(crate) fn upload_conditions(
 /// group, user-provided metadata, and `file_lines`/`file_bytes` for data
 /// files. Chunk-specific fields (chunk_index, content) are added by the
 /// caller.
+fn is_reserved_payload_key(key: &str) -> bool {
+    matches!(
+        key,
+        "content"
+            | "code"
+            | "file_name"
+            | "path"
+            | "doc_type"
+            | "repo_name"
+            | "group"
+            | "chunk_index"
+            | "created_at"
+            | "node_id"
+            | "start_line"
+            | "end_line"
+            | "file_lines"
+            | "file_bytes"
+            | "symbol"
+            | "qualified_symbol"
+            | "calls"
+            | "members"
+            | "type"
+    )
+}
+
 fn build_base_metadata(
     file_name: &str,
     repo_path: &str,
@@ -1393,6 +1471,13 @@ fn build_base_metadata(
     data_stats: Option<file_filters::DataFileStats>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
+    if let Some(serde_json::Value::Object(user_meta)) = &options.metadata {
+        for (k, v) in user_meta {
+            if !is_reserved_payload_key(k) {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
     map.insert("file_name".into(), file_name.into());
     map.insert("path".into(), repo_path.into());
     map.insert("doc_type".into(), doc_type.into());
@@ -1401,11 +1486,6 @@ fn build_base_metadata(
     }
     if let Some(group) = &options.group {
         map.insert("group".into(), group.as_str().into());
-    }
-    if let Some(serde_json::Value::Object(user_meta)) = &options.metadata {
-        for (k, v) in user_meta {
-            map.insert(k.clone(), v.clone());
-        }
     }
     if let Some(stats) = data_stats {
         map.insert("file_lines".into(), stats.lines.into());
@@ -1444,11 +1524,7 @@ pub fn repo_name_from_zip_filename(zip_filename: &str) -> String {
 }
 
 fn enforce_max_chunk_chars(chunks: Vec<ingestion::DocumentChunk>) -> Vec<ingestion::DocumentChunk> {
-    // Chunks are independent; splitting oversized ones is CPU-bound, so run it
-    // in parallel. `flat_map` preserves input order, and each child's
-    // `chunk_index` is derived locally from its parent, so the output matches
-    // the previous sequential loop exactly.
-    chunks
+    let mut out: Vec<ingestion::DocumentChunk> = chunks
         .into_par_iter()
         .map(|chunk| {
             if chunk.content.chars().count() <= MAX_CHUNK_CHARS {
@@ -1457,17 +1533,21 @@ fn enforce_max_chunk_chars(chunks: Vec<ingestion::DocumentChunk>) -> Vec<ingesti
             ingestion::types::hard_split_chars(&chunk.content, MAX_CHUNK_CHARS)
                 .into_iter()
                 .enumerate()
-                .map(|(i, piece)| {
+                .map(|(part_idx, piece)| {
                     let mut child = chunk.clone();
-                    child.id = Uuid::new_v4().to_string();
+                    child.id = format!("{}-part-{part_idx}", chunk.id);
                     child.content = piece;
-                    child.chunk_index = chunk.chunk_index + i as i64;
+                    child.metadata.remove("code");
                     child
                 })
                 .collect()
         })
         .flatten()
-        .collect()
+        .collect();
+    for (idx, chunk) in out.iter_mut().enumerate() {
+        chunk.chunk_index = idx as i64;
+    }
+    out
 }
 
 fn unzip_to(zip_path: &str, dest: &Path) -> Result<()> {
@@ -1722,6 +1802,30 @@ mod tests {
         assert!(s3 >= e0 || s3 >= 20);
         assert!(e3 <= 99);
         assert!(s3 < e3);
+    }
+
+    #[test]
+    fn build_base_metadata_protects_reserved_fields() {
+        let opts = EmbeddingOptions {
+            collection: None,
+            repo_name: Some("my-repo".into()),
+            group: None,
+            filter_test_files: None,
+            code_files_only: None,
+            metadata: Some(serde_json::json!({
+                "content": "hijacked",
+                "file_name": "evil.rs",
+                "repo_name": "other-repo",
+                "node_id": "fake-node",
+                "custom_tag": "kept"
+            })),
+        };
+        let m = build_base_metadata("a.rs", "src/a.rs", "rs", Some("my-repo"), &opts, None);
+        assert_eq!(m.get("repo_name").and_then(|v| v.as_str()), Some("my-repo"));
+        assert_eq!(m.get("file_name").and_then(|v| v.as_str()), Some("a.rs"));
+        assert!(!m.contains_key("content"));
+        assert!(!m.contains_key("node_id"));
+        assert_eq!(m.get("custom_tag").and_then(|v| v.as_str()), Some("kept"));
     }
 
     fn test_splitters() -> Option<(TextSplitter<Tokenizer>, MarkdownSplitter<Tokenizer>)> {

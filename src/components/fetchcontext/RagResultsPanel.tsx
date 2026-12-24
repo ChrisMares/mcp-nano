@@ -1,9 +1,10 @@
 import React, { useRef, useState } from "react";
-import { Copy, Check, ChevronsDownUp, ChevronsUpDown } from "lucide-react";
+import { Copy, Check, ChevronsDownUp, ChevronsUpDown, Network } from "lucide-react";
 import { JsonView, collapseAllNested, allExpanded, darkStyles, defaultStyles } from "react-json-view-lite";
 import "react-json-view-lite/dist/index.css";
 import { btnCopy } from "@/styles/classes";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { openGraphViewer } from "@/utils/apicalls";
 import type { RagResponse } from "@/types/rag";
 
 interface Props {
@@ -30,12 +31,35 @@ const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
     if (next) setTimeout(() => scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }), 50);
   };
 
+  const topGraphTarget = data?.results
+    .map((item) => {
+      const nodeId = typeof item.metadata?.node_id === "string" ? item.metadata.node_id : "";
+      const repo = typeof item.metadata?.repo_name === "string" ? item.metadata.repo_name : undefined;
+      return nodeId ? { nodeId, repo } : null;
+    })
+    .find((entry) => entry !== null);
+
   return (
     <div>
       <div className="flex items-center justify-between mb-2">
         <h2 className="text-lg font-semibold text-foreground">Results</h2>
         {data && (
           <div className="flex items-center gap-2">
+            {topGraphTarget && (
+              <button
+                onClick={() =>
+                  void openGraphViewer({
+                    repo: topGraphTarget.repo,
+                    nodeId: topGraphTarget.nodeId,
+                  })
+                }
+                className={btnCopy}
+                title="Open top result in native Code Graph viewer"
+              >
+                <Network size={14} />
+                Open in Graph
+              </button>
+            )}
             <button onClick={handleToggleExpand} className={btnCopy} title={expanded ? "Collapse all" : "Expand all"}>
               {expanded ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
               {expanded ? "Collapse" : "Expand All"}

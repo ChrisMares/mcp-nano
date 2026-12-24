@@ -55,19 +55,40 @@ pub(super) fn extract_declarator_name<'a>(
     node: Option<&Node<'a>>,
     source: &[u8],
 ) -> Option<String> {
-    let mut pending = vec![*node?];
-    let mut name: Option<String> = None;
-    while let Some(node) = pending.pop() {
-        match node.kind() {
+    let mut cur = *node?;
+    loop {
+        match cur.kind() {
             "identifier" | "field_identifier" | "type_identifier" => {
-                name = Some(node_text(&node, source));
+                return Some(node_text(&cur, source));
             }
-            "parameter_list" | "parameter_declaration" => continue,
-            _ => {}
+            "pointer_declarator"
+            | "array_declarator"
+            | "function_declarator"
+            | "init_declarator"
+            | "attributed_declarator" => {
+                cur = cur.child_by_field_name("declarator")?;
+            }
+            "reference_declarator" | "parenthesized_declarator" => {
+                cur = cur
+                    .child_by_field_name("declarator")
+                    .or_else(|| cur.named_child(0))?;
+            }
+            "parameter_list" | "parameter_declaration" => return None,
+            _ => {
+                let mut pending = vec![cur];
+                while let Some(n) = pending.pop() {
+                    match n.kind() {
+                        "identifier" | "field_identifier" | "type_identifier" => {
+                            return Some(node_text(&n, source));
+                        }
+                        "parameter_list" | "parameter_declaration" => continue,
+                        _ => push_named_children(n, &mut pending),
+                    }
+                }
+                return None;
+            }
         }
-        push_named_children(node, &mut pending);
     }
-    name
 }
 
 fn extract_function_name_from_declarator<'a>(
@@ -128,7 +149,10 @@ pub(super) fn extract_parameters<'a>(
     };
     let mut cursor = node.walk();
     for param in node.named_children(&mut cursor) {
-        if param.kind() == "parameter_declaration" {
+        if matches!(
+            param.kind(),
+            "parameter_declaration" | "optional_parameter_declaration"
+        ) {
             let name_node = param
                 .child_by_field_name("declarator")
                 .or_else(|| param.child_by_field_name("name"));
@@ -147,11 +171,19 @@ pub(super) fn extract_parameters<'a>(
                     continue;
                 }
             }
-            if !param_type.is_empty() {
+            if !param_type.is_empty() && param_type != "void" {
                 parameters.push(Parameter::new(param_type, String::new()));
             }
         } else if param.kind() == "variadic_parameter" {
             parameters.push(Parameter::new("...", String::new()));
+        } else if param.kind() == "variadic_parameter_declaration" {
+            let name_node = param.child_by_field_name("declarator");
+            let name = name_node
+                .and_then(|n| extract_declarator_name(Some(&n), source))
+                .unwrap_or_else(|| "...".to_string());
+            let param_text = node_text(&param, source);
+            let param_type = extract_param_type_from_text(param_text.trim(), Some(&name));
+            parameters.push(Parameter::new(name, param_type));
         }
     }
     parameters
@@ -193,15 +225,24 @@ fn declarator_pointer_suffix<'a>(node: &Node<'a>, source: &[u8]) -> String {
 }
 
 pub(super) fn extract_return_type<'a>(node: &Node<'a>, source: &[u8]) -> Option<String> {
+    if let Some(decl) = node.child_by_field_name("declarator") {
+        let mut cursor = decl.walk();
+        for ch in decl.named_children(&mut cursor) {
+            if ch.kind() == "trailing_return_type" {
+                let text = node_text(&ch, source);
+                let clean = text.trim().strip_prefix("->").unwrap_or(&text).trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
     let suffix = node
         .child_by_field_name("declarator")
         .map(|d| declarator_pointer_suffix(&d, source))
         .unwrap_or_default();
     if let Some(tn) = node.child_by_field_name("type") {
         return Some(format!("{}{}", node_text(&tn, source), suffix));
-    }
-    if let Some(specs) = node.child_by_field_name("declaration_specifiers") {
-        return Some(format!("{}{}", node_text(&specs, source), suffix));
     }
     let declarator = node.child_by_field_name("declarator");
     let mut cursor = node.walk();

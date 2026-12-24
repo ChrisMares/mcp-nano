@@ -18,9 +18,12 @@ use super::cuda_memory::CudaMemory;
 
 /// BERT / MiniLM positional limit used by the bundled ONNX models.
 pub(crate) const MAX_SEQ_LEN: usize = 512;
-/// Cap text fed to the HF tokenizer. ~4 chars/token → plenty for 512 tokens.
-/// Prevents multi‑MB source maps / minified blobs from burning seconds on CPU.
-pub(crate) const MAX_TOKENIZE_CHARS: usize = 4_000;
+/// Cap text fed to the HF tokenizer. Aligned with MAX_CHUNK_CHARS so chunks
+/// within the ingestion budget aren't silently char-clipped before tokenization.
+pub(crate) const MAX_TOKENIZE_CHARS: usize = 6_000;
+/// Required query-only prefix for `Snowflake/snowflake-arctic-embed-xs`.
+pub(crate) const ARCTIC_QUERY_INSTRUCTION: &str =
+    "Represent this sentence for searching relevant passages: ";
 
 pub(crate) fn clamp_text_for_tokenize(text: &str) -> String {
     if text.chars().count() <= MAX_TOKENIZE_CHARS {
@@ -32,11 +35,9 @@ pub(crate) fn clamp_text_for_tokenize(text: &str) -> String {
 /// Dense text embedder wrapping an ONNX BERT model via ONNX Runtime.
 ///
 /// Loads `model.onnx` and `tokenizer.json`. Forward pass produces token-level
-/// hidden states (`last_hidden_state`); we mean-pool over non-pad tokens
-/// (mask-aware) to get one vector per input.
-///
-/// The bundled model is `Snowflake/snowflake-arctic-embed-xs` (384-dim, 22M
-/// params) exported as ONNX.
+/// hidden states (`last_hidden_state`); we take the CLS token
+/// (`last_hidden_state[:, 0, :]`) and L2-normalize to match
+/// `Snowflake/snowflake-arctic-embed-xs` (384-dim, 22M params).
 pub struct DenseEmbedder {
     backend: ModelBackend<DenseModel>,
     dim: usize,
@@ -98,18 +99,18 @@ impl DenseEmbedder {
         device: InferenceDevice,
         executable: Option<&Path>,
     ) -> Result<Self> {
-        let dim = read_hidden_size(&model_dir.join("config.json")).unwrap_or(384);
+        let (dim, heads) = read_model_config(&model_dir.join("config.json"));
         let backend = if device.is_gpu() {
             ModelBackend::gpu(executable, model_dir, "dense", device)?
         } else {
-            ModelBackend::Local(DenseModel::load(model_dir, device)?)
+            ModelBackend::Local(DenseModel::load_with_config(model_dir, device, dim, heads)?)
         };
 
         Ok(Self {
             backend,
             dim,
             device,
-            query_instruction: String::new(),
+            query_instruction: ARCTIC_QUERY_INSTRUCTION.to_string(),
         })
     }
 
@@ -136,10 +137,19 @@ impl DenseEmbedder {
 
 impl DenseModel {
     pub(super) fn load(model_dir: &Path, device: InferenceDevice) -> Result<Self> {
+        let (dim, heads) = read_model_config(&model_dir.join("config.json"));
+        Self::load_with_config(model_dir, device, dim, heads)
+    }
+
+    fn load_with_config(
+        model_dir: &Path,
+        device: InferenceDevice,
+        dim: usize,
+        heads: usize,
+    ) -> Result<Self> {
         let weights = model_dir.join("model.onnx");
         let tokenizer = load_tokenizer_with_truncation(&model_dir.join("tokenizer.json"))?;
-        let dim = read_hidden_size(&model_dir.join("config.json")).unwrap_or(384);
-        let session = build_session(&weights, device)
+        let session = build_session(&weights, device, dim, heads)
             .with_context(|| format!("loading ONNX session {}", weights.display()))?;
         Ok(Self {
             session,
@@ -170,7 +180,7 @@ impl DenseModel {
             .clamp(1, MAX_SEQ_LEN);
         let batch = encodings.len();
 
-        let (input_ids, attention_mask_t, token_type_ids, attention_mask) =
+        let (input_ids, attention_mask_t, token_type_ids) =
             build_bert_input_tensors(&encodings, seq_len)?;
 
         let mut session = self.session.lock_for_batch(batch, seq_len)?;
@@ -198,32 +208,23 @@ impl DenseModel {
             "unexpected last_hidden_state shape {out_shape:?}"
         );
 
-        // Mask-aware mean pool over seq_len.
+        // CLS-token pooling (`last_hidden_state[:, 0, :]`) + L2 normalization,
+        // matching the `Snowflake/snowflake-arctic-embed-xs` model contract.
         let mut pooled = Vec::with_capacity(batch);
         for b in 0..batch {
-            let mut acc = vec![0.0f32; hidden_dim];
-            let mut count = 0.0f32;
-            for s in 0..seq_len {
-                let m = attention_mask[b * seq_len + s] as f32;
-                if m == 0.0 {
-                    continue;
-                }
-                count += m;
-                let base = (b * seq_len + s) * hidden_dim;
-                for h in 0..hidden_dim {
-                    acc[h] += hidden[base + h] * m;
-                }
-            }
-            if count > 0.0 {
-                for v in &mut acc {
-                    *v /= count;
-                }
-            }
+            let base = b * seq_len * hidden_dim;
+            let mut vec = hidden[base..base + hidden_dim].to_vec();
             anyhow::ensure!(
-                acc.iter().all(|v| v.is_finite()),
+                vec.iter().all(|v| v.is_finite()),
                 "non-finite dense embedding"
             );
-            pooled.push(acc);
+            let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if norm > 0.0 && norm.is_finite() {
+                for v in &mut vec {
+                    *v /= norm;
+                }
+            }
+            pooled.push(vec);
         }
         Ok(pooled)
     }
@@ -249,7 +250,8 @@ impl EncodeQuery for DenseEmbedder {
             format!("{}{}", self.query_instruction, query)
         };
         let mut vecs = self.encode_documents(&[&text], 1)?;
-        Ok(vecs.remove(0))
+        vecs.pop()
+            .ok_or_else(|| anyhow!("dense embedder returned no vector for query"))
     }
 
     fn dim(&self) -> usize {
@@ -262,17 +264,24 @@ impl EncodeDocuments for DenseEmbedder {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        self.backend
+        let vecs = self
+            .backend
             .infer((documents, batch_size), DenseModel::load, |model| {
                 model.encode(documents, batch_size)
-            })
+            })?;
+        anyhow::ensure!(
+            vecs.len() == documents.len(),
+            "dense embedder returned {} vectors for {} documents",
+            vecs.len(),
+            documents.len()
+        );
+        Ok(vecs)
     }
 }
 
 /// Zero-pad a batch of encodings to `seq_len` and build the three BERT
-/// input tensors. Also returns the unpadded attention mask values so
-/// callers can do mask-aware pooling over the model outputs.
-pub(crate) type BertInputTensors = (Tensor<i64>, Tensor<i64>, Tensor<i64>, Vec<i64>);
+/// input tensors.
+pub(crate) type BertInputTensors = (Tensor<i64>, Tensor<i64>, Tensor<i64>);
 
 pub(crate) fn build_bert_input_tensors(
     encodings: &[tokenizers::Encoding],
@@ -306,9 +315,9 @@ pub(crate) fn build_bert_input_tensors(
 
     let shape = vec![batch as i64, seq_len as i64];
     let input_ids = Tensor::from_array((shape.clone(), input_ids))?;
-    let attention_mask_t = Tensor::from_array((shape.clone(), attention_mask.clone()))?;
+    let attention_mask_t = Tensor::from_array((shape.clone(), attention_mask))?;
     let token_type_ids = Tensor::from_array((shape, token_type_ids))?;
-    Ok((input_ids, attention_mask_t, token_type_ids, attention_mask))
+    Ok((input_ids, attention_mask_t, token_type_ids))
 }
 
 pub(super) struct ModelSession {
@@ -358,7 +367,13 @@ pub(super) fn inference_run_error(device: InferenceDevice, error: ort::Error) ->
     anyhow::Error::from(error).context(format!("{} inference failed", device.label()))
 }
 
-pub(super) fn build_session(model_path: &Path, device: InferenceDevice) -> Result<ModelSession> {
+pub(super) fn build_session(
+    model_path: &Path,
+    device: InferenceDevice,
+    hidden_size: usize,
+    num_attention_heads: usize,
+) -> Result<ModelSession> {
+    let _ = (hidden_size, num_attention_heads);
     // Use most of the machine for CPU EP; GPU EP ignores this for the heavy
     // kernels but still benefits tokenizer/pre/post on the host.
     let threads = std::thread::available_parallelism()
@@ -382,7 +397,7 @@ pub(super) fn build_session(model_path: &Path, device: InferenceDevice) -> Resul
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             {
                 let id = gpu_device_id()?.unwrap_or(0);
-                cuda_memory = Some(CudaMemory::new(id)?);
+                cuda_memory = Some(CudaMemory::new(id, hidden_size, num_attention_heads)?);
                 let cuda = ort::ep::CUDA::default()
                     .with_device_id(id)
                     .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested);
@@ -495,10 +510,25 @@ fn verify_gpu_assignment(session: &mut Session, device: InferenceDevice) -> Resu
     Ok(())
 }
 
-fn read_hidden_size(config_path: &Path) -> Option<usize> {
-    let text = std::fs::read_to_string(config_path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("hidden_size")?.as_u64().map(|n| n as usize)
+pub(super) fn read_model_config(config_path: &Path) -> (usize, usize) {
+    let parsed: Option<serde_json::Value> = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let hidden = parsed
+        .as_ref()
+        .and_then(|v| v.get("hidden_size"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(384);
+    let heads = parsed
+        .as_ref()
+        .and_then(|v| v.get("num_attention_heads"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(12);
+    (hidden, heads)
 }
 
 pub(crate) fn load_tokenizer_with_truncation(tokenizer_path: &Path) -> Result<Tokenizer> {

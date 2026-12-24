@@ -5,6 +5,9 @@ fn main() {
     if let Some(status) = mcp_nano_lib::services::embedders::run_gpu_worker_if_requested() {
         std::process::exit(status);
     }
+    if let Some(status) = mcp_nano_lib::graph_viewer::run_if_requested() {
+        std::process::exit(status);
+    }
 
     #[cfg(target_os = "linux")]
     {

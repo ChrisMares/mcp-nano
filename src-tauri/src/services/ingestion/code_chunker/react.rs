@@ -8,7 +8,7 @@ use super::helpers::{
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, Parameter, ReactFields};
 
-const JSX_TYPES: &[&str] = &["jsx_element", "jsx_self_closing_element", "jsx_fragment"];
+const JSX_TYPES: &[&str] = &["jsx_element", "jsx_self_closing_element"];
 
 pub use super::js::extract_dependencies;
 
@@ -56,6 +56,13 @@ fn extract_props<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> Vec<P
     let Some(node) = parameters_node else {
         return props;
     };
+    if node.kind() == "identifier" {
+        let name = node_text(node, source);
+        if !name.is_empty() {
+            props.push(Parameter::new(name, String::new()));
+        }
+        return props;
+    }
     let mut cursor = node.walk();
     for param in node.named_children(&mut cursor) {
         match param.kind() {
@@ -64,31 +71,80 @@ fn extract_props<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> Vec<P
                     .child_by_field_name("pattern")
                     .or_else(|| param.child_by_field_name("name"));
                 let type_node = param.child_by_field_name("type");
+                let ptype = type_node
+                    .map(|t| {
+                        node_text(&t, source)
+                            .trim_start_matches(':')
+                            .trim()
+                            .to_string()
+                    })
+                    .unwrap_or_default();
                 if let Some(n) = name_node {
-                    let name = node_text(&n, source);
-                    let ptype = type_node.map(|t| node_text(&t, source)).unwrap_or_default();
-                    props.push(Parameter::new(name, ptype));
+                    if n.kind() == "object_pattern" {
+                        extract_object_pattern_props(&n, &ptype, source, &mut props);
+                    } else {
+                        let name = node_text(&n, source);
+                        if !name.is_empty() {
+                            props.push(Parameter::new(name, ptype));
+                        }
+                    }
                 }
             }
             "object_pattern" => {
-                let mut cur2 = param.walk();
-                for prop_node in param.named_children(&mut cur2) {
-                    if prop_node.kind() == "property_identifier" {
-                        let name = node_text(&prop_node, source);
-                        let mut ptype = String::new();
-                        if let Some(next) = prop_node.next_named_sibling() {
-                            if next.kind() == "type_annotation" {
-                                ptype = node_text(&next, source);
-                            }
-                        }
-                        props.push(Parameter::new(name, ptype));
-                    }
+                extract_object_pattern_props(&param, "", source, &mut props);
+            }
+            "identifier" => {
+                let name = node_text(&param, source);
+                if !name.is_empty() {
+                    props.push(Parameter::new(name, String::new()));
                 }
             }
             _ => {}
         }
     }
     props
+}
+
+fn extract_object_pattern_props<'a>(
+    pattern: &Node<'a>,
+    parent_type: &str,
+    source: &[u8],
+    props: &mut Vec<Parameter>,
+) {
+    let mut cur = pattern.walk();
+    for prop_node in pattern.named_children(&mut cur) {
+        match prop_node.kind() {
+            "shorthand_property_identifier_pattern" | "property_identifier" => {
+                let name = node_text(&prop_node, source);
+                if !name.is_empty() {
+                    props.push(Parameter::new(name, parent_type.to_string()));
+                }
+            }
+            "pair_pattern" => {
+                if let Some(key) = prop_node.child_by_field_name("key") {
+                    let name = node_text(&key, source);
+                    if !name.is_empty() {
+                        props.push(Parameter::new(name, parent_type.to_string()));
+                    }
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = prop_node.child_by_field_name("left") {
+                    let name = node_text(&left, source);
+                    if !name.is_empty() {
+                        props.push(Parameter::new(name, parent_type.to_string()));
+                    }
+                }
+            }
+            "rest_pattern" => {
+                let name = node_text(&prop_node, source);
+                if !name.is_empty() {
+                    props.push(Parameter::new(name, parent_type.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// `use*` hooks called anywhere under `node`, de-duplicated in call order.
@@ -146,7 +202,9 @@ fn function_fields<'a>(
     parent_component: Option<String>,
     is_exported: bool,
 ) -> ReactFields {
-    let parameters_node = function.child_by_field_name("parameters");
+    let parameters_node = function
+        .child_by_field_name("parameters")
+        .or_else(|| function.child_by_field_name("parameter"));
     let mut hooks_used = Vec::new();
     if let Some(body) = function.child_by_field_name("body") {
         collect_hooks(&body, source, &mut hooks_used);
@@ -342,12 +400,44 @@ fn extract_class_component<'a>(
         return;
     };
     let mut props = Vec::new();
-    if let Some(tp) = node.child_by_field_name("type_parameters") {
-        let mut cursor = tp.walk();
-        for child in tp.named_children(&mut cursor) {
-            if child.kind() == "type_identifier" {
-                props.push(Parameter::new("props", node_text(&child, source)));
-                break;
+    // Look for `extends React.Component<Props>` type arguments on `class_heritage`.
+    let mut hc = node.walk();
+    for ch in node.named_children(&mut hc) {
+        if ch.kind() == "class_heritage" {
+            let mut ec = ch.walk();
+            for clause in ch.named_children(&mut ec) {
+                if clause.kind() == "extends_clause" {
+                    if let Some(ta) = clause.child_by_field_name("type_arguments") {
+                        if let Some(first_arg) = ta.named_child(0) {
+                            let ptype = node_text(&first_arg, source);
+                            if !ptype.is_empty() {
+                                props.push(Parameter::new("props", ptype));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if props.is_empty() {
+        if let Some(tp) = node.child_by_field_name("type_parameters") {
+            let mut cursor = tp.walk();
+            for child in tp.named_children(&mut cursor) {
+                let target = if child.kind() == "type_parameter" {
+                    child.child_by_field_name("name").or_else(|| child.named_child(0))
+                } else if child.kind() == "type_identifier" {
+                    Some(child)
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    let text = node_text(&t, source);
+                    if !text.is_empty() {
+                        props.push(Parameter::new("props", text));
+                        break;
+                    }
+                }
             }
         }
     }
@@ -391,6 +481,7 @@ fn extract_react<'a>(
             if first_char.is_uppercase() && contains_jsx(node) {
                 spans.push(span_with_export(node));
                 extract_functional_component(node, source, file_path, deps, chunks);
+                return;
             } else if is_hook(&name) {
                 spans.push(span_with_export(node));
                 let fields = function_fields(node, name, source, None, is_exported(node));
@@ -401,12 +492,14 @@ fn extract_react<'a>(
                     "hook",
                     deps,
                 ));
+                return;
             }
         }
-    } else if node.kind() == "class_declaration" {
+    } else if matches!(node.kind(), "class_declaration" | "abstract_class_declaration") {
         if has_component_superclass(node, source) {
             spans.push(span_with_export(node));
             extract_class_component(node, source, file_path, deps, chunks);
+            return;
         }
     } else if node.kind() == "lexical_declaration" {
         let mut cursor = node.walk();
@@ -442,6 +535,7 @@ fn extract_react<'a>(
                 }
             }
         }
+        return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {

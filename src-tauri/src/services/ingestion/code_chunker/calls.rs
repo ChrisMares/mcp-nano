@@ -289,8 +289,10 @@ fn callee_node<'a>(node: &Node<'a>) -> Option<Node<'a>> {
         }
         // Java: `obj.method(...)` keeps the method name in `name`.
         "method_invocation" => node.child_by_field_name("name"),
-        // `new Foo(...)` in JS/TS, Java, and C#.
-        "new_expression" => node.child_by_field_name("constructor"),
+        // `new Foo(...)` in JS/TS, C++, Java, and C#.
+        "new_expression" => node
+            .child_by_field_name("constructor")
+            .or_else(|| node.child_by_field_name("type")),
         "object_creation_expression" => node.child_by_field_name("type"),
         _ => None,
     }
@@ -348,6 +350,10 @@ fn last_name(node: &Node, source: &[u8]) -> Option<String> {
         "identifier" | "property_identifier" | "field_identifier" | "type_identifier" | "name" => {
             Some(node_text(node, source)).filter(|text| is_identifier(text))
         }
+        "generic_type" | "generic_name" => node
+            .child_by_field_name("name")
+            .or_else(|| node.named_child(0))
+            .and_then(|child| last_name(&child, source)),
         _ => {
             for field in ["name", "field", "property", "attribute", "function", "type"] {
                 if let Some(child) = node.child_by_field_name(field) {

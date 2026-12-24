@@ -160,6 +160,104 @@ impl GraphService {
         self.store.has_repo_graph(repo_name).await
     }
 
+    pub async fn list_repos(&self) -> Result<Vec<RepoGraphStats>> {
+        self.store.list_repos().await
+    }
+
+    pub async fn load_file_graph(&self, repo_name: &str, max_nodes: usize) -> Result<Subgraph> {
+        self.store.load_file_graph(repo_name, max_nodes).await
+    }
+
+    pub async fn load_symbol_graph(&self, repo_name: &str, max_nodes: usize) -> Result<Subgraph> {
+        self.store.load_symbol_graph(repo_name, max_nodes).await
+    }
+
+    pub async fn search_nodes(
+        &self,
+        repo_name: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<GraphNode>> {
+        self.store.search_nodes(repo_name, query, limit).await
+    }
+
+    pub async fn get_repo_kind_counts(
+        &self,
+        repo_name: &str,
+    ) -> Result<(
+        std::collections::HashMap<NodeKind, i64>,
+        std::collections::HashMap<EdgeKind, i64>,
+    )> {
+        self.store.get_repo_kind_counts(repo_name).await
+    }
+
+    pub async fn find_edges_in_repo_between(
+        &self,
+        repo_name: &str,
+        node_ids: &std::collections::HashSet<String>,
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<GraphEdge>> {
+        self.store
+            .find_edges_in_repo_between(repo_name, node_ids, kinds)
+            .await
+    }
+
+    pub async fn load_direct_connections(
+        &self,
+        node_id: &str,
+        allowed_node_kinds: &[NodeKind],
+        allowed_edge_kinds: &[EdgeKind],
+        depth: usize,
+    ) -> Result<(Vec<GraphNode>, Vec<GraphEdge>)> {
+        self.store
+            .load_direct_connections(node_id, allowed_node_kinds, allowed_edge_kinds, depth)
+            .await
+    }
+
+    pub async fn load_filtered_graph(
+        &self,
+        repo_name: &str,
+        node_kind_groups: &[Vec<NodeKind>],
+        edge_kinds: &[EdgeKind],
+        max_nodes: usize,
+    ) -> Result<Subgraph> {
+        self.store
+            .load_filtered_graph(repo_name, node_kind_groups, edge_kinds, max_nodes)
+            .await
+    }
+
+    pub async fn search_nodes_by_kinds(
+        &self,
+        repo_name: &str,
+        node_kinds: &[NodeKind],
+        tokens: &[String],
+        limit: usize,
+    ) -> Result<Vec<GraphNode>> {
+        self.store
+            .search_nodes_by_kinds(repo_name, node_kinds, tokens, limit)
+            .await
+    }
+
+    pub async fn get_node_by_id(&self, node_id: &str) -> Result<Option<GraphNode>> {
+        self.store.get_node_by_id(node_id).await
+    }
+
+    pub async fn find_edges_between_nodes(
+        &self,
+        node_ids: &[String],
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<GraphEdge>> {
+        self.store.find_edges_between_nodes(node_ids, kinds).await
+    }
+
+    pub async fn get_file_record(
+        &self,
+        repo_name: &str,
+        file_path: &str,
+    ) -> Result<Option<GraphFile>> {
+        self.store.get_file_record(repo_name, file_path).await
+    }
+
     pub async fn get_repo_stats(&self, repo_name: &str) -> Result<RepoGraphStats> {
         self.store.get_repo_stats(repo_name).await
     }
@@ -249,6 +347,41 @@ impl GraphService {
     }
 }
 
+fn strip_generics_in_qualified_symbol(qs: &str) -> String {
+    let mut out = String::with_capacity(qs.len());
+    let mut depth = 0usize;
+    for ch in qs.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn chunk_type_matches_node_kind(chunk_type: &str, kind: NodeKind) -> bool {
+    match chunk_type {
+        "class_definition" | "class_declaration" | "class_specifier" | "record_declaration" => {
+            matches!(kind, NodeKind::Class | NodeKind::Component)
+        }
+        "struct_item" | "struct_specifier" | "struct_declaration" => kind == NodeKind::Struct,
+        "enum_item" | "enum_declaration" => kind == NodeKind::Enum,
+        "interface_declaration" => kind == NodeKind::Interface,
+        "trait_item" => kind == NodeKind::Trait,
+        "type_alias_declaration" | "type_item" => kind == NodeKind::TypeAlias,
+        "functional_component" | "class_component" => kind == NodeKind::Component,
+        "method_declaration" | "method_definition" | "constructor_declaration" => {
+            matches!(kind, NodeKind::Method | NodeKind::Function)
+        }
+        "function_definition" | "function_declaration" | "function_item" | "hook" => {
+            matches!(kind, NodeKind::Function | NodeKind::Method | NodeKind::Component)
+        }
+        _ => true,
+    }
+}
+
 pub fn match_chunk_node<'a>(
     extraction: &'a FileExtraction,
     symbol: Option<&str>,
@@ -260,26 +393,63 @@ pub fn match_chunk_node<'a>(
     }
 
     if let Some(qs) = qualified_symbol.filter(|s| !s.is_empty()) {
-        let alt_qs = if qs.contains("::") {
-            qs.replace("::", ".")
-        } else {
-            qs.replace('.', "::")
-        };
+        let stripped = strip_generics_in_qualified_symbol(qs);
+        let candidates = [
+            qs.to_string(),
+            stripped.clone(),
+            if stripped.contains("::") {
+                stripped.replace("::", ".")
+            } else {
+                stripped.replace('.', "::")
+            },
+        ];
         if let Some(hit) = extraction.nodes.iter().find(|n| {
-            n.kind != NodeKind::File && (n.qualified_name == qs || n.qualified_name == alt_qs)
+            n.kind != NodeKind::File
+                && chunk_type_matches_node_kind(chunk_type, n.kind)
+                && candidates.contains(&n.qualified_name)
+        }) {
+            return Some(hit);
+        }
+        if let Some(hit) = extraction.nodes.iter().find(|n| {
+            n.kind != NodeKind::File && candidates.contains(&n.qualified_name)
+        }) {
+            return Some(hit);
+        }
+        // Suffix match for nested C++/Java/Rust scopes (e.g. chunker `B::foo` vs extractor `A::B::foo`).
+        let suffix_colon = format!("::{stripped}");
+        let suffix_dot = format!(".{stripped}");
+        if let Some(hit) = extraction.nodes.iter().find(|n| {
+            n.kind != NodeKind::File
+                && chunk_type_matches_node_kind(chunk_type, n.kind)
+                && (n.qualified_name.ends_with(&suffix_colon)
+                    || n.qualified_name.ends_with(&suffix_dot))
         }) {
             return Some(hit);
         }
     }
 
     if let Some(sym) = symbol.filter(|s| !s.is_empty()) {
+        let stripped_sym = strip_generics_in_qualified_symbol(sym);
+        if let Some(hit) = extraction.nodes.iter().find(|n| {
+            n.kind != NodeKind::File
+                && chunk_type_matches_node_kind(chunk_type, n.kind)
+                && (n.name == sym || n.name == stripped_sym)
+        }) {
+            return Some(hit);
+        }
         if let Some(hit) = extraction
             .nodes
             .iter()
-            .find(|n| n.kind != NodeKind::File && n.name == sym)
+            .find(|n| n.kind != NodeKind::File && (n.name == sym || n.name == stripped_sym))
         {
             return Some(hit);
         }
+    }
+
+    let has_symbol_hint = qualified_symbol.is_some_and(|s| !s.is_empty())
+        || symbol.is_some_and(|s| !s.is_empty());
+    if has_symbol_hint {
+        return None;
     }
 
     extraction.nodes.iter().find(|n| n.kind == NodeKind::File)
@@ -288,6 +458,7 @@ pub fn match_chunk_node<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::ingestion::code_chunker::Language;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     async fn test_service() -> (tempfile::TempDir, GraphService) {
@@ -338,6 +509,7 @@ mod tests {
             signature: None,
             visibility: None,
             is_exported: true,
+            is_default_export: false,
             is_async: false,
             is_static: false,
             is_abstract: false,
@@ -948,5 +1120,872 @@ impl Engine {
             elapsed.as_secs() < 5,
             "C++ scale resolution took too long: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn csharp_interfaces_di_generics_and_file_edges_resolve_across_namespaces() {
+        use crate::services::ingestion::code_chunker::Language;
+
+        let (_dir, svc) = test_service().await;
+        let repo = "bfg-demo";
+
+        let exts = vec![
+            extract_file(
+                repo,
+                "src/BFG/BFG.Business.Core/Products/Interfaces/IPimCoreManager.cs",
+                Language::CSharp,
+                "namespace BFG.Business.Core.Products.Interfaces;\n\
+                 public interface IPimCoreManager {\n\
+                     string Get(int id);\n\
+                 }\n",
+            ),
+            extract_file(
+                repo,
+                "src/BFG/BFG.Business.Core/Products/PimCoreManager.cs",
+                Language::CSharp,
+                "using BFG.Business.Core.Products.Interfaces;\n\
+                 public class PimCoreManager : IPimCoreManager {\n\
+                     public string Get(int id) { return \"ok\"; }\n\
+                 }\n",
+            ),
+            extract_file(
+                repo,
+                "src/BFG/BFG.App.ProductApi/Controllers/ProductController.cs",
+                Language::CSharp,
+                "using BFG.Business.Core.Products.Interfaces;\n\
+                 public class ProductController {\n\
+                     private readonly IPimCoreManager _mgr;\n\
+                     public ProductController(IPimCoreManager mgr) { _mgr = mgr; }\n\
+                 }\n",
+            ),
+            extract_file(
+                repo,
+                "src/BFG/BFG.Business.Core/ECommerce/ShoppingCartManager.cs",
+                Language::CSharp,
+                "using BFG.Business.Core.Products.Interfaces;\n\
+                 public class ShoppingCartManager(IPimCoreManager _pimMgr) {\n\
+                     public string Check() { return _pimMgr.Get(1); }\n\
+                 }\n",
+            ),
+            extract_file(
+                repo,
+                "src/BFG/BFG.Web/Configuration/BFGServicesConfig.cs",
+                Language::CSharp,
+                "using BFG.Business.Core.Products.Interfaces;\n\
+                 using BFG.Business.Core.Products;\n\
+                 public class BFGServicesConfig {\n\
+                     public void Configure(IServiceCollection services) {\n\
+                         services.AddScoped<IPimCoreManager, PimCoreManager>();\n\
+                     }\n\
+                 }\n",
+            ),
+        ];
+
+        svc.index_repo_extractions(repo, &exts).await.unwrap();
+
+        let iface = &svc
+            .store()
+            .get_nodes_by_name(repo, "IPimCoreManager")
+            .await
+            .unwrap()[0];
+        assert_eq!(iface.kind, NodeKind::Interface);
+
+        let incoming = svc
+            .store()
+            .get_incoming_edges(&iface.id, &[])
+            .await
+            .unwrap();
+        assert!(
+            incoming.iter().any(|e| e.kind == EdgeKind::Implements),
+            "expected PimCoreManager --implements--> IPimCoreManager, got {incoming:?}"
+        );
+        let ref_sources: Vec<String> = incoming
+            .iter()
+            .filter(|e| e.kind == EdgeKind::References)
+            .map(|e| e.source.clone())
+            .collect();
+        assert!(
+            ref_sources.len() >= 3,
+            "expected ProductController, ShoppingCartManager (C# 12 primary ctor), and Configure to reference IPimCoreManager, got {incoming:?}"
+        );
+
+        // File-level roll-up: IPimCoreManager.cs must have incoming file-to-file Imports edges from ALL 4 consumers!
+        let iface_file_id = ids::file_node_id(
+            repo,
+            "src/BFG/BFG.Business.Core/Products/Interfaces/IPimCoreManager.cs",
+        );
+        let file_incoming = svc
+            .store()
+            .get_incoming_edges(&iface_file_id, &[EdgeKind::Imports])
+            .await
+            .unwrap();
+        assert_eq!(
+            file_incoming.len(),
+            4,
+            "expected PimCoreManager.cs, ProductController.cs, ShoppingCartManager.cs, and BFGServicesConfig.cs to link to IPimCoreManager.cs, got {file_incoming:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn typescript_and_rust_interfaces_and_traits_resolve_type_references() {
+        use crate::services::ingestion::code_chunker::Language;
+
+        let (_dir, svc) = test_service().await;
+
+        let ts_repo = "ts-iface-demo";
+        let ts_exts = vec![
+            extract_file(
+                ts_repo,
+                "src/types.ts",
+                Language::TypeScript,
+                "export interface AuthClient { token(): string; }\n",
+            ),
+            extract_file(
+                ts_repo,
+                "src/service.ts",
+                Language::TypeScript,
+                "import { AuthClient } from './types';\n\
+                 export class UserService {\n\
+                     client: AuthClient;\n\
+                     constructor(c: AuthClient) { this.client = c; }\n\
+                 }\n",
+            ),
+        ];
+        svc.index_repo_extractions(ts_repo, &ts_exts).await.unwrap();
+        let auth_iface = &svc
+            .store()
+            .get_nodes_by_name(ts_repo, "AuthClient")
+            .await
+            .unwrap()[0];
+        let ts_in = svc
+            .store()
+            .get_incoming_edges(&auth_iface.id, &[EdgeKind::References])
+            .await
+            .unwrap();
+        assert!(
+            !ts_in.is_empty(),
+            "expected UserService to reference AuthClient interface"
+        );
+
+        let rs_repo = "rs-trait-demo";
+        let rs_exts = vec![
+            extract_file(
+                rs_repo,
+                "src/store.rs",
+                Language::Rust,
+                "pub trait Storage { fn save(&self); }\n",
+            ),
+            extract_file(
+                rs_repo,
+                "src/app.rs",
+                Language::Rust,
+                "use crate::store::Storage;\n\
+                 pub fn persist<S: Storage>(s: &S) { s.save(); }\n",
+            ),
+        ];
+        svc.index_repo_extractions(rs_repo, &rs_exts).await.unwrap();
+        let storage_trait = &svc
+            .store()
+            .get_nodes_by_name(rs_repo, "Storage")
+            .await
+            .unwrap()[0];
+        let rs_in = svc
+            .store()
+            .get_incoming_edges(&storage_trait.id, &[EdgeKind::References])
+            .await
+            .unwrap();
+        assert!(
+            !rs_in.is_empty(),
+            "expected persist<S: Storage> to reference Storage trait"
+        );
+    }
+
+    #[tokio::test]
+    async fn react_nested_src_imports_prop_components_barrels_dynamic_lazy_and_default_exports() {
+        use crate::services::ingestion::code_chunker::Language;
+
+        let (_dir, svc) = test_service().await;
+        let repo = "sfa-react-demo";
+
+        let exts = vec![
+            extract_file(
+                repo,
+                "react/src/hooks/useOrder.ts",
+                Language::TypeScript,
+                "export const useOrder = (sel: any) => sel({});\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/SplashScreen.tsx",
+                Language::TypeScriptTsx,
+                "const SlashScreen = () => <div>Loading...</div>;\n\
+                 export default SlashScreen;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/Snackbar.tsx",
+                Language::TypeScriptTsx,
+                "const Snackbar = () => <div>Unused local snackbar</div>;\n\
+                 export default Snackbar;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/grid/DateCell.tsx",
+                Language::TypeScriptTsx,
+                "const DateCell = () => <td />;\n\
+                 export default DateCell;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/grid/NumberCell.tsx",
+                Language::TypeScriptTsx,
+                "const NumberCell = () => <td />;\n\
+                 export default NumberCell;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/grid/ColumnMenu.tsx",
+                Language::TypeScriptTsx,
+                "const ColumnMenu = () => <div />;\n\
+                 export default ColumnMenu;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/order/OrderitemGridHeader.tsx",
+                Language::TypeScriptTsx,
+                "const OrderItemGridHeader = () => <header />;\n\
+                 export default OrderItemGridHeader;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/icons/Search.tsx",
+                Language::TypeScriptTsx,
+                "import { createSvgIcon } from '@mui/material';\n\
+                 export default createSvgIcon(<svg><path d=\"M0 0\" /></svg>, 'Search');\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/auth/LoginJWT.tsx",
+                Language::TypeScriptTsx,
+                "const LoginJWT = () => <form />;\n\
+                 export default LoginJWT;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/auth/index.tsx",
+                Language::TypeScriptTsx,
+                "export { default as LoginJWT } from './LoginJWT';\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/pages/NotFound.tsx",
+                Language::TypeScriptTsx,
+                "const NotFound = () => <h1>404</h1>;\n\
+                 export default NotFound;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/components/order/ActivityGrid.tsx",
+                Language::TypeScriptTsx,
+                "import { useMemo } from 'react';\n\
+                 import { Snackbar } from '@mui/material';\n\
+                 import DateCell from 'src/components/grid/DateCell';\n\
+                 import NumberCell from 'src/components/grid/NumberCell';\n\
+                 import ColumnMenu from '@/components/grid/ColumnMenu';\n\
+                 import { useOrder } from 'src/hooks/useOrder';\n\
+                 import SearchIcon from 'src/icons/Search';\n\
+                 import OrderItemGridHeader from './OrderItemGridHeader';\n\
+                 import { LoginJWT } from '../auth';\n\
+                 const PopperComponent = () => <div />;\n\
+                 const ActivityGrid = () => {\n\
+                     const deleteItem = useOrder((s: any) => s.deleteItem);\n\
+                     const dateCell = useMemo(() => (p: any) => <DateCell {...p} />, []);\n\
+                     const cells = { data: NumberCell };\n\
+                     return (\n\
+                         <div>\n\
+                             <OrderItemGridHeader />\n\
+                             <LoginJWT />\n\
+                             <SearchIcon />\n\
+                             <Snackbar />\n\
+                             <Grid columnMenu={ColumnMenu} PopperComponent={PopperComponent} cells={cells} cell={dateCell} />\n\
+                         </div>\n\
+                     );\n\
+                 };\n\
+                 export default ActivityGrid;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/routes.tsx",
+                Language::TypeScriptTsx,
+                "import { lazy } from 'react';\n\
+                 const NotFound = Loadable(lazy(() => import('./pages/NotFound')));\n\
+                 const routes = [{ path: '*', element: <NotFound /> }];\n\
+                 export default routes;\n",
+            ),
+            extract_file(
+                repo,
+                "react/src/App.tsx",
+                Language::TypeScriptTsx,
+                "import SplashScreen from './components/SplashScreen';\n\
+                 import ActivityGrid from './components/order/ActivityGrid';\n\
+                 const App = () => <main><SplashScreen /><ActivityGrid /></main>;\n\
+                 export default App;\n",
+            ),
+        ];
+
+        svc.index_repo_extractions(repo, &exts).await.unwrap();
+
+        let grid = &svc
+            .store()
+            .get_nodes_by_name(repo, "ActivityGrid")
+            .await
+            .unwrap()[0];
+        let grid_out = svc.store().get_outgoing_edges(&grid.id, &[]).await.unwrap();
+        let mut target_names: Vec<String> = Vec::new();
+        for e in &grid_out {
+            if let Some(n) = svc.store().get_node_by_id(&e.target).await.unwrap() {
+                target_names.push(n.name);
+            }
+        }
+        for expected in [
+            "DateCell",
+            "NumberCell",
+            "ColumnMenu",
+            "PopperComponent",
+            "OrderItemGridHeader",
+            "LoginJWT",
+            "Search",
+            "useOrder",
+        ] {
+            assert!(
+                target_names.iter().any(|n| n == expected),
+                "expected ActivityGrid to connect to {expected}, got {target_names:?}"
+            );
+        }
+        assert!(
+            !target_names.iter().any(|n| n == "Snackbar"),
+            "external @mui/material Snackbar must NOT link to unused local Snackbar.tsx, got {target_names:?}"
+        );
+
+        // Local closures inside ActivityGrid must NOT be extracted as standalone Function nodes.
+        assert!(
+            svc.store()
+                .get_nodes_by_name(repo, "deleteItem")
+                .await
+                .unwrap()
+                .is_empty(),
+            "deleteItem selector must not become a standalone Function node"
+        );
+        assert!(
+            svc.store()
+                .get_nodes_by_name(repo, "dateCell")
+                .await
+                .unwrap()
+                .is_empty(),
+            "dateCell render helper must not become a standalone Function node"
+        );
+
+        // Default export with mismatched internal name (SplashScreen -> SlashScreen).
+        let slash = &svc
+            .store()
+            .get_nodes_by_name(repo, "SlashScreen")
+            .await
+            .unwrap()[0];
+        assert!(slash.is_exported, "export default SlashScreen must set is_exported");
+        let slash_in = svc
+            .store()
+            .get_incoming_edges(&slash.id, &[EdgeKind::Calls])
+            .await
+            .unwrap();
+        assert_eq!(
+            slash_in.len(),
+            1,
+            "expected App -> SlashScreen via default import, got {slash_in:?}"
+        );
+
+        // Dynamic lazy import in routes.tsx connects both file-to-file Imports and Calls -> NotFound.
+        let routes_file_id = ids::file_node_id(repo, "react/src/routes.tsx");
+        let not_found_file_id = ids::file_node_id(repo, "react/src/pages/NotFound.tsx");
+        let routes_imports = svc
+            .store()
+            .get_outgoing_edges(&routes_file_id, &[EdgeKind::Imports])
+            .await
+            .unwrap();
+        assert!(
+            routes_imports.iter().any(|e| e.target == not_found_file_id),
+            "expected routes.tsx --imports--> NotFound.tsx via dynamic import(), got {routes_imports:?}"
+        );
+        let not_found = &svc
+            .store()
+            .get_nodes_by_name(repo, "NotFound")
+            .await
+            .unwrap()[0];
+        let nf_in = svc
+            .store()
+            .get_incoming_edges(&not_found.id, &[EdgeKind::Calls])
+            .await
+            .unwrap();
+        assert_eq!(
+            nf_in.len(),
+            1,
+            "expected routes.tsx --calls--> NotFound, got {nf_in:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_lifecycle_delete_restore_failed_import_and_disambiguation() {
+        let (_dir, svc) = test_service().await;
+        let repo = "inc_lifecycle";
+
+        // 1. Upload a.ts before b.ts exists (failed import + failed call).
+        let a_src = "import { helper } from './b';\nexport function run() { return helper(); }\n";
+        let ext_a = extract_file(repo, "src/a.ts", Language::TypeScript, a_src);
+        svc.index_single_file_extraction(repo, "src/a.ts", &ext_a)
+            .await
+            .unwrap();
+
+        // 2. Upload b.ts later -> both failed import and failed call should resolve!
+        let b_src = "export function helper() { return 42; }\n";
+        let ext_b = extract_file(repo, "src/b.ts", Language::TypeScript, b_src);
+        svc.index_single_file_extraction(repo, "src/b.ts", &ext_b)
+            .await
+            .unwrap();
+
+        let helper_nodes = svc.store().get_nodes_by_name(repo, "helper").await.unwrap();
+        assert_eq!(helper_nodes.len(), 1);
+        let callers = svc.get_callers(&helper_nodes[0].id, 1).await.unwrap();
+        assert_eq!(callers.len(), 1, "expected a.run -> b.helper after b.ts arrives");
+
+        // 3. Replace b.ts with helper removed, then restore helper -> call edge must come back!
+        let b_empty = "export function other() { return 0; }\n";
+        let ext_b_empty = extract_file(repo, "src/b.ts", Language::TypeScript, b_empty);
+        svc.index_single_file_extraction(repo, "src/b.ts", &ext_b_empty)
+            .await
+            .unwrap();
+        svc.index_single_file_extraction(repo, "src/b.ts", &ext_b)
+            .await
+            .unwrap();
+        let helper_nodes = svc.store().get_nodes_by_name(repo, "helper").await.unwrap();
+        let callers = svc.get_callers(&helper_nodes[0].id, 1).await.unwrap();
+        assert_eq!(callers.len(), 1, "expected a.run -> b.helper restored after symbol removal/restore");
+
+        // 4. Delete b.ts via delete_file, then re-upload b.ts -> incoming call must still restore!
+        svc.delete_file(repo, "src/b.ts").await.unwrap();
+        svc.index_single_file_extraction(repo, "src/b.ts", &ext_b)
+            .await
+            .unwrap();
+        let helper_nodes = svc.store().get_nodes_by_name(repo, "helper").await.unwrap();
+        let callers = svc.get_callers(&helper_nodes[0].id, 1).await.unwrap();
+        assert_eq!(callers.len(), 1, "expected a.run -> b.helper restored after delete_file + re-upload");
+    }
+
+    #[tokio::test]
+    async fn resolver_guards_reexports_default_imports_external_imports_and_scoped_npm() {
+        let (_dir, svc) = test_service().await;
+        let repo = "resolver_guards";
+
+        let files = [
+            // Non-reexported import in b.ts should NOT be followed from c.ts
+            ("src/a.ts", Language::TypeScript, "export function secret() { return 1; }\n"),
+            ("src/b.ts", Language::TypeScript, "import { secret } from './a';\nexport function wrapper() { return secret(); }\n"),
+            ("src/c.ts", Language::TypeScript, "import { secret } from './b';\nexport function consumer() { return secret(); }\n"),
+            // Default export should bind to `beta`, NOT first named export `alpha`
+            ("src/mod.ts", Language::TypeScript, "export function alpha() {}\nexport default function beta() {}\n"),
+            ("src/caller.ts", Language::TypeScript, "import gamma from './mod';\nexport function go() { gamma(); }\n"),
+            // Scoped npm `@mui/material` must NOT match local `src/mui/material.ts`
+            ("src/mui/material.ts", Language::TypeScript, "export function Button() {}\n"),
+            ("src/page.ts", Language::TypeScript, "import { Button } from '@mui/material';\nexport function render() { Button(); }\n"),
+            // Python external import `from requests import get` must NOT match unrelated `local.py::get`
+            ("py/local.py", Language::Python, "def get(url):\n    return url\n"),
+            ("py/client.py", Language::Python, "from requests import get\ndef fetch():\n    return get('u')\n"),
+        ];
+
+        let extractions: Vec<FileExtraction> = files
+            .iter()
+            .map(|(p, l, s)| extract_file(repo, p, *l, s))
+            .collect();
+        svc.index_repo_extractions(repo, &extractions).await.unwrap();
+
+        let beta = &svc.store().get_nodes_by_name(repo, "beta").await.unwrap()[0];
+        let alpha = &svc.store().get_nodes_by_name(repo, "alpha").await.unwrap()[0];
+        assert_eq!(svc.get_callers(&beta.id, 1).await.unwrap().len(), 1, "default import gamma must resolve to beta");
+        assert_eq!(svc.get_callers(&alpha.id, 1).await.unwrap().len(), 0, "default import gamma must not resolve to alpha");
+
+        let mui_btn = &svc.store().get_nodes_by_name(repo, "Button").await.unwrap()[0];
+        assert_eq!(svc.get_callers(&mui_btn.id, 1).await.unwrap().len(), 0, "@mui/material must not resolve to src/mui/material.ts");
+
+        let py_get = &svc.store().get_nodes_by_name(repo, "get").await.unwrap()[0];
+        assert_eq!(svc.get_callers(&py_get.id, 1).await.unwrap().len(), 0, "from requests import get must not bind to py/local.py::get");
+
+        let consumer = &svc.store().get_nodes_by_name(repo, "consumer").await.unwrap()[0];
+        let consumer_calls = svc.store().get_outgoing_edges(&consumer.id, &[EdgeKind::Calls]).await.unwrap();
+        assert!(
+            consumer_calls.iter().all(|e| e.provenance != Some(EdgeProvenance::Import)),
+            "non-reexported import in b.ts must not produce Import-provenance edge from c.ts"
+        );
+    }
+
+    #[tokio::test]
+    async fn extractors_handle_turbofish_traits_js_extends_java_static_cpp_refs_and_python_scopes() {
+        // Rust: turbofish `Foo::<T>::bar()`, trait method signature, nested fn not Method
+        let rs = extract_file(
+            "r",
+            "src/lib.rs",
+            Language::Rust,
+            "pub trait Storage { fn save(&self); }\n\
+             pub struct Foo;\n\
+             impl Foo {\n\
+                 pub fn bar() {\n\
+                     fn inner() {}\n\
+                     inner();\n\
+                 }\n\
+             }\n\
+             pub fn run() { Foo::<u32>::bar(); }\n",
+        );
+        assert!(rs.nodes.iter().any(|n| n.qualified_name == "Storage::save" && n.kind == NodeKind::Method));
+        assert!(rs.nodes.iter().any(|n| n.name == "inner" && n.kind == NodeKind::Function));
+        assert!(rs.unresolved_refs.iter().any(|u| u.reference_name == "Foo::bar" && u.reference_kind == EdgeKind::Calls));
+
+        // JS: `class Child extends Base {}`
+        let js = extract_file(
+            "r",
+            "src/child.js",
+            Language::JavaScript,
+            "class Child extends Base { run() {} }\n",
+        );
+        assert!(js.unresolved_refs.iter().any(|u| u.reference_name == "Base" && u.reference_kind == EdgeKind::Extends));
+
+        // Java: `import static` must strip `static ` cleanly
+        let java = extract_file(
+            "r",
+            "src/App.java",
+            Language::Java,
+            "import static com.example.Utils.helper;\nclass App { void run() { helper(); } }\n",
+        );
+        assert!(java.imports.iter().any(|i| i.source_specifier == "com.example.Utils.helper"));
+
+        // C++: reference return + inline destructor + operator
+        let cpp = extract_file(
+            "r",
+            "src/box.hpp",
+            Language::Cpp,
+            "namespace ns {\n\
+             struct Box {\n\
+                 const Box& selfRef() { return *this; }\n\
+                 ~Box() {}\n\
+                 bool operator==(const Box& o) const { return true; }\n\
+             };\n\
+             }\n",
+        );
+        assert!(cpp.nodes.iter().any(|n| n.name == "selfRef" && n.qualified_name == "ns::Box::selfRef"));
+        assert!(cpp.nodes.iter().any(|n| n.name == "~Box"));
+        assert!(cpp.nodes.iter().any(|n| n.name == "operator=="));
+
+        // Python: nested def is Function (not exported Method), metaclass=Meta is References not Extends
+        let py = extract_file(
+            "r",
+            "src/m.py",
+            Language::Python,
+            "class A(Base, Generic[T], metaclass=Meta):\n    def outer(self):\n        def inner():\n            pass\n",
+        );
+        let inner = py.nodes.iter().find(|n| n.name == "inner").expect("inner fn");
+        assert_eq!(inner.kind, NodeKind::Function);
+        assert!(!inner.is_exported);
+        assert!(py.unresolved_refs.iter().any(|u| u.reference_name == "Meta" && u.reference_kind == EdgeKind::References));
+        assert!(py.unresolved_refs.iter().any(|u| u.reference_name == "Generic" && u.reference_kind == EdgeKind::Extends));
+        assert!(!py.unresolved_refs.iter().any(|u| u.reference_name.contains("metaclass=")));
+    }
+
+    #[tokio::test]
+    async fn traverse_bfs_frontier_edges_limit_zero_include_start_false_and_impact_contains() {
+        let (_dir, svc) = test_service().await;
+        let repo = "trav_edge_cases";
+        let a = make_node(repo, "a.ts", NodeKind::Function, "a", "a", 1);
+        let b = make_node(repo, "b.ts", NodeKind::Function, "b", "b", 1);
+        let c = make_node(repo, "c.ts", NodeKind::Function, "c", "c", 1);
+        svc.store().upsert_nodes(&[a.clone(), b.clone(), c.clone()]).await.unwrap();
+        svc.store()
+            .insert_edges(&[
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: a.id.clone(),
+                    target: b.id.clone(),
+                    kind: EdgeKind::Calls,
+                    metadata: None,
+                    line: Some(1),
+                    column: Some(0),
+                    provenance: Some(EdgeProvenance::Import),
+                },
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: b.id.clone(),
+                    target: a.id.clone(),
+                    kind: EdgeKind::Calls,
+                    metadata: None,
+                    line: Some(2),
+                    column: Some(0),
+                    provenance: Some(EdgeProvenance::Import),
+                },
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: a.id.clone(),
+                    target: c.id.clone(),
+                    kind: EdgeKind::Calls,
+                    metadata: None,
+                    line: Some(3),
+                    column: Some(0),
+                    provenance: Some(EdgeProvenance::Import),
+                },
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: b.id.clone(),
+                    target: c.id.clone(),
+                    kind: EdgeKind::Calls,
+                    metadata: None,
+                    line: Some(4),
+                    column: Some(0),
+                    provenance: Some(EdgeProvenance::Import),
+                },
+            ])
+            .await
+            .unwrap();
+
+        // limit = 0 returns empty
+        let empty = svc
+            .traverse_bfs(
+                &a.id,
+                &TraversalOptions {
+                    limit: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(empty.nodes.is_empty());
+
+        // max_depth = 1 still collects frontier edge B -> A and B -> C
+        let sub = svc
+            .traverse_bfs(
+                &a.id,
+                &TraversalOptions {
+                    max_depth: 1,
+                    direction: TraversalDirection::Outgoing,
+                    limit: 3,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub.nodes.len(), 3);
+        assert!(sub.edges.iter().any(|e| e.source == b.id && e.target == a.id));
+        assert!(sub.edges.iter().any(|e| e.source == b.id && e.target == c.id));
+
+        // include_start = false must NOT emit dangling edges referencing start node A
+        let no_start = svc
+            .traverse_bfs(
+                &a.id,
+                &TraversalOptions {
+                    max_depth: 1,
+                    direction: TraversalDirection::Outgoing,
+                    include_start: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!no_start.nodes.contains_key(&a.id));
+        assert!(no_start
+            .edges
+            .iter()
+            .all(|e| no_start.nodes.contains_key(&e.source) && no_start.nodes.contains_key(&e.target)));
+
+        // Impact radius preserves Contains edge even when member was already discovered in wave 1
+        let iface = make_node(repo, "i.ts", NodeKind::Interface, "IFoo", "IFoo", 1);
+        let cls = make_node(repo, "cls.ts", NodeKind::Class, "Foo", "Foo", 1);
+        let meth = make_node(repo, "cls.ts", NodeKind::Method, "bar", "Foo.bar", 2);
+        svc.store()
+            .upsert_nodes(&[iface.clone(), cls.clone(), meth.clone()])
+            .await
+            .unwrap();
+        svc.store()
+            .insert_edges(&[
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: cls.id.clone(),
+                    target: iface.id.clone(),
+                    kind: EdgeKind::Implements,
+                    metadata: None,
+                    line: Some(1),
+                    column: Some(0),
+                    provenance: Some(EdgeProvenance::Import),
+                },
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: meth.id.clone(),
+                    target: iface.id.clone(),
+                    kind: EdgeKind::Overrides,
+                    metadata: None,
+                    line: Some(2),
+                    column: Some(0),
+                    provenance: Some(EdgeProvenance::Import),
+                },
+                GraphEdge {
+                    repo_name: repo.into(),
+                    source: cls.id.clone(),
+                    target: meth.id.clone(),
+                    kind: EdgeKind::Contains,
+                    metadata: None,
+                    line: None,
+                    column: None,
+                    provenance: Some(EdgeProvenance::TreeSitter),
+                },
+            ])
+            .await
+            .unwrap();
+        let impact = svc.get_impact_radius(&iface.id, 2).await.unwrap();
+        assert!(
+            impact
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Contains && e.source == cls.id && e.target == meth.id),
+            "impact radius should keep Contains edge when child is already in wave"
+        );
+    }
+
+    #[tokio::test]
+    async fn round2_qualified_tail_guard_default_alias_retry_lossless_edges_and_extractors() {
+        let (_dir, svc) = test_service().await;
+
+        // 1. Vec::new() / std::sort() must NOT resolve to unrelated Foo::new / sort
+        let r_repo = "r2_qual_guard";
+        let r_exts = vec![
+            extract_file(
+                r_repo,
+                "src/foo.rs",
+                Language::Rust,
+                "impl Foo { pub fn new() -> Self { Self } pub fn get(&self) -> usize { 1 } }\npub struct Foo;\n",
+            ),
+            extract_file(
+                r_repo,
+                "src/main.rs",
+                Language::Rust,
+                "pub fn run() { let _ = Vec::new(); let f = Foo; f.get(); }\n",
+            ),
+        ];
+        svc.index_repo_extractions(r_repo, &r_exts).await.unwrap();
+        let foo_new = &svc
+            .store()
+            .get_nodes_by_qualified_name(r_repo, "Foo::new")
+            .await
+            .unwrap()[0];
+        assert_eq!(
+            svc.get_callers(&foo_new.id, 1).await.unwrap().len(),
+            0,
+            "Vec::new() must not falsely resolve to Foo::new"
+        );
+        // impl Foo before struct Foo still attaches Foo::get under Foo
+        let foo_struct = &svc.store().get_nodes_by_name(r_repo, "Foo").await.unwrap()[0];
+        let foo_children = svc.get_children(&foo_struct.id).await.unwrap();
+        assert!(
+            foo_children.iter().any(|c| c.name == "new")
+                && foo_children.iter().any(|c| c.name == "get"),
+            "impl Foo before struct Foo must attach methods to Foo"
+        );
+        // f.get() must NOT be dropped by RUST_COMMON_CALLS
+        let foo_get = &svc
+            .store()
+            .get_nodes_by_qualified_name(r_repo, "Foo::get")
+            .await
+            .unwrap()[0];
+        assert_eq!(svc.get_callers(&foo_get.id, 1).await.unwrap().len(), 1);
+
+        // 2. Incremental default-export JSX retry + lossless find_edges_in_repo_between
+        let jsx_repo = "r2_jsx_inc";
+        let app_ext = extract_file(
+            jsx_repo,
+            "src/App.tsx",
+            Language::TypeScriptTsx,
+            "import Widget from './Widget';\nexport function App() { return <Widget />; }\n",
+        );
+        svc.index_single_file_extraction(jsx_repo, "src/App.tsx", &app_ext)
+            .await
+            .unwrap();
+        let widget_ext = extract_file(
+            jsx_repo,
+            "src/Widget.tsx",
+            Language::TypeScriptTsx,
+            "function InternalWidget() { return <div />; }\nexport { InternalWidget as default };\n",
+        );
+        svc.index_single_file_extraction(jsx_repo, "src/Widget.tsx", &widget_ext)
+            .await
+            .unwrap();
+        let internal = &svc
+            .store()
+            .get_nodes_by_name(jsx_repo, "InternalWidget")
+            .await
+            .unwrap()[0];
+        let widget_callers = svc.get_callers(&internal.id, 1).await.unwrap();
+        assert_eq!(
+            widget_callers.len(),
+            1,
+            "App -> InternalWidget JSX call must resolve via default alias retry"
+        );
+        let app_node = &svc.store().get_nodes_by_name(jsx_repo, "App").await.unwrap()[0];
+        let mut id_set = std::collections::HashSet::new();
+        id_set.insert(app_node.id.clone());
+        id_set.insert(internal.id.clone());
+        let between = svc
+            .store()
+            .find_edges_in_repo_between(jsx_repo, &id_set, &[EdgeKind::Calls])
+            .await
+            .unwrap();
+        assert_eq!(between.len(), 1);
+        assert!(
+            between[0].metadata.is_some() && between[0].line.is_some(),
+            "find_edges_in_repo_between must preserve metadata and line"
+        );
+
+        // 3. match_chunk_node returns None for unmatched symbol instead of File node
+        assert!(
+            match_chunk_node(&widget_ext, Some("NonExistent"), None, "function").is_none(),
+            "unmatched symbol chunk must not fall back to File node"
+        );
+
+        // 4. Python obj.get(), nested qname, async\tdef; Java nested qname; C++ base + ns free fn
+        let py = extract_file(
+            "r2_ext",
+            "app/m.py",
+            Language::Python,
+            "async\tdef outer():\n    def inner():\n        return cache.get('k')\n",
+        );
+        let outer = py.nodes.iter().find(|n| n.name == "outer").unwrap();
+        assert!(outer.is_async);
+        let inner = py.nodes.iter().find(|n| n.name == "inner").unwrap();
+        assert_eq!(inner.qualified_name, "outer.inner");
+        assert!(py.unresolved_refs.iter().any(|r| r.reference_name == "cache.get"));
+
+        let java = extract_file(
+            "r2_ext",
+            "Outer.java",
+            Language::Java,
+            "class Outer { class Inner { void m() {} } }\n",
+        );
+        assert!(java.nodes.iter().any(|n| n.qualified_name == "Outer.Inner.m"));
+
+        let cpp = extract_file(
+            "r2_ext",
+            "derived.hpp",
+            Language::Cpp,
+            "namespace util { void helper() {} }\nvoid util::helper() {}\nstruct Derived : Base { int x; };\n",
+        );
+        assert!(cpp
+            .unresolved_refs
+            .iter()
+            .any(|r| r.reference_name == "Base" && r.reference_kind == EdgeKind::Extends));
+        assert!(cpp
+            .nodes
+            .iter()
+            .filter(|n| n.qualified_name == "util::helper")
+            .all(|n| n.kind == NodeKind::Function));
     }
 }

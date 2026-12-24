@@ -158,7 +158,7 @@ impl QdrantService {
         &self,
         collection: &str,
         ids: &[Uuid],
-        documents: &[String],
+        documents: &[impl AsRef<str>],
         dense_embeddings: &[Vec<f32>],
         metadatas: &[serde_json::Value],
         bm25: &Bm25Embedder,
@@ -189,7 +189,7 @@ impl QdrantService {
             let chunk_end = (chunk_start + bs).min(ids.len());
             let doc_refs: Vec<&str> = documents[chunk_start..chunk_end]
                 .iter()
-                .map(|s| s.as_str())
+                .map(AsRef::as_ref)
                 .collect();
             let sparse_vecs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 bm25.embed_sparse(&doc_refs)
@@ -323,6 +323,47 @@ impl QdrantService {
             if include.distances {
                 distances.push(point.score as f64);
             }
+        }
+        Ok(single_row(ids, documents, metadatas, distances))
+    }
+
+    pub async fn scroll_items_ordered(
+        &self,
+        collection: &str,
+        filter: Filter,
+        limit: usize,
+        order_by_field: &str,
+    ) -> Result<VecDbResult> {
+        use qdrant_client::qdrant::{Direction, OrderByBuilder};
+        let ordered = self
+            .client
+            .scroll(
+                ScrollPointsBuilder::new(collection)
+                    .filter(filter.clone())
+                    .limit(limit.min(u32::MAX as usize) as u32)
+                    .order_by(OrderByBuilder::new(order_by_field).direction(Direction::Asc as i32))
+                    .with_payload(true)
+                    .with_vectors(false),
+            )
+            .await;
+
+        let resp = match ordered {
+            Ok(resp) => resp,
+            Err(_) => {
+                return self.scroll_items(collection, filter, limit).await;
+            }
+        };
+
+        let mut ids = Vec::new();
+        let mut documents = Vec::new();
+        let mut metadatas = Vec::new();
+        let mut distances = Vec::new();
+        for point in resp.result {
+            let (id, payload, document) = point_parts(point.id, point.payload);
+            ids.push(id);
+            documents.push(document);
+            metadatas.push(payload);
+            distances.push(0.0);
         }
         Ok(single_row(ids, documents, metadatas, distances))
     }
@@ -539,31 +580,24 @@ impl QdrantService {
     }
 
     fn build_filter_map(obj: &serde_json::Map<String, serde_json::Value>) -> Result<Filter> {
-        // Handle operator keys first.
-        if let Some(and_val) = obj.get("$and") {
-            return Ok(Filter {
-                must: Self::sub_filters("$and", and_val)?,
-                ..Default::default()
-            });
-        }
-        if let Some(or_val) = obj.get("$or") {
-            return Ok(Filter {
-                should: Self::sub_filters("$or", or_val)?,
-                ..Default::default()
-            });
-        }
+        let mut must = Vec::new();
+        let mut should = Vec::new();
 
-        // Plain equality clause: every key/value pair becomes a FieldCondition.
-        let mut conds = Vec::with_capacity(obj.len());
         for (key, val) in obj {
+            if key == "$and" {
+                must.extend(Self::sub_filters("$and", val)?);
+                continue;
+            }
+            if key == "$or" {
+                should.extend(Self::sub_filters("$or", val)?);
+                continue;
+            }
             let cond = match val {
                 serde_json::Value::String(s) => Condition::matches(key.clone(), s.clone()),
                 serde_json::Value::Number(n) => {
                     if let Some(i) = n.as_i64() {
                         Condition::matches(key.clone(), i)
                     } else {
-                        // Qdrant's MatchValue enum has no Float variant; emit
-                        // an exact range as a workaround.
                         let f = n
                             .as_f64()
                             .ok_or_else(|| anyhow!("invalid number in filter for key '{key}'"))?;
@@ -594,9 +628,26 @@ impl QdrantService {
                     ))
                 }
             };
-            conds.push(cond);
+            must.push(cond);
         }
-        Ok(Filter::must(conds))
+
+        // If both `must` and `should` are populated, wrap the `should` group as a
+        // nested `must` condition so Qdrant enforces BOTH the plain/$and clauses
+        // AND at least one `$or` clause (otherwise Qdrant treats top-level
+        // `should` as optional boost when `must` is non-empty).
+        if !must.is_empty() && !should.is_empty() {
+            must.push(Condition::from(Filter {
+                should,
+                ..Default::default()
+            }));
+            should = Vec::new();
+        }
+
+        Ok(Filter {
+            must,
+            should,
+            ..Default::default()
+        })
     }
 
     /// The clauses of an `$and`/`$or` operator, each as a nested filter.
@@ -697,5 +748,19 @@ mod tests {
     fn build_filter_rejects_unsupported_value_type() {
         let err = QdrantService::build_filter(&json!({"key": [1, 2]}));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn build_filter_preserves_sibling_fields_with_and_or() {
+        let f = QdrantService::build_filter(&json!({
+            "repo_name": "demo",
+            "$or": [
+                {"group": "a"},
+                {"group": "b"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(f.must.len(), 2, "expected repo_name + nested $or in must");
+        assert!(f.should.is_empty());
     }
 }

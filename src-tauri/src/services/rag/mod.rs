@@ -81,26 +81,37 @@ impl RagService {
         if node_ids.is_empty() || max_chunks == 0 {
             return Ok(out);
         }
-        let conditions: Vec<Condition> = node_ids
-            .iter()
-            .map(|id| Condition::matches("node_id", id.clone()))
-            .collect();
-        let filter = Filter::should(conditions);
-        let raw = self
-            .qdrant
-            .scroll_items(CODE_COLLECTION, filter, max_chunks)
-            .await
-            .context("scrolling code chunks by node_id")?;
-        let mut results = vec_db_to_rag_results(&raw);
-        results.sort_by_key(|r| {
-            r.metadata
-                .get("chunk_index")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
+        let per_node_limit = max_chunks.div_ceil(node_ids.len()).max(3);
+        let fetches = node_ids.iter().map(|nid| {
+            let filter = Filter::must([Condition::matches("node_id", nid.clone())]);
+            async move {
+                let raw = self
+                    .qdrant
+                    .scroll_items_ordered(CODE_COLLECTION, filter, per_node_limit, "chunk_index")
+                    .await
+                    .context("scrolling code chunks by node_id")?;
+                let mut items = vec_db_to_rag_results(&raw);
+                items.sort_by_key(|r| {
+                    r.metadata
+                        .get("chunk_index")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                });
+                Ok::<(String, Vec<RagResult>), anyhow::Error>((nid.clone(), items))
+            }
         });
-        for item in results {
-            if let Some(nid) = item.metadata.get("node_id").and_then(|v| v.as_str()) {
-                out.entry(nid.to_string()).or_default().push(item);
+        let pairs = futures_util::future::try_join_all(fetches).await?;
+        let mut remaining = max_chunks;
+        for (nid, mut items) in pairs {
+            if remaining == 0 {
+                break;
+            }
+            if items.len() > remaining {
+                items.truncate(remaining);
+            }
+            if !items.is_empty() {
+                remaining -= items.len();
+                out.insert(nid, items);
             }
         }
         Ok(out)
@@ -124,20 +135,17 @@ impl RagService {
             "RAG query start: {} request(s) inference_device={device}",
             requests.len()
         );
-        let mut all_results: Vec<RagResult> = Vec::new();
+        let mut ranked_results: Vec<RagResult> = Vec::new();
+        let mut unranked_results: Vec<RagResult> = Vec::new();
         let mut related: Vec<RagResult> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut combined_query = String::new();
         let mut seen_queries: HashSet<String> = HashSet::new();
         let mut dense_cache: HashMap<String, Vec<f32>> = HashMap::new();
-        let mut last_show_documents = true;
         let mut merged_limit: usize = 0;
-        let mut any_ranked = false;
 
         for req in requests {
             let limit = normalize_limit(req.limit) as usize;
-            merged_limit = merged_limit.max(limit);
-            last_show_documents = req.show_documents.unwrap_or(true);
             let query = req.query.trim();
             let symbol = req.symbol.as_deref().map(str::trim).unwrap_or("");
             debug!(
@@ -150,6 +158,8 @@ impl RagService {
             if !symbol.is_empty() && req.collection != CODE_COLLECTION {
                 continue;
             }
+            merged_limit = merged_limit.max(limit);
+            let show_documents = req.show_documents.unwrap_or(true);
             let scope = match &req.where_clause {
                 Some(w) if !w.is_null() && w.as_object().is_none_or(|o| !o.is_empty()) => {
                     Some(QdrantService::build_filter(w).context("building filter")?)
@@ -158,14 +168,20 @@ impl RagService {
             };
 
             if !symbol.is_empty() {
-                if !query.is_empty() {
-                    any_ranked = true;
-                }
                 let relation = req.relation.unwrap_or_default();
-                let lookup = self
+                let mut lookup = self
                     .symbol_lookup(symbol, relation, query, scope, limit)
                     .await?;
-                all_results.extend(lookup.results);
+                if !show_documents {
+                    for r in &mut lookup.results {
+                        r.document.clear();
+                    }
+                }
+                if query.is_empty() {
+                    unranked_results.extend(lookup.results);
+                } else {
+                    ranked_results.extend(lookup.results);
+                }
                 notes.extend(lookup.note);
                 append_query(&mut combined_query, &mut seen_queries, symbol);
                 continue;
@@ -174,19 +190,45 @@ impl RagService {
             if query.is_empty() {
                 return Err(anyhow!("a query or a symbol is required"));
             }
-            any_ranked = true;
-            let results = self
+            let mut results = self
                 .semantic_search(&req.collection, query, scope.clone(), limit, &mut dense_cache)
                 .await?;
             if req.expand.unwrap_or(false) && req.collection == CODE_COLLECTION {
-                let expanded = self.expand_callees(&results, scope).await?;
+                let mut expanded = self.expand_callees(&results, scope).await?;
+                if !show_documents {
+                    for r in &mut expanded {
+                        r.document.clear();
+                    }
+                }
                 related.extend(expanded);
             }
-            all_results.extend(results);
+            if !show_documents {
+                for r in &mut results {
+                    r.document.clear();
+                }
+            }
+            ranked_results.extend(results);
             append_query(&mut combined_query, &mut seen_queries, query);
         }
 
-        let mut all_results = merge_rag_results(all_results, any_ranked, merged_limit);
+        let all_results = if unranked_results.is_empty() {
+            merge_rag_results(ranked_results, true, merged_limit)
+        } else if ranked_results.is_empty() {
+            merge_rag_results(unranked_results, false, merged_limit)
+        } else {
+            let mut combined = merge_rag_results(unranked_results, false, merged_limit);
+            let ranked = merge_rag_results(ranked_results, true, merged_limit);
+            let mut seen: HashSet<String> = combined.iter().map(|r| r.id.clone()).collect();
+            for r in ranked {
+                if combined.len() >= merged_limit {
+                    break;
+                }
+                if seen.insert(r.id.clone()) {
+                    combined.push(r);
+                }
+            }
+            combined
+        };
 
         let mut seen_ids: HashSet<String> = HashSet::new();
         for r in &all_results {
@@ -196,12 +238,6 @@ impl RagService {
         for r in related {
             if seen_ids.insert(r.id.clone()) {
                 unique_related.push(r);
-            }
-        }
-
-        if !last_show_documents {
-            for r in all_results.iter_mut().chain(unique_related.iter_mut()) {
-                r.document.clear();
             }
         }
 
@@ -292,7 +328,10 @@ impl RagService {
         top: usize,
         penalize_low_value: bool,
     ) -> Result<Vec<RagResult>> {
-        if results.is_empty() || top == 0 {
+        if top == 0 {
+            return Ok(Vec::new());
+        }
+        if results.is_empty() {
             return Ok(results);
         }
 
@@ -312,6 +351,12 @@ impl RagService {
             .reranker
             .rerank(query, &docs, RERANK_BATCH_SIZE)
             .context("reranking")?;
+        anyhow::ensure!(
+            scores.len() == results.len(),
+            "reranker returned {} scores for {} candidates",
+            scores.len(),
+            results.len()
+        );
 
         info!(
             "RAG rerank done device={device} scores={} elapsed_ms={}",

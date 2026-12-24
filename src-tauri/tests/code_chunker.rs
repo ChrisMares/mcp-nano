@@ -652,7 +652,9 @@ fn python_functions_classes_signatures_and_remainder() {
     assert_eq!(props.get("name"), Some(&"str"));
     assert_eq!(props.get("cache"), Some(&""));
     assert!(!props.contains_key("Alias"));
-    assert!(!service.code.contains("def __init__"));
+    assert!(service.code.contains("def __init__(self, name: str, /, *, active: bool = True) -> None: ..."));
+    assert!(service.code.contains("@classmethod def create(cls, raw: str) -> Service[str]: ..."));
+    assert!(!service.code.contains("self.active = active"));
 
     let values = chunks
         .iter()
@@ -1260,6 +1262,123 @@ fn realworld_junit_test_annotation() {
 }
 
 #[test]
+fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Python: method-only class with docstring + many methods (like MatrixRepository)
+    let py_path = dir.path().join("matrix_repo.py");
+    let mut py_src = String::from(
+        "class MatrixRepository:\n    \"\"\"Persists watchlists, alerts, and dashboards.\"\"\"\n\n    def __init__(self, session: Session) -> None:\n        self._session = session\n\n",
+    );
+    for i in 0..45 {
+        py_src.push_str(&format!(
+            "    def query_item_{i}(self, item_id: int) -> dict | None:\n        return self._session.get({i})\n\n"
+        ));
+    }
+    std::fs::write(&py_path, py_src).unwrap();
+    let py_chunks = chunk_file(&py_path, "test_repo");
+    let py_cls = py_chunks
+        .iter()
+        .find(|c| {
+            c.r#type == "class_definition"
+                && matches!(&c.kind, CodeChunkKind::Python(f) if f.class_name.as_deref() == Some("MatrixRepository"))
+        })
+        .expect("MatrixRepository class chunk");
+    assert!(py_cls.code.contains("Persists watchlists, alerts, and dashboards."));
+    assert!(py_cls.code.contains("def __init__(self, session: Session) -> None: ..."));
+    assert!(py_cls.code.contains("def query_item_0(self, item_id: int) -> dict | None: ..."));
+    assert!(py_cls.code.contains("# ... (+"));
+    assert!(!py_cls.code.contains("self._session = session"));
+    assert!(!py_cls.code.contains("self._session.get("));
+
+    // 2. C#: service class with DI field + constructor + methods (no properties)
+    let cs_path = dir.path().join("PimCoreManager.cs");
+    std::fs::write(
+        &cs_path,
+        "public class PimCoreManager : IPimCoreManager {\n\
+             private readonly IDbContext _db;\n\
+             public PimCoreManager(IDbContext db) { _db = db; }\n\
+             public Task<string> GetProductAsync(int id) { return _db.Find(id); }\n\
+         }\n",
+    )
+    .unwrap();
+    let cs_chunks = chunk_file(&cs_path, "test_repo");
+    let cs_cls = cs_chunks
+        .iter()
+        .find(|c| c.r#type == "class_declaration")
+        .expect("C# class chunk");
+    assert!(cs_cls.code.contains("private readonly IDbContext _db;"));
+    assert!(cs_cls.code.contains("public PimCoreManager(IDbContext db);"));
+    assert!(cs_cls.code.contains("public Task<string> GetProductAsync(int id);"));
+    assert!(!cs_cls.code.contains("_db.Find(id)"));
+
+    // 3. TypeScript: class_declaration emits class outline chunk + individual methods
+    let ts_path = dir.path().join("user_service.ts");
+    std::fs::write(
+        &ts_path,
+        "export class UserService {\n\
+             private readonly client: AuthClient;\n\
+             constructor(client: AuthClient) { this.client = client; }\n\
+             async fetchUser(id: string): Promise<User> { return this.client.get(id); }\n\
+         }\n",
+    )
+    .unwrap();
+    let ts_chunks = chunk_file(&ts_path, "test_repo");
+    let ts_cls = ts_chunks
+        .iter()
+        .find(|c| {
+            c.r#type == "class_declaration"
+                && matches!(&c.kind, CodeChunkKind::TypeScript(f) if f.class_name.as_deref() == Some("UserService"))
+        })
+        .expect("TS class_declaration chunk");
+    assert!(ts_cls.code.contains("private readonly client: AuthClient;"));
+    assert!(ts_cls.code.contains("constructor(client: AuthClient);"));
+    assert!(ts_cls.code.contains("async fetchUser(id: string): Promise<User>;"));
+    assert!(!ts_cls.code.contains("this.client.get(id)"));
+
+    // 4. Java: class_declaration with methods emits outline without method bodies
+    let java_path = dir.path().join("OrderRepo.java");
+    std::fs::write(
+        &java_path,
+        "public class OrderRepo {\n\
+             private final Db db;\n\
+             public OrderRepo(Db db) { this.db = db; }\n\
+             public Order findById(long id) { return db.query(id); }\n\
+         }\n",
+    )
+    .unwrap();
+    let java_chunks = chunk_file(&java_path, "test_repo");
+    let java_cls = java_chunks
+        .iter()
+        .find(|c| c.r#type == "class_declaration")
+        .expect("Java class_declaration chunk");
+    assert!(java_cls.code.contains("private final Db db;"));
+    assert!(java_cls.code.contains("public OrderRepo(Db db);"));
+    assert!(java_cls.code.contains("public Order findById(long id);"));
+    assert!(!java_cls.code.contains("db.query(id)"));
+
+    // 5. C++: class with inline method bodies emits outline without method bodies
+    let cpp_path = dir.path().join("cache.hpp");
+    std::fs::write(
+        &cpp_path,
+        "class Cache {\n\
+         public:\n\
+             int capacity;\n\
+             int get(int key) { return key * 2; }\n\
+         };\n",
+    )
+    .unwrap();
+    let cpp_chunks = chunk_file(&cpp_path, "test_repo");
+    let cpp_cls = cpp_chunks
+        .iter()
+        .find(|c| c.r#type == "class_specifier")
+        .expect("C++ class_specifier chunk");
+    assert!(cpp_cls.code.contains("int capacity;"));
+    assert!(cpp_cls.code.contains("int get(int key);"));
+    assert!(!cpp_cls.code.contains("return key * 2"));
+}
+
+#[test]
 fn realworld_axios_class_methods() {
     let chunks = chunk_file(&sample("realworld_axios_Axios.js"), "realworld");
     let request = chunks
@@ -1447,4 +1566,235 @@ fn realworld_oracle_plsql_packages_and_type_bodies() {
         .find(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.object_name.as_deref() == Some("randomizer")))
         .unwrap();
     assert!(pkg.code.contains("randomizer"));
+}
+
+#[test]
+fn review_regression_sql_csharp_java_cpp_react_js_python_chunkers() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // SQL: ALTER SEQUENCE, DROP DATABASE, CREATE OR REPLACE VIEW, brackets, END label, schema-separated ALTER TABLE, DML symbol=None
+    let sql_path = dir.path().join("review.sql");
+    std::fs::write(
+        &sql_path,
+        "ALTER SEQUENCE seq_orders RESTART WITH 100;\n\
+         DROP DATABASE legacy_db;\n\
+         CREATE OR REPLACE VIEW v_active AS SELECT arr[idx], '[x]', [Order Details] FROM dbo.orders;\n\
+         ALTER TABLE dbo.items ADD col_a INT;\n\
+         ALTER TABLE sales.items ADD col_b INT;\n\
+         SELECT * FROM dbo.users;\n",
+    )
+    .unwrap();
+    let sql_c = chunk_file(&sql_path, "test_repo");
+    assert!(!sql_of_type(&sql_c, "ALTER SEQUENCE").is_empty());
+    assert!(!sql_of_type(&sql_c, "DROP DATABASE").is_empty());
+    let views = sql_of_type(&sql_c, "CREATE OR REPLACE VIEW");
+    assert_eq!(views.len(), 1);
+    assert!(views[0].code.contains("arr[idx]"));
+    assert!(views[0].code.contains("'[x]'"));
+    assert!(views[0].code.contains("[Order Details]"));
+    assert_eq!(sql_of_type(&sql_c, "ALTER TABLE").len(), 2, "different schemas must not merge");
+    let sel = &sql_of_type(&sql_c, "SELECT")[0];
+    assert_eq!(sel.symbol(), None, "SELECT DML should not claim to define a symbol");
+
+    // C#: constructor body, operator, indexer, event, top-level remainder, global using
+    let cs_path = dir.path().join("Program.cs");
+    std::fs::write(
+        &cs_path,
+        "global using System.Text;\n\
+         Console.WriteLine(\"top-level\");\n\
+         public class Box {\n\
+             public Box(int v) { Value = v; }\n\
+             public int Value { get; }\n\
+             public int this[int i] => i;\n\
+             public event Action Changed;\n\
+             public static Box operator +(Box a, Box b) => new Box(a.Value + b.Value);\n\
+         }\n",
+    )
+    .unwrap();
+    let cs_c = chunk_file(&cs_path, "test_repo");
+    assert!(cs_c.iter().any(|c| c.r#type == "constructor_declaration" && c.code.contains("Value = v;")));
+    assert!(cs_c.iter().any(|c| c.r#type == "operator_declaration"));
+    assert!(cs_c.iter().any(|c| c.r#type == "indexer_declaration"));
+    assert!(cs_c.iter().any(|c| matches!(c.r#type.as_str(), "event_declaration" | "event_field_declaration")));
+    assert!(cs_c.iter().any(|c| c.r#type == "file_remainder" && c.code.contains("top-level")));
+    assert!(cs_c[0].dependencies.contains(&"System.Text".to_string()));
+
+    // Java: package containing `package`, varargs, no class duplication in remainder
+    let java_path = dir.path().join("VarArgs.java");
+    std::fs::write(
+        &java_path,
+        "package my.package.app;\n\
+         public class VarArgs {\n\
+             public void log(String... args) {}\n\
+         }\n",
+    )
+    .unwrap();
+    let java_c = chunk_file(&java_path, "test_repo");
+    let log_m = java_c.iter().find(|c| c.r#type == "method_declaration").expect("log");
+    let CodeChunkKind::Java(jf) = &log_m.kind else { panic!() };
+    assert_eq!(jf.namespace.as_deref(), Some("my.package.app"));
+    assert!(jf.parameters.iter().any(|p| p.name == "args" && p.r#type.contains("String...")));
+    assert!(!java_c.iter().any(|c| c.r#type == "file_remainder" && c.code.contains("public class VarArgs")));
+
+    // C++: `struct Foo make()`, `operator()`, template header, default/variadic params
+    let cpp_path = dir.path().join("ops.hpp");
+    std::fs::write(
+        &cpp_path,
+        "struct Foo { int x; };\n\
+         struct Foo make(int a = 1) { return Foo{a}; }\n\
+         template<typename T>\n\
+         T id(T x) { return x; }\n\
+         struct Functor {\n\
+             int operator()(int v) const { return v; }\n\
+         };\n",
+    )
+    .unwrap();
+    let cpp_c = chunk_file(&cpp_path, "test_repo");
+    let make_fn = cpp_c.iter().find(|c| c.symbol().as_deref() == Some("make")).expect("struct Foo make()");
+    let CodeChunkKind::Cpp(mf) = &make_fn.kind else { panic!() };
+    assert!(mf.parameters.iter().any(|p| p.name == "a"));
+    let id_fn = cpp_c.iter().find(|c| c.symbol().as_deref() == Some("id")).expect("template id");
+    assert!(id_fn.code.contains("template<typename T>"));
+    assert!(cpp_c.iter().any(|c| c.symbol().as_deref() == Some("operator()")));
+
+    // React: nested component/hook no duplicate, single-param arrow, destructured TSX props, class component props
+    let tsx_path = dir.path().join("Card.tsx");
+    std::fs::write(
+        &tsx_path,
+        "export const Card = ({ title }: CardProps) => {\n\
+             function Inner() { return <span/>; }\n\
+             return <div>{title}<Inner/></div>;\n\
+         };\n\
+         export const Simple = props => <div>{props.name}</div>;\n\
+         export class Legacy extends React.Component<LegacyProps> {\n\
+             render() { return <div/>; }\n\
+         }\n",
+    )
+    .unwrap();
+    let tsx_c = chunk_file(&tsx_path, "test_repo");
+    let inner_count = tsx_c.iter().filter(|c| c.symbol().as_deref() == Some("Inner")).count();
+    assert_eq!(inner_count, 1, "nested component must not be emitted twice");
+    let card = tsx_c.iter().find(|c| c.symbol().as_deref() == Some("Card")).unwrap();
+    let CodeChunkKind::React(cf) = &card.kind else { panic!() };
+    assert!(cf.props.iter().any(|p| p.name == "title" && p.r#type == "CardProps"));
+    let simple = tsx_c.iter().find(|c| c.symbol().as_deref() == Some("Simple")).unwrap();
+    let CodeChunkKind::React(sf) = &simple.kind else { panic!() };
+    assert!(sf.props.iter().any(|p| p.name == "props"));
+    let legacy = tsx_c.iter().find(|c| c.symbol().as_deref() == Some("Legacy")).unwrap();
+    let CodeChunkKind::React(lf) = &legacy.kind else { panic!() };
+    assert!(lf.props.iter().any(|p| p.r#type == "LegacyProps"));
+
+    // JS/TS: single-param arrow, comments in params, re-export deps, static block & index signature
+    let ts_path = dir.path().join("mod.ts");
+    std::fs::write(
+        &ts_path,
+        "export { x } from './reexp';\n\
+         export const double = n => n * 2;\n\
+         export function greet(/* doc */ name: string) { return name; }\n\
+         export class Bag {\n\
+             [key: string]: number;\n\
+             static { console.log('init'); }\n\
+         }\n",
+    )
+    .unwrap();
+    let ts_c = chunk_file(&ts_path, "test_repo");
+    assert!(ts_c[0].dependencies.contains(&"./reexp".to_string()));
+    let dbl = ts_c.iter().find(|c| c.symbol().as_deref() == Some("double")).unwrap();
+    let CodeChunkKind::TypeScript(df) = &dbl.kind else { panic!() };
+    assert_eq!(df.parameters.len(), 1);
+    assert_eq!(df.parameters[0].name, "n");
+    let greet = ts_c.iter().find(|c| c.symbol().as_deref() == Some("greet")).unwrap();
+    let CodeChunkKind::TypeScript(gf) = &greet.kind else { panic!() };
+    assert_eq!(gf.parameters.len(), 1);
+    assert_eq!(gf.parameters[0].name, "name");
+    let bag = ts_c.iter().find(|c| c.r#type == "class_declaration").unwrap();
+    assert!(bag.code.contains("[key: string]: number;"));
+    assert!(bag.code.contains("static { console.log('init'); }"));
+
+    // Python: class-level statement inside `if` preserved in class outline
+    let py_path = dir.path().join("flags.py");
+    std::fs::write(
+        &py_path,
+        "class Config:\n    if ENABLED:\n        MODE = 'fast'\n    def run(self):\n        return 1\n",
+    )
+    .unwrap();
+    let py_c = chunk_file(&py_path, "test_repo");
+    let cfg = py_c.iter().find(|c| c.r#type == "class_definition").unwrap();
+    assert!(cfg.code.contains("if ENABLED:"));
+    assert!(cfg.code.contains("MODE = 'fast'"));
+}
+
+#[test]
+fn round2_regression_sql_cte_alter_order_c_declarator_cpp_operator_react_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // SQL: CTE preserved, ALTER TABLE keeps relative position, GRANT ON TABLE skips TABLE keyword
+    let sql_path = dir.path().join("r2.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE dbo.orders (id INT);\n\
+         ALTER TABLE dbo.orders ADD total INT;\n\
+         WITH recent AS (SELECT id FROM dbo.orders) SELECT * FROM recent;\n\
+         GRANT SELECT ON TABLE dbo.orders TO analyst;\n",
+    )
+    .unwrap();
+    let sql_c = chunk_file(&sql_path, "test_repo");
+    let cte = sql_c.iter().find(|c| c.code.contains("WITH recent")).expect("CTE chunk preserved");
+    assert!(cte.code.contains("SELECT * FROM recent"));
+    let alter_idx = sql_c
+        .iter()
+        .position(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.statement_type.as_deref() == Some("ALTER TABLE")))
+        .expect("ALTER TABLE chunk");
+    let cte_idx = sql_c.iter().position(|c| c.code.contains("WITH recent")).unwrap();
+    assert!(alter_idx < cte_idx, "ALTER TABLE must keep its original file position");
+    let grant = sql_c
+        .iter()
+        .find(|c| matches!(&c.kind, CodeChunkKind::Sql(f) if f.statement_type.as_deref() == Some("GRANT")))
+        .expect("GRANT chunk");
+    let CodeChunkKind::Sql(gf) = &grant.kind else { panic!() };
+    assert_eq!(gf.object_name.as_deref(), Some("orders"));
+
+    // C: array declarator name `buf` (not `SIZE`), `(void)` ignored
+    let c_path = dir.path().join("r2.c");
+    std::fs::write(
+        &c_path,
+        "int fill(char buf[SIZE]) { return 0; }\nint init(void) { return 1; }\n",
+    )
+    .unwrap();
+    let c_chunks = chunk_file(&c_path, "test_repo");
+    let fill = c_chunks.iter().find(|c| c.symbol().as_deref() == Some("fill")).unwrap();
+    let CodeChunkKind::C(ff) = &fill.kind else { panic!() };
+    assert_eq!(ff.parameters.len(), 1);
+    assert_eq!(ff.parameters[0].name, "buf");
+    let init = c_chunks.iter().find(|c| c.symbol().as_deref() == Some("init")).unwrap();
+    let CodeChunkKind::C(inf) = &init.kind else { panic!() };
+    assert!(inf.parameters.is_empty(), "(void) must not produce a parameter named void");
+
+    // C++: `my_operator()` must not be mangled as `operator()`
+    let cpp_path = dir.path().join("r2.cpp");
+    std::fs::write(&cpp_path, "int my_operator(int x) { return x; }\n").unwrap();
+    let cpp_chunks = chunk_file(&cpp_path, "test_repo");
+    assert!(cpp_chunks.iter().any(|c| c.symbol().as_deref() == Some("my_operator")));
+
+    // React: default-valued destructured props `{ title = "x" }` extracted
+    let tsx_path = dir.path().join("Banner.tsx");
+    std::fs::write(
+        &tsx_path,
+        "export const Banner = ({ title = 'Hi' }: Props) => <h1>{title}</h1>;\n",
+    )
+    .unwrap();
+    let tsx_chunks = chunk_file(&tsx_path, "test_repo");
+    let banner = tsx_chunks.iter().find(|c| c.symbol().as_deref() == Some("Banner")).unwrap();
+    let CodeChunkKind::React(bf) = &banner.kind else { panic!() };
+    assert!(bf.props.iter().any(|p| p.name == "title"));
+
+    // DocumentChunk conversion omits duplicate `code` payload key and protects base keys
+    let doc_chunks = mcp_nano_lib::services::ingestion::code_chunker::code_chunks_to_document_chunks(
+        tsx_chunks,
+        Some(mcp_nano_lib::services::ingestion::code_chunker::Language::TypeScriptTsx),
+    );
+    assert!(!doc_chunks[0].metadata.contains_key("code"));
+    let meta = doc_chunks[0].chunk_metadata();
+    assert!(meta.contains_key("content"));
+    assert!(!meta.contains_key("code"));
 }

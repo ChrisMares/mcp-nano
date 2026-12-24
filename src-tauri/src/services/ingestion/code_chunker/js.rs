@@ -10,8 +10,9 @@
 use tree_sitter::Node;
 
 use super::helpers::{
-    chunks_with_remainder, collect_dependencies, get_declarator_removal_span, has_child_of_kind,
-    new_chunk, node_text, span_with_export, strip_js_import_source,
+    assemble_class_outline, byte_slice_text, chunks_with_remainder, collect_dependencies,
+    compact_signature, get_declarator_removal_span, has_child_of_kind, new_chunk, node_text,
+    signature_before_body, span_with_export, strip_js_import_source,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, JavaScriptFields, Parameter};
 
@@ -27,7 +28,10 @@ const METHOD_TYPES: &[&str] = &["method_definition"];
 /// Import sources, shared by the JavaScript, TypeScript, and React chunkers.
 pub fn extract_dependencies<'a>(root: Node<'a>, source: &[u8]) -> Vec<String> {
     collect_dependencies(root, |node, deps| {
-        if matches!(node.kind(), "import_statement" | "import_declaration") {
+        if matches!(
+            node.kind(),
+            "import_statement" | "export_statement" | "import_require_clause"
+        ) {
             if let Some(src) = node.child_by_field_name("source") {
                 let dep = strip_js_import_source(node_text(&src, source).trim());
                 if !dep.is_empty() {
@@ -91,8 +95,18 @@ fn extract_parameters<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> 
     let Some(node) = parameters_node else {
         return params;
     };
+    if node.kind() == "identifier" {
+        let name = node_text(node, source);
+        if !name.is_empty() {
+            params.push(Parameter::new(name, String::new()));
+        }
+        return params;
+    }
     let mut cursor = node.walk();
     for param in node.named_children(&mut cursor) {
+        if param.is_extra() || param.kind() == "comment" {
+            continue;
+        }
         let name = get_param_name(&param, source);
         if !name.is_empty() {
             params.push(Parameter::new(name, String::new()));
@@ -129,9 +143,9 @@ fn find_enclosing_class_name<'a>(node: &Node<'a>, source: &[u8]) -> Option<Strin
     let mut current = node.parent();
     while let Some(parent) = current {
         if matches!(parent.kind(), "class_declaration" | "class") {
-            return parent
-                .child_by_field_name("name")
-                .map(|name| node_text(&name, source));
+            if let Some(name) = parent.child_by_field_name("name") {
+                return Some(node_text(&name, source));
+            }
         }
         current = parent.parent();
     }
@@ -146,7 +160,9 @@ fn function_fields<'a>(
     source: &[u8],
     dialect: Dialect,
 ) -> JavaScriptFields {
-    let parameters_node = function.child_by_field_name("parameters");
+    let parameters_node = function
+        .child_by_field_name("parameters")
+        .or_else(|| function.child_by_field_name("parameter"));
     JavaScriptFields {
         function_name: Some(function_name),
         class_name,
@@ -233,6 +249,21 @@ fn extract_impl<'a>(
         }
     }
 
+    if matches!(kind, "class_declaration" | "abstract_class_declaration") {
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let name = node_text(&name_node, source);
+            if !name.is_empty() {
+                let fields = JavaScriptFields {
+                    class_name: Some(name),
+                    ..Default::default()
+                };
+                let code = js_class_outline(node, source);
+                chunks.push(dialect.chunk(file_path, fields, code, kind, deps));
+                spans.push(span_with_export(node));
+            }
+        }
+    }
+
     if dialect == Dialect::TypeScript && super::ts::TYPE_DECLARATION_TYPES.contains(&kind) {
         if let Some(name_node) = node.child_by_field_name("name") {
             let fields = JavaScriptFields {
@@ -248,4 +279,53 @@ fn extract_impl<'a>(
     for child in node.children(&mut cursor) {
         extract_impl(&child, source, file_path, deps, dialect, chunks, spans);
     }
+}
+
+fn js_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
+    let Some(body) = node.child_by_field_name("body") else {
+        return node_text(node, source);
+    };
+    let header = compact_signature(&byte_slice_text(source, node.start_byte(), body.start_byte()));
+    let mut always_lines: Vec<String> = Vec::new();
+    let mut member_lines: Vec<String> = Vec::new();
+
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        match child.kind() {
+            "public_field_definition"
+            | "field_definition"
+            | "property_signature"
+            | "index_signature" => {
+                let text = compact_signature(&node_text(&child, source));
+                if !text.is_empty() {
+                    let line = if text.ends_with(';') {
+                        text
+                    } else {
+                        format!("{text};")
+                    };
+                    always_lines.push(line);
+                }
+            }
+            "class_static_block" => {
+                let text = compact_signature(&node_text(&child, source));
+                if !text.is_empty() {
+                    always_lines.push(text);
+                }
+            }
+            "method_definition" | "abstract_method_signature" | "method_signature" => {
+                let sig = signature_before_body(&child, child.child_by_field_name("body"), source);
+                if !sig.is_empty() {
+                    let line = if sig.ends_with(';') {
+                        sig
+                    } else {
+                        format!("{sig};")
+                    };
+                    member_lines.push(line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assemble_class_outline(&header, &always_lines, &member_lines, Some(" {"), Some("}"), "//")
 }

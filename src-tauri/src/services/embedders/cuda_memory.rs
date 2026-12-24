@@ -9,14 +9,31 @@ const DESKTOP_RESERVE: usize = 768 * MIB;
 const MODEL_STARTUP: usize = 512 * MIB;
 type CudaContext = *mut c_void;
 
+type CuPrimaryCtxRetainFn = unsafe extern "system" fn(*mut CudaContext, i32) -> i32;
+type CuPrimaryCtxReleaseFn = unsafe extern "system" fn(i32) -> i32;
+type CuCtxPushCurrentFn = unsafe extern "system" fn(CudaContext) -> i32;
+type CuCtxPopCurrentFn = unsafe extern "system" fn(*mut CudaContext) -> i32;
+type CuMemGetInfoFn = unsafe extern "system" fn(*mut usize, *mut usize) -> i32;
+
 pub(super) struct CudaMemory {
-    driver: Library,
     ordinal: i32,
     device: i32,
+    hidden_size: usize,
+    num_attention_heads: usize,
+    retain: CuPrimaryCtxRetainFn,
+    release: CuPrimaryCtxReleaseFn,
+    push: CuCtxPushCurrentFn,
+    pop: CuCtxPopCurrentFn,
+    mem_info: CuMemGetInfoFn,
+    _driver: Library,
 }
 
 impl CudaMemory {
-    pub(super) fn new(ordinal: i32) -> Result<Self> {
+    pub(super) fn new(
+        ordinal: i32,
+        hidden_size: usize,
+        num_attention_heads: usize,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         let driver = unsafe { Library::new("libcuda.so.1") };
         #[cfg(target_os = "windows")]
@@ -29,27 +46,40 @@ impl CudaMemory {
         };
         let driver = driver.context("loading NVIDIA CUDA driver for VRAM checks")?;
         let mut device = 0;
-        unsafe {
+        let (retain, release, push, pop, mem_info) = unsafe {
             let init = driver.get::<unsafe extern "system" fn(u32) -> i32>(b"cuInit")?;
             let get_device =
                 driver.get::<unsafe extern "system" fn(*mut i32, i32) -> i32>(b"cuDeviceGet")?;
             check("cuInit", init(0))?;
             check("cuDeviceGet", get_device(&mut device, ordinal))?;
-        }
+            let retain = *driver.get::<CuPrimaryCtxRetainFn>(b"cuDevicePrimaryCtxRetain")?;
+            let release =
+                *driver.get::<CuPrimaryCtxReleaseFn>(b"cuDevicePrimaryCtxRelease_v2")?;
+            let push = *driver.get::<CuCtxPushCurrentFn>(b"cuCtxPushCurrent_v2")?;
+            let pop = *driver.get::<CuCtxPopCurrentFn>(b"cuCtxPopCurrent_v2")?;
+            let mem_info = *driver.get::<CuMemGetInfoFn>(b"cuMemGetInfo_v2")?;
+            (retain, release, push, pop, mem_info)
+        };
         let memory = Self {
-            driver,
             ordinal,
             device,
+            hidden_size: hidden_size.max(1),
+            num_attention_heads: num_attention_heads.max(1),
+            retain,
+            release,
+            push,
+            pop,
+            mem_info,
+            _driver: driver,
         };
         memory.ensure_free(DESKTOP_RESERVE + MODEL_STARTUP)?;
         Ok(memory)
     }
 
     pub(super) fn check_batch(&self, batch: usize, seq_len: usize) -> Result<()> {
-        const MAX_ATTENTION_HEADS: usize = 12;
-        const HIDDEN_SIZE: usize = 384;
-        let attention = batch * seq_len * seq_len * MAX_ATTENTION_HEADS * 2 * size_of::<f32>();
-        let activations = batch * seq_len * HIDDEN_SIZE * 8 * size_of::<f32>();
+        let attention =
+            batch * seq_len * seq_len * self.num_attention_heads * 2 * size_of::<f32>();
+        let activations = batch * seq_len * self.hidden_size * 8 * size_of::<f32>();
         self.ensure_free(DESKTOP_RESERVE + attention + activations)
     }
 
@@ -62,38 +92,19 @@ impl CudaMemory {
 
     fn free_bytes(&self) -> Result<usize> {
         unsafe {
-            let retain = self
-                .driver
-                .get::<unsafe extern "system" fn(*mut CudaContext, i32) -> i32>(
-                    b"cuDevicePrimaryCtxRetain",
-                )?;
-            let release = self
-                .driver
-                .get::<unsafe extern "system" fn(i32) -> i32>(b"cuDevicePrimaryCtxRelease_v2")?;
-            let push = self
-                .driver
-                .get::<unsafe extern "system" fn(CudaContext) -> i32>(b"cuCtxPushCurrent_v2")?;
-            let pop = self
-                .driver
-                .get::<unsafe extern "system" fn(*mut CudaContext) -> i32>(b"cuCtxPopCurrent_v2")?;
-            let mem_info = self
-                .driver
-                .get::<unsafe extern "system" fn(*mut usize, *mut usize) -> i32>(
-                    b"cuMemGetInfo_v2",
-                )?;
             let mut context = ptr::null_mut();
             check(
                 "cuDevicePrimaryCtxRetain",
-                retain(&mut context, self.device),
+                (self.retain)(&mut context, self.device),
             )?;
             let mut free = 0;
             let mut total = 0;
-            let result = check("cuCtxPushCurrent", push(context)).and_then(|()| {
-                let info = check("cuMemGetInfo", mem_info(&mut free, &mut total));
-                let popped = check("cuCtxPopCurrent", pop(&mut context));
+            let result = check("cuCtxPushCurrent", (self.push)(context)).and_then(|()| {
+                let info = check("cuMemGetInfo", (self.mem_info)(&mut free, &mut total));
+                let popped = check("cuCtxPopCurrent", (self.pop)(&mut context));
                 info.and(popped)
             });
-            let released = check("cuDevicePrimaryCtxRelease", release(self.device));
+            let released = check("cuDevicePrimaryCtxRelease", (self.release)(self.device));
             result.and(released)?;
             Ok(free)
         }

@@ -115,7 +115,7 @@ fn find_nearest_module<'a>(node: &Node<'a>, source: &[u8]) -> Option<String> {
     nearest_ancestor_name(
         node,
         source,
-        &["mod_item", "mod_declaration"],
+        &["mod_item"],
         &["identifier", "type_identifier"],
     )
 }

@@ -250,6 +250,8 @@ pub struct GraphNode {
     pub signature: Option<String>,
     pub visibility: Option<String>,
     pub is_exported: bool,
+    #[serde(default)]
+    pub is_default_export: bool,
     pub is_async: bool,
     pub is_static: bool,
     pub is_abstract: bool,
@@ -321,6 +323,8 @@ pub struct GraphImport {
     pub local_name: String,
     pub is_default: bool,
     pub is_namespace: bool,
+    #[serde(default)]
+    pub is_reexport: bool,
     pub line: i64,
 }
 
@@ -328,6 +332,8 @@ pub struct GraphImport {
 pub struct CrossFileIncomingEdge {
     pub edge: GraphEdge,
     pub target_name: String,
+    #[serde(default)]
+    pub target_qualified_name: String,
     pub target_kind: NodeKind,
     pub source_file_path: String,
     pub source_language: String,

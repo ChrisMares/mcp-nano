@@ -1,0 +1,2 @@
+ALTER TABLE graph_imports ADD COLUMN is_reexport INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE graph_nodes ADD COLUMN is_default_export INTEGER NOT NULL DEFAULT 0;

@@ -46,8 +46,8 @@ pub fn strip_sql_comments(text: &str) -> String {
             }
         }
 
-        // Single-quoted strings and double-quoted identifiers.
-        if c == '\'' || c == '"' {
+        // Single-quoted strings, double-quoted identifiers, and MySQL backticks.
+        if c == '\'' || c == '"' || c == '`' {
             let j = quoted_end(&chars, i);
             out.extend_from_slice(&chars[i..j]);
             i = j;
@@ -93,8 +93,15 @@ pub fn strip_sql_comments(text: &str) -> String {
 /// quote (`''` or `""`) is an escaped quote. Unterminated runs end at EOF.
 fn quoted_end(chars: &[char], start: usize) -> usize {
     let quote = chars[start];
+    let allow_backslash_escape = quote == '\''
+        && start > 0
+        && matches!(chars[start - 1], 'e' | 'E');
     let mut j = start + 1;
     while j < chars.len() {
+        if allow_backslash_escape && chars[j] == '\\' && j + 1 < chars.len() {
+            j += 2;
+            continue;
+        }
         if chars[j] == quote {
             if j + 1 < chars.len() && chars[j + 1] == quote {
                 j += 2;
@@ -152,9 +159,6 @@ pub fn strip_sql_boilerplate(text: &str) -> (String, Option<String>) {
 }
 
 pub(super) fn sql_boilerplate(text: &str, keep_batches: bool) -> (String, Option<String>) {
-    static BRACKET_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let re = BRACKET_RE.get_or_init(|| Regex::new(r"\[([a-zA-Z_][^\]\r\n]*)\]").unwrap());
-
     let mut cleaned: Vec<String> = Vec::new();
     let mut database: Option<String> = None;
     static USE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -182,17 +186,58 @@ pub(super) fn sql_boilerplate(text: &str, keep_batches: bool) -> (String, Option
         cleaned.push(line.to_string());
     }
     let joined = cleaned.join("\n");
-    let result = re.replace_all(&joined, |c: &regex::Captures| {
-        let name = c.get(1).unwrap().as_str();
-        if joined[..c.get(0).unwrap().start()]
-            .ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
-        {
-            format!(" {name}")
-        } else {
-            name.to_string()
+    let result = unwrap_tsql_brackets(&joined);
+    (result, database)
+}
+
+/// Unwrap simple T-SQL bracketed identifiers (`[dbo].[Users]` -> `dbo.Users`)
+/// while leaving quoted literals (`'[x]'`), PostgreSQL array subscripts
+/// (`arr[idx]`), and multi-word identifiers (`[Order Details]`) untouched.
+fn unwrap_tsql_brackets(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' || c == '`' {
+            let j = quoted_end(&chars, i);
+            for &ch in &chars[i..j] {
+                out.push(ch);
+            }
+            i = j;
+            continue;
         }
-    });
-    (result.to_string(), database)
+        if c == '[' {
+            let prev = out.chars().next_back();
+            let preceded_by_expr = prev.is_some_and(|p| {
+                p.is_alphanumeric() || p == '_' || p == ')' || p == ']'
+            });
+            let mut j = i + 1;
+            let mut simple_ident = !preceded_by_expr;
+            while j < chars.len() && chars[j] != ']' && chars[j] != '\n' && chars[j] != '\r' {
+                let ch = chars[j];
+                let valid = if j == i + 1 {
+                    ch.is_ascii_alphabetic() || ch == '_'
+                } else {
+                    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '#'
+                };
+                if !valid {
+                    simple_ident = false;
+                }
+                j += 1;
+            }
+            if simple_ident && j > i + 1 && j < chars.len() && chars[j] == ']' {
+                for &ch in &chars[i + 1..j] {
+                    out.push(ch);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Generate a chunk id of the form `<basename>-<identifier>-<8hex>`. Mirrors
@@ -514,6 +559,113 @@ pub fn strip_js_import_source(value: &str) -> String {
         }
     }
     value.to_string()
+}
+
+pub const MAX_CLASS_OUTLINE_CHARS: usize = 1_400;
+
+pub fn compact_signature(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn signature_before_body<'a>(
+    node: &Node<'a>,
+    body: Option<Node<'a>>,
+    source: &[u8],
+) -> String {
+    let raw = match body {
+        Some(b) if b.start_byte() > node.start_byte() => {
+            byte_slice_text(source, node.start_byte(), b.start_byte())
+        }
+        _ => node_text(node, source),
+    };
+    compact_signature(&raw)
+}
+
+pub fn truncate_outline_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    format!("{truncated}...")
+}
+
+pub fn assemble_class_outline(
+    header: &str,
+    always_lines: &[String],
+    member_lines: &[String],
+    open_brace: Option<&str>,
+    close_brace: Option<&str>,
+    comment_prefix: &str,
+) -> String {
+    let header = header.trim_end();
+    if always_lines.is_empty() && member_lines.is_empty() {
+        return match (open_brace, close_brace) {
+            (Some(ob), Some(cb)) => format!("{header}{ob}{cb}"),
+            _ => header.to_string(),
+        };
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let first = match open_brace {
+        Some(ob) => format!("{header}{ob}"),
+        None => header.to_string(),
+    };
+    let mut total_chars = first.chars().count();
+    out.push(first);
+
+    let mut omitted = 0usize;
+    let mut always_omitted = 0usize;
+    let mut emitted_always = 0usize;
+    for item in always_lines {
+        for line in item.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let formatted = format!("    {trimmed}");
+            let next_len = formatted.chars().count() + 1;
+            if emitted_always > 0 && total_chars + next_len > MAX_CLASS_OUTLINE_CHARS {
+                always_omitted += 1;
+                continue;
+            }
+            total_chars += next_len;
+            emitted_always += 1;
+            out.push(formatted);
+        }
+    }
+
+    let non_empty_members: Vec<&str> = member_lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (idx, trimmed) in non_empty_members.iter().enumerate() {
+        let formatted = if matches!(*trimmed, "public:" | "private:" | "protected:") {
+            (*trimmed).to_string()
+        } else {
+            format!("    {trimmed}")
+        };
+        let next_len = formatted.chars().count() + 1;
+        if idx > 0 && total_chars + next_len > MAX_CLASS_OUTLINE_CHARS {
+            omitted = non_empty_members.len() - idx;
+            break;
+        }
+        total_chars += next_len;
+        out.push(formatted);
+    }
+
+    let total_omitted = omitted + always_omitted;
+    if total_omitted > 0 {
+        out.push(format!(
+            "    {comment_prefix} ... (+{total_omitted} more members)"
+        ));
+    }
+
+    if let Some(cb) = close_brace {
+        out.push(cb.to_string());
+    }
+
+    out.join("\n")
 }
 
 fn collapse_blank_runs(s: &str) -> String {

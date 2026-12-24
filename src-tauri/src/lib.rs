@@ -1,5 +1,6 @@
 pub mod controllers;
 pub mod db;
+pub mod graph_viewer;
 pub mod mcp;
 pub mod models;
 pub mod qdrant;
@@ -13,7 +14,7 @@ use tauri::{Manager, RunEvent};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use controllers::{data, jobs, mcpconfig, rag, website};
+use controllers::{data, graph, jobs, mcpconfig, rag, website};
 use mcp::{McpAppState, McpState};
 
 // ---------------------------------------------------------------------------
@@ -359,6 +360,7 @@ pub fn run() {
                 qdrant::BackendStatus::default(),
             )));
             app.manage(website::WebsiteCrawlState::default());
+            app.manage(graph::GraphViewerState::default());
 
             match qdrant::lock_data_dir(app.handle()) {
                 Ok(lock) => {
@@ -564,6 +566,7 @@ pub fn run() {
             website::cancel_website_crawl,
             website::clear_website_cache,
             website::embed_website,
+            graph::open_graph_viewer,
         ])
         .build(context)
         .expect("error while building tauri application")
@@ -576,6 +579,7 @@ pub fn run() {
                     if let Some(cancel) = app.try_state::<CancellationToken>() {
                         cancel.cancel();
                     }
+                    graph::shutdown_graph_viewer(app);
                     qdrant::shutdown(app);
                 }
                 _ => {}

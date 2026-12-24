@@ -154,7 +154,7 @@ pub fn language_for_file(path: &Path, source: Option<&str>) -> Option<Language> 
 /// namespace, template, or access-specifier declaration, or any `std::`.
 /// C headers wrapped in `extern "C"` for C++ callers do not match.
 fn header_is_cpp(source: &str) -> bool {
-    const LINE_STARTS: [&str; 8] = [
+    const LINE_STARTS: [&str; 11] = [
         "class ",
         "namespace ",
         "template<",
@@ -163,6 +163,9 @@ fn header_is_cpp(source: &str) -> bool {
         "private:",
         "protected:",
         "using namespace ",
+        "using ",
+        "enum class ",
+        "enum struct ",
     ];
     for line in source.lines() {
         let line = line.trim_start();
@@ -171,6 +174,9 @@ fn header_is_cpp(source: &str) -> bool {
         }
         for start in LINE_STARTS {
             if line.starts_with(start) {
+                if start == "using " && !line.contains('=') {
+                    continue;
+                }
                 return true;
             }
         }
@@ -197,14 +203,38 @@ pub fn chunk_single_code_file(
     splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
     max_chunk_tokens: usize,
 ) -> Vec<CodeChunk> {
-    let mut chunks: Vec<CodeChunk> = if let Some(lang) = language_for_file(file_path, None) {
-        chunk_with_language(file_path, lang)
+    let Ok(source) = read_file_text(file_path) else {
+        return Vec::new();
+    };
+    let lang = language_for_file(file_path, Some(&source));
+    chunk_single_code_source(
+        file_path,
+        &source,
+        lang,
+        repo_name,
+        file_name_override,
+        splitter,
+        max_chunk_tokens,
+    )
+}
+
+fn chunk_single_code_source(
+    file_path: &Path,
+    source: &str,
+    lang: Option<Language>,
+    repo_name: &str,
+    file_name_override: Option<&str>,
+    splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
+    max_chunk_tokens: usize,
+) -> Vec<CodeChunk> {
+    let mut chunks: Vec<CodeChunk> = if let Some(lang) = lang {
+        chunk_with_language(file_path, source, lang)
     } else {
         Vec::new()
     };
 
     if chunks.is_empty() {
-        chunks = chunk_generic_file(file_path, repo_name, splitter, max_chunk_tokens);
+        chunks = chunk_generic_source(file_path, source, repo_name, splitter, max_chunk_tokens);
     }
 
     let final_name = file_name_override
@@ -224,18 +254,15 @@ pub fn chunk_single_code_file(
     chunks
 }
 
-fn chunk_with_language(file_path: &Path, lang: Language) -> Vec<CodeChunk> {
-    let Ok(source) = read_file_text(file_path) else {
-        return Vec::new();
-    };
-
+fn chunk_with_language(file_path: &Path, source: &str, lang: Language) -> Vec<CodeChunk> {
     let mut database_name: Option<String> = None;
-    let mut processed_source = source;
-    if lang == Language::Sql {
-        let (clean, db) = helpers::sql_boilerplate(&processed_source, true);
-        processed_source = helpers::strip_sql_comments(&clean);
+    let processed_source: std::borrow::Cow<'_, str> = if lang == Language::Sql {
+        let (clean, db) = helpers::sql_boilerplate(source, true);
         database_name = db;
-    }
+        std::borrow::Cow::Owned(helpers::strip_sql_comments(&clean))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    };
 
     let mut parser = Parser::new();
     if let Err(e) = parser.set_language(&lang.tree_sitter_language()) {
@@ -253,15 +280,15 @@ fn chunk_with_language(file_path: &Path, lang: Language) -> Vec<CodeChunk> {
             database_name.as_deref(),
         );
     }
-    let source_bytes = processed_source.into_bytes();
-    let Some(tree) = parser.parse(&source_bytes, None) else {
+    let source_bytes = processed_source.as_bytes();
+    let Some(tree) = parser.parse(source_bytes, None) else {
         return Vec::new();
     };
     let root = tree.root_node();
-    let deps = lang.extract_dependencies(root, &source_bytes);
+    let deps = lang.extract_dependencies(root, source_bytes);
     lang.extract_chunks(
         root,
-        &source_bytes,
+        source_bytes,
         file_path.to_str().unwrap_or(""),
         &deps,
         database_name.as_deref(),
@@ -269,8 +296,9 @@ fn chunk_with_language(file_path: &Path, lang: Language) -> Vec<CodeChunk> {
 }
 
 /// Generic fallback: token-based chunking (mirrors Python `_parse_generic_file`).
-fn chunk_generic_file(
+fn chunk_generic_source(
     file_path: &Path,
+    code: &str,
     repo_name: &str,
     splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
     _max_chunk_tokens: usize,
@@ -280,14 +308,11 @@ fn chunk_generic_file(
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
-    let Ok(code) = read_file_text(file_path) else {
-        return Vec::new();
-    };
     if code.is_empty() || code.contains('\u{0}') {
         return Vec::new();
     }
     splitter
-        .chunks(&code)
+        .chunks(code)
         .map(|c| {
             CodeChunk::generic(
                 uuid::Uuid::new_v4().to_string(),
@@ -326,7 +351,7 @@ pub fn read_file_text(path: &Path) -> std::io::Result<String> {
         "utf-16-be" => decode_utf16(&bytes, false),
         _ => String::from_utf8_lossy(&bytes).into_owned(),
     };
-    Ok(text)
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
@@ -361,6 +386,7 @@ pub fn code_chunks_to_document_chunks(
             .unwrap_or("txt")
             .to_lowercase();
         let mut metadata = cc.chunk_metadata();
+        metadata.remove("code");
         if let Some(lang) = lang {
             let calls = calls::extract_calls(lang, &cc.code);
             if !calls.is_empty() {
@@ -392,12 +418,36 @@ pub fn chunk_file_to_documents(
     splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
     max_chunk_tokens: usize,
 ) -> Vec<DocumentChunk> {
-    // Callers (zip ingest) wrap this in catch_unwind so a language-parser
-    // panic becomes a per-file error rather than killing the whole job.
+    let Ok(source) = read_file_text(file_path) else {
+        return Vec::new();
+    };
+    let lang = language_for_file(file_path, Some(&source));
+    chunk_source_to_documents(
+        file_path,
+        &source,
+        lang,
+        repo_name,
+        file_name_override,
+        splitter,
+        max_chunk_tokens,
+    )
+}
+
+pub fn chunk_source_to_documents(
+    file_path: &Path,
+    source: &str,
+    lang: Option<Language>,
+    repo_name: &str,
+    file_name_override: Option<&str>,
+    splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
+    max_chunk_tokens: usize,
+) -> Vec<DocumentChunk> {
     let path_s = file_path.display().to_string();
     let t0 = std::time::Instant::now();
-    let chunks = chunk_single_code_file(
+    let chunks = chunk_single_code_source(
         file_path,
+        source,
+        lang,
         repo_name,
         file_name_override,
         splitter,
@@ -411,7 +461,7 @@ pub fn chunk_file_to_documents(
         "code chunk {path_s}: parse_ms={parse_ms} split_ms={split_ms} chunks={}",
         split.len()
     );
-    code_chunks_to_document_chunks(split, language_for_file(file_path, None))
+    code_chunks_to_document_chunks(split, lang)
 }
 
 #[cfg(test)]

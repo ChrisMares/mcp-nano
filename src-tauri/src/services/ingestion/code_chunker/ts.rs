@@ -27,8 +27,18 @@ pub(super) fn extract_parameters<'a>(
     let Some(node) = parameters_node else {
         return params;
     };
+    if node.kind() == "identifier" {
+        let name = node_text(node, source);
+        if !name.is_empty() {
+            params.push(Parameter::new(name, String::new()));
+        }
+        return params;
+    }
     let mut cursor = node.walk();
     for param in node.named_children(&mut cursor) {
+        if param.is_extra() || param.kind() == "comment" {
+            continue;
+        }
         let name = get_param_name(&param, source);
         let ptype = get_param_type(&param, source);
         if !name.is_empty() {

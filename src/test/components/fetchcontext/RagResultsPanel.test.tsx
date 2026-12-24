@@ -1,8 +1,14 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import RagResultsPanel from '@/components/fetchcontext/RagResultsPanel'
 import type { RagResponse } from '@/types/rag'
+
+const openGraphViewerMock = vi.fn<(_opts?: unknown) => Promise<void>>(() => Promise.resolve())
+
+vi.mock('@/utils/apicalls', () => ({
+  openGraphViewer: (opts?: unknown) => openGraphViewerMock(opts),
+}))
 
 const mockData: RagResponse = {
   results: [
@@ -23,6 +29,10 @@ const mockData: RagResponse = {
 }
 
 describe('RagResultsPanel', () => {
+  beforeEach(() => {
+    openGraphViewerMock.mockClear()
+  })
+
   it('shows a placeholder when there is no data', () => {
     render(<RagResultsPanel data={undefined} theme="light" />)
     expect(screen.getByText('Results')).toBeInTheDocument()
@@ -41,5 +51,27 @@ describe('RagResultsPanel', () => {
     await userEvent.click(screen.getByRole('button', { name: /Expand All/ }))
     expect(screen.getByText('"run_rag_query"')).toBeInTheDocument()
     expect(screen.getByText('"semantic_search"')).toBeInTheDocument()
+  })
+
+  it('shows Open in Graph when a result includes a node_id', async () => {
+    const withNode: RagResponse = {
+      ...mockData,
+      results: [
+        {
+          ...mockData.results[0],
+          metadata: {
+            ...mockData.results[0].metadata,
+            repo_name: 'llama.cpp-master',
+            node_id: 'method:abc123',
+          },
+        },
+      ],
+    }
+    render(<RagResultsPanel data={withNode} theme="dark" />)
+    await userEvent.click(screen.getByRole('button', { name: /Open in Graph/ }))
+    expect(openGraphViewerMock).toHaveBeenCalledWith({
+      repo: 'llama.cpp-master',
+      nodeId: 'method:abc123',
+    })
   })
 })

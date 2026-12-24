@@ -1,8 +1,9 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { LayoutDashboard } from "lucide-react";
+import { ExternalLink, LayoutDashboard, Network } from "lucide-react";
 import { FolderIcon, ChatIcon, PlugIn } from "@/icons";
 import BlockLogo from "@/components/shared/BlockLogo";
+import { openGraphViewer } from "@/utils/apicalls";
 
 type NavItem = {
   name: string;
@@ -43,12 +44,22 @@ const navItems: NavItem[] = [
 
 const AppSidebar: React.FC = () => {
   const location = useLocation();
+  const [graphError, setGraphError] = useState<string | null>(null);
   const isActive = useCallback(
     (path: string) => {
       return location.pathname === path;
     },
     [location.pathname],
   );
+
+  const handleOpenGraph = async () => {
+    setGraphError(null);
+    try {
+      await openGraphViewer();
+    } catch (err) {
+      setGraphError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   return (
     <aside className="w-[225px] shrink-0 flex flex-col bg-sidebar px-4 text-sidebar-foreground border-r border-sidebar-border shadow-lg">
@@ -102,6 +113,26 @@ const AppSidebar: React.FC = () => {
                 )}
               </li>
             ))}
+            <li>
+              <div className="mx-3 mb-3 border-b border-sidebar-border" />
+              <button
+                type="button"
+                onClick={handleOpenGraph}
+                className="menu-item group menu-item-inactive w-full text-left cursor-pointer"
+                title="Open native GPU Code Graph viewer"
+              >
+                <span className="menu-item-icon-size menu-item-icon-inactive">
+                  <Network className="w-5 h-5" />
+                </span>
+                <span className="menu-item-text flex-1">Code Graph</span>
+                <ExternalLink className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100" />
+              </button>
+              {graphError && (
+                <p className="mt-1 px-3 text-xs text-destructive break-words">
+                  {graphError}
+                </p>
+              )}
+            </li>
           </ul>
         </nav>
       </div>

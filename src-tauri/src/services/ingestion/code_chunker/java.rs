@@ -8,8 +8,9 @@
 use tree_sitter::Node;
 
 use super::helpers::{
-    chunks_with_remainder, collect_dependencies, field_text, member_chunk, nearest_ancestor_name,
-    node_text,
+    assemble_class_outline, byte_slice_text, chunks_with_remainder, collect_dependencies,
+    compact_signature, field_text, member_chunk, nearest_ancestor_name, node_text,
+    signature_before_body,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, JavaFields, Parameter};
 
@@ -37,13 +38,13 @@ pub fn extract_package<'a>(root: &Node<'a>, source: &[u8]) -> Option<String> {
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if child.kind() == "package_declaration" {
-            if let Some(name) = child.child_by_field_name("name") {
-                return Some(node_text(&name, source));
-            }
             let raw = node_text(&child, source);
+            let trimmed = raw.trim();
+            let without_kw = trimmed.strip_prefix("package").unwrap_or(trimmed).trim();
             return Some(
-                raw.replace("package", "")
-                    .replace(';', "")
+                without_kw
+                    .strip_suffix(';')
+                    .unwrap_or(without_kw)
                     .trim()
                     .to_string(),
             );
@@ -73,9 +74,28 @@ fn extract_parameters<'a>(parameters_node: Option<&Node<'a>>, source: &[u8]) -> 
     };
     let mut cursor = node.walk();
     for param in node.named_children(&mut cursor) {
-        if param.kind() == "formal_parameter" || param.kind() == "spread_parameter" {
+        if param.kind() == "formal_parameter" {
             let name_s = field_text(&param, "name", source).unwrap_or_default();
             let type_s = field_text(&param, "type", source).unwrap_or_default();
+            if !name_s.is_empty() {
+                params.push(Parameter::new(name_s, type_s));
+            } else if !type_s.is_empty() {
+                params.push(Parameter::new(type_s, String::new()));
+            }
+        } else if param.kind() == "spread_parameter" {
+            let mut name_s = String::new();
+            let mut type_s = String::new();
+            let mut pc = param.walk();
+            for ch in param.named_children(&mut pc) {
+                if ch.kind() == "variable_declarator" {
+                    name_s = field_text(&ch, "name", source)
+                        .unwrap_or_else(|| node_text(&ch, source));
+                } else if !matches!(ch.kind(), "modifiers" | "marker_annotation" | "annotation")
+                    && type_s.is_empty()
+                {
+                    type_s = format!("{}...", node_text(&ch, source));
+                }
+            }
             if !name_s.is_empty() {
                 params.push(Parameter::new(name_s, type_s));
             } else if !type_s.is_empty() {
@@ -144,19 +164,69 @@ fn extract_impl<'a>(
             namespace: namespace.map(str::to_string),
             ..Default::default()
         };
+        let code = java_class_outline(node, source);
         chunks.push(member_chunk(
             file_path,
             fields,
-            node_text(node, source),
+            code,
             node.kind(),
             deps,
             CodeChunkKind::Java,
         ));
-        // Don't add to spans — methods inside are still extracted individually.
+        spans.push((node.start_byte(), node.end_byte()));
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         extract_impl(&child, source, file_path, deps, namespace, chunks, spans);
     }
+}
+
+fn java_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
+    let Some(body) = node.child_by_field_name("body") else {
+        return node_text(node, source);
+    };
+
+    let mut has_method_bodies = false;
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if FUNCTION_NODE_TYPES.contains(&child.kind()) && child.child_by_field_name("body").is_some()
+        {
+            has_method_bodies = true;
+            break;
+        }
+    }
+    if !has_method_bodies {
+        return node_text(node, source);
+    }
+
+    let header = compact_signature(&byte_slice_text(source, node.start_byte(), body.start_byte()));
+    let mut always_lines: Vec<String> = Vec::new();
+    let mut member_lines: Vec<String> = Vec::new();
+
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        match child.kind() {
+            "field_declaration" | "constant_declaration" => {
+                let text = compact_signature(&node_text(&child, source));
+                if !text.is_empty() {
+                    always_lines.push(text);
+                }
+            }
+            "constructor_declaration" | "method_declaration" => {
+                let sig = signature_before_body(&child, child.child_by_field_name("body"), source);
+                if !sig.is_empty() {
+                    let line = if sig.ends_with(';') {
+                        sig
+                    } else {
+                        format!("{sig};")
+                    };
+                    member_lines.push(line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assemble_class_outline(&header, &always_lines, &member_lines, Some(" {"), Some("}"), "//")
 }

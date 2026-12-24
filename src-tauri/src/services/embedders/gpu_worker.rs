@@ -1,7 +1,9 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -11,6 +13,8 @@ use super::reranker::RerankerModel;
 use super::InferenceDevice;
 
 const WORKER_FLAG: &str = "--gpu-inference-worker";
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+const WORKER_INFERENCE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub(crate) struct GpuInferenceError(String);
@@ -70,7 +74,7 @@ impl<T> ModelBackend<T> {
         command.args([WORKER_FLAG, role, provider]).arg(model_dir);
         let mut worker = GpuWorker::start(&mut command)?;
         worker
-            .receive::<()>()?
+            .receive_timeout::<()>(WORKER_STARTUP_TIMEOUT)?
             .map_err(|message| anyhow!(message))?;
         Ok(Self::Gpu(Box::new(GpuBackend {
             worker: Mutex::new(Some(worker)),
@@ -111,13 +115,11 @@ impl<T> ModelBackend<T> {
         let mut guard = worker
             .lock()
             .map_err(|_| GpuInferenceError("GPU worker unavailable. Restart MCP Nano.".into()))?;
+        let mut did_switch = false;
         if fallback.get().is_none() {
             let error = match GpuWorker::infer(&mut guard, request) {
                 Ok(result) => return Ok(result),
                 Err(error) => error,
-            };
-            let Some(notify) = on_change else {
-                return Err(error);
             };
             guard.take();
             tracing::warn!(
@@ -136,9 +138,14 @@ impl<T> ModelBackend<T> {
             let cpu =
                 load(directory, InferenceDevice::Cpu).map_err(|e| fallback_error(reason, e))?;
             fallback.get_or_init(|| (cpu, format!("{reason} Using CPU until restart.")));
-            notify();
+            did_switch = true;
         }
         drop(guard);
+        if did_switch {
+            if let Some(notify) = on_change {
+                notify();
+            }
+        }
         let (cpu, reason) = fallback.get().context("missing CPU fallback")?;
         run(cpu).map_err(|e| fallback_error(reason, e))
     }
@@ -155,7 +162,7 @@ fn fallback_error(reason: &str, error: anyhow::Error) -> anyhow::Error {
 pub(super) struct GpuWorker {
     child: Child,
     input: BufWriter<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    lines_rx: Receiver<io::Result<String>>,
 }
 
 impl GpuWorker {
@@ -171,24 +178,68 @@ impl GpuWorker {
             .spawn()
             .context("starting the GPU inference worker")?;
         let input = BufWriter::new(child.stdin.take().expect("piped stdin"));
-        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = mpsc::channel::<io::Result<String>>();
+        let spawn_res = std::thread::Builder::new()
+            .name("gpu-worker-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+        if let Err(e) = spawn_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("spawning GPU worker reader thread");
+        }
         Ok(Self {
             child,
             input,
-            output,
+            lines_rx: rx,
         })
     }
 
-    fn receive<R: DeserializeOwned>(&mut self) -> Result<std::result::Result<R, String>> {
-        let mut line = String::new();
-        if self.output.read_line(&mut line)? == 0 {
-            let status = self
-                .child
-                .wait()
-                .context("waiting for GPU worker to exit")?;
-            anyhow::bail!("GPU worker exited ({status})");
+    fn receive_timeout<R: DeserializeOwned>(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<std::result::Result<R, String>> {
+        match self.lines_rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => serde_json::from_str(&line).context("reading GPU worker response"),
+            Ok(Err(e)) => Err(e).context("reading from GPU worker stdout"),
+            Err(RecvTimeoutError::Timeout) => {
+                anyhow::bail!(
+                    "GPU worker timed out after {}s without responding",
+                    timeout.as_secs()
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                for _ in 0..20 {
+                    if let Ok(Some(status)) = self.child.try_wait() {
+                        anyhow::bail!("GPU worker exited ({status})");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = self.child.kill();
+                let status = self
+                    .child
+                    .wait()
+                    .context("waiting for GPU worker to exit")?;
+                anyhow::bail!("GPU worker closed stdout and was killed ({status})");
+            }
         }
-        serde_json::from_str(&line).context("reading GPU worker response")
     }
 
     pub(super) fn infer<R: DeserializeOwned>(
@@ -201,7 +252,8 @@ impl GpuWorker {
             GpuInferenceError(message.to_string())
         };
         let worker = guard.as_mut().ok_or_else(stopped)?;
-        let response = send(&mut worker.input, request).and_then(|()| worker.receive::<R>());
+        let response = send(&mut worker.input, request)
+            .and_then(|()| worker.receive_timeout::<R>(WORKER_INFERENCE_TIMEOUT));
         match response {
             Ok(result) => result.map_err(|message| GpuInferenceError(message).into()),
             Err(error) => {

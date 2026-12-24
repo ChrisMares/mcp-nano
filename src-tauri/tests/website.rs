@@ -94,6 +94,13 @@ fn merge_small_chunks_combines_below_threshold() {
     assert!(!out.is_empty(), "expected at least one merged chunk");
 }
 
+#[test]
+fn merge_small_chunks_respects_max_token_budget() {
+    let chunk = "word ".repeat(200); // ~1000 chars (~250 tokens)
+    let out = website::merge_small_chunks(vec![chunk.clone(), chunk.clone(), chunk], 384);
+    assert_eq!(out.len(), 3, "should not merge chunks that would exceed 384*4 chars");
+}
+
 /// Serve a tiny multi-page site that mirrors the GoJS layout: index lives at a
 /// directory URL (`/api/`) and links to relative `symbols/*.html` pages.
 async fn spawn_dir_site() -> (String, oneshot::Sender<()>) {

@@ -35,8 +35,8 @@ impl SparseVector {
 /// Embed a single user query into a dense vector.
 ///
 /// Query encoding may differ from document encoding for models that prefix
-/// queries (e.g. arctic-embed uses `"query: "`); implementations handle that
-/// internally.
+/// queries (e.g. Snowflake arctic-embed uses a query instruction prefix);
+/// implementations handle that internally.
 pub trait EncodeQuery {
     fn encode_query(&self, query: &str) -> Result<Vec<f32>>;
 

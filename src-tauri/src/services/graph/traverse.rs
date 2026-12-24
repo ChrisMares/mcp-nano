@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::store::GraphStore;
 use super::types::{
-    EdgeKind, GraphEdge, GraphNode, PathStep, RelatedNode, Subgraph, TraversalDirection,
+    EdgeKind, GraphEdge, GraphNode, NodeKind, PathStep, RelatedNode, Subgraph, TraversalDirection,
     TraversalOptions,
 };
 
@@ -48,6 +48,9 @@ impl GraphTraverser {
         start_id: &str,
         options: &TraversalOptions,
     ) -> Result<Subgraph> {
+        if options.limit == 0 {
+            return Ok(Subgraph::default());
+        }
         let Some(start_node) = self.store.get_node_by_id(start_id).await? else {
             return Ok(Subgraph::default());
         };
@@ -55,6 +58,7 @@ impl GraphTraverser {
         let mut nodes: HashMap<String, GraphNode> = HashMap::new();
         let mut edges: Vec<GraphEdge> = Vec::new();
         let mut visited: HashSet<String> = HashSet::new();
+        let mut expanded: HashSet<String> = HashSet::new();
         let mut enqueued: HashSet<String> = HashSet::new();
         let mut seen_edges: HashSet<(String, String, EdgeKind, i64, i64)> = HashSet::new();
 
@@ -127,6 +131,7 @@ impl GraphTraverser {
                 if depth >= options.max_depth {
                     continue;
                 }
+                expanded.insert(node.id.clone());
 
                 let mut adjacent_edges = adjacency.get(&node.id).cloned().unwrap_or_default();
                 adjacent_edges.sort_by_key(|e| e.kind.bfs_priority());
@@ -157,7 +162,10 @@ impl GraphTraverser {
                         next_wave.push((next_node, depth + 1));
                     }
 
-                    if nodes.contains_key(next_id) && seen_edges.insert(adj_edge.identity_key()) {
+                    if nodes.contains_key(&adj_edge.source)
+                        && nodes.contains_key(&adj_edge.target)
+                        && seen_edges.insert(adj_edge.identity_key())
+                    {
                         edges.push(adj_edge);
                     }
                 }
@@ -165,6 +173,31 @@ impl GraphTraverser {
 
             for item in next_wave {
                 queue.push_back(item);
+            }
+        }
+
+        // Collect induced edges among included nodes that were not expanded (e.g.
+        // frontier nodes at max_depth or when hitting the node limit).
+        let unexpanded_ids: Vec<String> = nodes
+            .keys()
+            .filter(|id| !expanded.contains(*id))
+            .cloned()
+            .collect();
+        if !unexpanded_ids.is_empty() {
+            let frontier_adj = self
+                .fetch_adjacency(&unexpanded_ids, options.direction, &options.edge_kinds)
+                .await?;
+            for id in &unexpanded_ids {
+                if let Some(list) = frontier_adj.get(id) {
+                    for adj_edge in list {
+                        if nodes.contains_key(&adj_edge.source)
+                            && nodes.contains_key(&adj_edge.target)
+                            && seen_edges.insert(adj_edge.identity_key())
+                        {
+                            edges.push(adj_edge.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -221,34 +254,37 @@ impl GraphTraverser {
                 .fetch_adjacency(&frontier, direction, edge_kinds)
                 .await?;
 
-            let mut all_edges: Vec<GraphEdge> = Vec::new();
+            let mut paired_edges: Vec<(String, GraphEdge)> = Vec::new();
             for id in &frontier {
                 if let Some(list) = adjacency.get(id) {
-                    all_edges.extend(list.iter().cloned());
+                    for edge in list {
+                        let neighbor_id = match direction {
+                            TraversalDirection::Incoming => edge.source.clone(),
+                            TraversalDirection::Outgoing => edge.target.clone(),
+                            TraversalDirection::Both => {
+                                if edge.source == *id {
+                                    edge.target.clone()
+                                } else {
+                                    edge.source.clone()
+                                }
+                            }
+                        };
+                        paired_edges.push((neighbor_id, edge.clone()));
+                    }
                 }
             }
-            if all_edges.is_empty() {
+            if paired_edges.is_empty() {
                 break;
             }
 
-            let neighbor_ids: Vec<String> = all_edges
-                .iter()
-                .map(|e| match direction {
-                    TraversalDirection::Incoming => e.source.clone(),
-                    _ => e.target.clone(),
-                })
-                .collect();
+            let neighbor_ids: Vec<String> = paired_edges.iter().map(|(nid, _)| nid.clone()).collect();
             let neighbor_nodes = self.store.get_nodes_by_ids(&neighbor_ids).await?;
 
             let mut next_frontier: Vec<String> = Vec::new();
-            for edge in all_edges {
-                let neighbor_id = match direction {
-                    TraversalDirection::Incoming => &edge.source,
-                    _ => &edge.target,
-                };
-                if let Some(neighbor_node) = neighbor_nodes.get(neighbor_id) {
+            for (neighbor_id, edge) in paired_edges {
+                if let Some(neighbor_node) = neighbor_nodes.get(&neighbor_id) {
                     if seen.insert(neighbor_id.clone()) {
-                        next_frontier.push(neighbor_id.clone());
+                        next_frontier.push(neighbor_id);
                         result.push(RelatedNode {
                             node: neighbor_node.clone(),
                             edge,
@@ -372,13 +408,15 @@ impl GraphTraverser {
                             _ => &edge.source,
                         };
                         if let Some(n) = fetched.get(other) {
-                            if !nodes.contains_key(&n.id) {
-                                nodes.insert(n.id.clone(), n.clone());
-                                next_frontier.push(n.id.clone());
-                            }
+                            nodes.entry(n.id.clone()).or_insert_with(|| n.clone());
                         }
-                        if nodes.contains_key(other) && seen_edges.insert(edge.identity_key()) {
-                            edges.push(edge.clone());
+                        if nodes.contains_key(other) {
+                            if !visited.contains(other) {
+                                next_frontier.push(other.clone());
+                            }
+                            if seen_edges.insert(edge.identity_key()) {
+                                edges.push(edge.clone());
+                            }
                         }
                     }
                 }
@@ -416,6 +454,7 @@ impl GraphTraverser {
         let mut nodes: HashMap<String, GraphNode> = HashMap::new();
         let mut edges: Vec<GraphEdge> = Vec::new();
         let mut visited: HashSet<String> = HashSet::new();
+        let mut seen_edges: HashSet<(String, String, EdgeKind, i64, i64)> = HashSet::new();
         nodes.insert(focal_node.id.clone(), focal_node);
 
         let mut wave: Vec<(String, usize)> = vec![(node_id.to_string(), 0)];
@@ -438,13 +477,12 @@ impl GraphTraverser {
             let expand_ids: Vec<String> = expand.iter().map(|(id, _)| id.clone()).collect();
             let depth_of: HashMap<String, usize> = expand.into_iter().collect();
 
-            let wave_nodes = self.store.get_nodes_by_ids(&expand_ids).await?;
             let container_ids: Vec<String> = expand_ids
                 .iter()
                 .filter(|id| {
-                    wave_nodes
+                    nodes
                         .get(*id)
-                        .is_some_and(|n| n.kind.is_container())
+                        .is_some_and(|n| n.kind.is_container() || n.kind == NodeKind::File)
                 })
                 .cloned()
                 .collect();
@@ -464,7 +502,7 @@ impl GraphTraverser {
                 for id in &container_ids {
                     if let Some(list) = contains_adj.get(id) {
                         for edge in list {
-                            if !visited.contains(&edge.target)
+                            if !nodes.contains_key(&edge.target)
                                 && child_set.insert(edge.target.clone())
                             {
                                 child_ids.push(edge.target.clone());
@@ -472,16 +510,30 @@ impl GraphTraverser {
                         }
                     }
                 }
-                let children = self.store.get_nodes_by_ids(&child_ids).await?;
+                let children = if child_ids.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.store.get_nodes_by_ids(&child_ids).await?
+                };
                 for id in &container_ids {
                     let d = depth_of[id];
                     if let Some(list) = contains_adj.get(id) {
                         for edge in list {
-                            if let Some(child_node) = children.get(&edge.target) {
-                                if !visited.contains(&child_node.id) {
-                                    nodes.insert(child_node.id.clone(), child_node.clone());
+                            let child_present = if let Some(child_node) = children.get(&edge.target)
+                            {
+                                nodes
+                                    .entry(child_node.id.clone())
+                                    .or_insert_with(|| child_node.clone());
+                                true
+                            } else {
+                                nodes.contains_key(&edge.target)
+                            };
+                            if child_present {
+                                if seen_edges.insert(edge.identity_key()) {
                                     edges.push(edge.clone());
-                                    next_wave.push((child_node.id.clone(), d));
+                                }
+                                if !visited.contains(&edge.target) {
+                                    next_wave.push((edge.target.clone(), d));
                                 }
                             }
                         }
@@ -489,38 +541,62 @@ impl GraphTraverser {
                 }
             }
 
+            const IMPACT_INCOMING_KINDS: &[EdgeKind] = &[
+                EdgeKind::Calls,
+                EdgeKind::Imports,
+                EdgeKind::Exports,
+                EdgeKind::Extends,
+                EdgeKind::Implements,
+                EdgeKind::References,
+                EdgeKind::Instantiates,
+                EdgeKind::TypeOf,
+                EdgeKind::Returns,
+                EdgeKind::Overrides,
+                EdgeKind::Decorates,
+            ];
             let incoming_adj = self
-                .fetch_adjacency(&expand_ids, TraversalDirection::Incoming, &[])
+                .fetch_adjacency(
+                    &expand_ids,
+                    TraversalDirection::Incoming,
+                    IMPACT_INCOMING_KINDS,
+                )
                 .await?;
             let mut source_ids: Vec<String> = Vec::new();
             let mut source_set: HashSet<String> = HashSet::new();
             for id in &expand_ids {
                 if let Some(list) = incoming_adj.get(id) {
                     for edge in list {
-                        if edge.kind != EdgeKind::Contains && source_set.insert(edge.source.clone())
+                        if !nodes.contains_key(&edge.source)
+                            && source_set.insert(edge.source.clone())
                         {
                             source_ids.push(edge.source.clone());
                         }
                     }
                 }
             }
-            let sources = self.store.get_nodes_by_ids(&source_ids).await?;
+            let sources = if source_ids.is_empty() {
+                HashMap::new()
+            } else {
+                self.store.get_nodes_by_ids(&source_ids).await?
+            };
 
             for id in &expand_ids {
                 let d = depth_of[id];
                 if let Some(list) = incoming_adj.get(id) {
                     for edge in list {
-                        if edge.kind == EdgeKind::Contains {
-                            continue;
-                        }
-                        let Some(source_node) = sources.get(&edge.source) else {
-                            continue;
+                        let source_present = if let Some(source_node) = sources.get(&edge.source) {
+                            if !nodes.contains_key(&source_node.id) {
+                                nodes.insert(source_node.id.clone(), source_node.clone());
+                                if !visited.contains(&source_node.id) {
+                                    next_wave.push((source_node.id.clone(), d + 1));
+                                }
+                            }
+                            true
+                        } else {
+                            nodes.contains_key(&edge.source)
                         };
-                        edges.push(edge.clone());
-                        if !visited.contains(&source_node.id) && !nodes.contains_key(&source_node.id)
-                        {
-                            nodes.insert(source_node.id.clone(), source_node.clone());
-                            next_wave.push((source_node.id.clone(), d + 1));
+                        if source_present && seen_edges.insert(edge.identity_key()) {
+                            edges.push(edge.clone());
                         }
                     }
                 }
@@ -552,78 +628,82 @@ impl GraphTraverser {
             return Ok(None);
         };
 
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut level: Vec<(String, Vec<PathStep>)> = vec![(
-            from_id.to_string(),
-            vec![PathStep {
+        if from_id == to_id {
+            return Ok(Some(vec![PathStep {
                 node: from_node,
                 edge: None,
-            }],
-        )];
+            }]));
+        }
 
-        for depth in 0..=max_depth {
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(from_id.to_string());
+        let mut parent_of: HashMap<String, (String, GraphEdge)> = HashMap::new();
+        let mut level: Vec<String> = vec![from_id.to_string()];
+
+        let mut found = false;
+        for _depth in 0..max_depth {
             if level.is_empty() {
                 break;
             }
-            let mut expand: Vec<(String, Vec<PathStep>)> = Vec::new();
-            for (nid, path) in level {
-                if nid == to_id {
-                    return Ok(Some(path));
-                }
-                if !visited.insert(nid.clone()) {
-                    continue;
-                }
-                expand.push((nid, path));
-            }
-            if expand.is_empty() || depth == max_depth {
-                break;
-            }
-
-            let expand_ids: Vec<String> = expand.iter().map(|(id, _)| id.clone()).collect();
             let adjacency = self
-                .fetch_adjacency(&expand_ids, TraversalDirection::Outgoing, edge_kinds)
+                .fetch_adjacency(&level, TraversalDirection::Outgoing, edge_kinds)
                 .await?;
-
-            let mut want_ids: Vec<String> = Vec::new();
-            let mut want_set: HashSet<String> = HashSet::new();
-            for (nid, _) in &expand {
+            let mut next_level: Vec<String> = Vec::new();
+            for nid in &level {
                 if let Some(list) = adjacency.get(nid) {
                     for edge in list {
-                        if !visited.contains(&edge.target) && want_set.insert(edge.target.clone()) {
-                            want_ids.push(edge.target.clone());
+                        if visited.insert(edge.target.clone()) {
+                            parent_of.insert(edge.target.clone(), (nid.clone(), edge.clone()));
+                            if edge.target == to_id {
+                                found = true;
+                                break;
+                            }
+                            next_level.push(edge.target.clone());
                         }
                     }
+                }
+                if found {
+                    break;
                 }
             }
-            let next_nodes = if want_ids.is_empty() {
-                HashMap::new()
-            } else {
-                self.store.get_nodes_by_ids(&want_ids).await?
-            };
-
-            let mut next_level: Vec<(String, Vec<PathStep>)> = Vec::new();
-            for (nid, path) in expand {
-                if let Some(list) = adjacency.get(&nid) {
-                    for edge in list {
-                        if visited.contains(&edge.target) {
-                            continue;
-                        }
-                        let Some(next_node) = next_nodes.get(&edge.target) else {
-                            continue;
-                        };
-                        let mut next_path = path.clone();
-                        next_path.push(PathStep {
-                            node: next_node.clone(),
-                            edge: Some(edge.clone()),
-                        });
-                        next_level.push((edge.target.clone(), next_path));
-                    }
-                }
+            if found {
+                break;
             }
             level = next_level;
         }
 
-        Ok(None)
+        if !found {
+            return Ok(None);
+        }
+
+        let mut chain: Vec<(String, Option<GraphEdge>)> = Vec::new();
+        let mut cur = to_id.to_string();
+        while cur != from_id {
+            let Some((prev, edge)) = parent_of.remove(&cur) else {
+                return Ok(None);
+            };
+            chain.push((cur, Some(edge)));
+            cur = prev;
+        }
+        chain.push((from_id.to_string(), None));
+        chain.reverse();
+
+        let need_ids: Vec<String> = chain
+            .iter()
+            .skip(1)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut loaded = self.store.get_nodes_by_ids(&need_ids).await?;
+        loaded.insert(from_id.to_string(), from_node);
+
+        let mut steps = Vec::with_capacity(chain.len());
+        for (nid, edge) in chain {
+            let Some(node) = loaded.remove(&nid) else {
+                return Ok(None);
+            };
+            steps.push(PathStep { node, edge });
+        }
+        Ok(Some(steps))
     }
 
     pub async fn get_ancestors(&self, node_id: &str) -> Result<Vec<GraphNode>> {
@@ -667,6 +747,12 @@ impl GraphTraverser {
                 children.push(node.clone());
             }
         }
+        children.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(children)
     }
 
@@ -713,7 +799,17 @@ fn group_adjacency(
                 }
             }
             TraversalDirection::Both => {
-                if let Some(list) = map.get_mut(&edge.source) {
+                let same_endpoints = edge.source == edge.target;
+                let has_source = map.contains_key(&edge.source);
+                let has_target = !same_endpoints && map.contains_key(&edge.target);
+                if has_source && has_target {
+                    if let Some(list) = map.get_mut(&edge.source) {
+                        list.push(edge.clone());
+                    }
+                    if let Some(list) = map.get_mut(&edge.target) {
+                        list.push(edge);
+                    }
+                } else if let Some(list) = map.get_mut(&edge.source) {
                     list.push(edge);
                 } else if let Some(list) = map.get_mut(&edge.target) {
                     list.push(edge);

@@ -5,6 +5,117 @@ use tree_sitter::Node;
 use super::ExtractContext;
 use crate::services::graph::types::{EdgeKind, NodeKind};
 
+const CS_JAVA_TYPE_BUILTINS: &[&str] = &[
+    "void",
+    "bool",
+    "boolean",
+    "byte",
+    "sbyte",
+    "char",
+    "short",
+    "ushort",
+    "int",
+    "uint",
+    "long",
+    "ulong",
+    "float",
+    "double",
+    "decimal",
+    "string",
+    "object",
+    "var",
+    "dynamic",
+    "nint",
+    "nuint",
+    "String",
+    "Object",
+    "Boolean",
+    "Byte",
+    "Character",
+    "Short",
+    "Integer",
+    "Long",
+    "Float",
+    "Double",
+    "Void",
+    "Class",
+    "Enum",
+    "Number",
+    "Task",
+    "ValueTask",
+    "List",
+    "IList",
+    "ArrayList",
+    "LinkedList",
+    "IEnumerable",
+    "ICollection",
+    "IReadOnlyList",
+    "IReadOnlyCollection",
+    "IReadOnlyDictionary",
+    "IQueryable",
+    "IOrderedQueryable",
+    "IAsyncEnumerable",
+    "Dictionary",
+    "IDictionary",
+    "ConcurrentDictionary",
+    "HashSet",
+    "ISet",
+    "Map",
+    "HashMap",
+    "Set",
+    "Collection",
+    "Collections",
+    "Optional",
+    "Stream",
+    "KeyValuePair",
+    "Nullable",
+    "Tuple",
+    "Action",
+    "Func",
+    "Predicate",
+    "CancellationToken",
+    "CancellationTokenSource",
+    "DateTime",
+    "DateTimeOffset",
+    "DateOnly",
+    "TimeOnly",
+    "TimeSpan",
+    "Guid",
+    "Uri",
+    "Type",
+    "Exception",
+    "Attribute",
+    "HttpContext",
+    "HttpRequest",
+    "HttpResponse",
+    "HttpClient",
+    "IActionResult",
+    "ActionResult",
+    "IResult",
+    "ILogger",
+    "IConfiguration",
+    "IServiceCollection",
+    "IServiceProvider",
+    "IOptions",
+    "IHost",
+    "IWebHostEnvironment",
+    "DbContext",
+    "DbSet",
+    "MemoryStream",
+    "JsonElement",
+    "JsonDocument",
+    "TKey",
+    "TValue",
+    "TResult",
+    "TEntity",
+    "TModel",
+    "TRequest",
+    "TResponse",
+    "TItem",
+    "TOut",
+    "TIn",
+];
+
 pub fn extract_java(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     visit_iter(ctx, root);
 }
@@ -25,32 +136,63 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
 
         match node.kind() {
             "import_declaration" => {
-                let raw = ctx
-                    .text(&node)
-                    .trim_start_matches("import")
-                    .trim_start_matches("static")
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .to_string();
+                let mut raw = ctx.text(&node).trim().trim_end_matches(';').trim().to_string();
+                if let Some(rest) = raw.strip_prefix("import") {
+                    raw = rest.trim().to_string();
+                }
+                if let Some(rest) = raw.strip_prefix("static") {
+                    raw = rest.trim().to_string();
+                }
                 if !raw.is_empty() {
                     let tail = raw.rsplit('.').next().unwrap_or(&raw).to_string();
                     let is_ns = tail == "*";
-                    ctx.add_import(&raw, &tail, &tail, false, is_ns, ctx.line_of(&node));
+                    let local = if is_ns { "*" } else { tail.as_str() };
+                    ctx.add_import(&raw, &tail, local, false, is_ns, ctx.line_of(&node));
                 }
                 continue;
             }
             "using_directive" => {
-                let raw = ctx
-                    .text(&node)
-                    .trim_start_matches("using")
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .to_string();
+                let mut raw = ctx.text(&node).trim().trim_end_matches(';').trim().to_string();
+                let is_global = if let Some(rest) = raw.strip_prefix("global") {
+                    raw = rest.trim().to_string();
+                    true
+                } else {
+                    false
+                };
+                if let Some(rest) = raw.strip_prefix("using") {
+                    raw = rest.trim().to_string();
+                }
+                if let Some(rest) = raw.strip_prefix("static") {
+                    raw = rest.trim().to_string();
+                }
+                if let Some(rest) = raw.strip_prefix("unsafe") {
+                    raw = rest.trim().to_string();
+                }
+                if let Some(rest) = raw.strip_prefix("global::") {
+                    raw = rest.trim().to_string();
+                }
                 if !raw.is_empty() {
-                    let tail = raw.rsplit('.').next().unwrap_or(&raw).to_string();
-                    ctx.add_import(&raw, "*", &tail, false, true, ctx.line_of(&node));
+                    if let Some((alias, target)) = raw.split_once('=') {
+                        let alias = alias.trim();
+                        let target = target
+                            .trim()
+                            .strip_prefix("global::")
+                            .unwrap_or(target.trim());
+                        let imported = target.rsplit('.').next().unwrap_or(target);
+                        if !alias.is_empty() && !target.is_empty() {
+                            ctx.add_import(
+                                target,
+                                imported,
+                                alias,
+                                false,
+                                false,
+                                ctx.line_of(&node),
+                            );
+                        }
+                    } else {
+                        let local = if is_global { "**" } else { "*" };
+                        ctx.add_import(&raw, "*", local, false, true, ctx.line_of(&node));
+                    }
                 }
                 continue;
             }
@@ -85,9 +227,78 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             Vec::new(),
                         );
                         extract_bases(ctx, node, &type_id);
+                        if let Some(params) = node.child_by_field_name("parameters") {
+                            extract_param_list_type_refs(ctx, params, &type_id);
+                        }
+                        let mut nc = node.walk();
+                        for ch in node.named_children(&mut nc) {
+                            match ch.kind() {
+                                "parameter_list" => {
+                                    extract_param_list_type_refs(ctx, ch, &type_id);
+                                }
+                                "type_parameter_constraints_clause"
+                                | "type_parameters"
+                                | "type_parameter_list" => {
+                                    extract_type_refs_under(ctx, ch, &type_id);
+                                }
+                                _ => {}
+                            }
+                        }
                         next_scope = Rc::from(type_id);
-                        next_enclosing = Some(Rc::from(name));
+                        next_enclosing = Some(Rc::from(qname));
                         children_parent = node.child_by_field_name("body");
+                    }
+                }
+            }
+            "field_declaration" | "property_declaration" => {
+                extract_field_or_property_type_refs(ctx, node, &next_scope);
+            }
+            "variable_declaration" | "local_variable_declaration" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    extract_type_refs_under(ctx, ty, &next_scope);
+                }
+            }
+            "foreach_statement"
+            | "enhanced_for_statement"
+            | "cast_expression"
+            | "as_expression"
+            | "typeof_expression"
+            | "default_expression"
+            | "declaration_pattern"
+            | "type_pattern"
+            | "instanceof_expression" => {
+                if let Some(ty) = node
+                    .child_by_field_name("type")
+                    .or_else(|| node.child_by_field_name("right"))
+                {
+                    extract_type_refs_under(ctx, ty, &next_scope);
+                } else if matches!(
+                    node.kind(),
+                    "typeof_expression" | "as_expression" | "type_pattern"
+                ) {
+                    let mut tc = node.walk();
+                    for ch in node.named_children(&mut tc) {
+                        extract_type_refs_under(ctx, ch, &next_scope);
+                    }
+                }
+            }
+            "member_access_expression" | "field_access" => {
+                let expr = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.child_by_field_name("object"));
+                if let Some(e) = expr {
+                    if e.kind() == "identifier" {
+                        let recv = ctx.text(&e);
+                        if is_user_type_name(&recv) {
+                            ctx.add_ref(
+                                &next_scope,
+                                &recv,
+                                EdgeKind::References,
+                                ctx.line_of(&e),
+                                ctx.col_of(&e),
+                                Vec::new(),
+                            );
+                        }
                     }
                 }
             }
@@ -95,12 +306,17 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = ctx.text(&name_node);
                     if !name.is_empty() {
+                        let is_ctor = node.kind() == "constructor_declaration";
+                        let enclosing_scope = Rc::clone(&next_scope);
                         let qname = match next_enclosing.as_deref() {
                             Some(parent) => format!("{parent}.{name}"),
                             None => name.clone(),
                         };
+                        let return_type_node = node
+                            .child_by_field_name("returns")
+                            .or_else(|| node.child_by_field_name("type"));
                         let method_id = ctx.add_node(
-                            &next_scope,
+                            &enclosing_scope,
                             NodeKind::Method,
                             &name,
                             &qname,
@@ -108,9 +324,34 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             true,
                             false,
                             false,
-                            node.child_by_field_name("type").map(|t| ctx.text(&t)),
+                            return_type_node.map(|t| ctx.text(&t)),
                             Vec::new(),
                         );
+
+                        let param_owner = if is_ctor {
+                            enclosing_scope.as_ref()
+                        } else {
+                            method_id.as_str()
+                        };
+                        if let Some(params) = node.child_by_field_name("parameters") {
+                            extract_param_list_type_refs(ctx, params, param_owner);
+                        }
+                        if let Some(ret_node) = return_type_node {
+                            extract_type_refs_under(ctx, ret_node, &method_id);
+                        }
+                        let mut mc = node.walk();
+                        for ch in node.named_children(&mut mc) {
+                            if matches!(
+                                ch.kind(),
+                                "throws"
+                                    | "type_parameter_constraints_clause"
+                                    | "type_parameters"
+                                    | "type_parameter_list"
+                            ) {
+                                extract_type_refs_under(ctx, ch, &method_id);
+                            }
+                        }
+
                         next_scope = Rc::from(method_id);
                         children_parent = node.child_by_field_name("body");
                     }
@@ -134,17 +375,29 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                         Vec::new(),
                     );
                 }
+                if let Some(type_args) = node.child_by_field_name("type_arguments") {
+                    extract_type_refs_under(ctx, type_args, &next_scope);
+                }
             }
             "invocation_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
                     let ref_name = match func.kind() {
                         "identifier" => ctx.text(&func),
+                        "generic_name" => {
+                            extract_generic_name_type_args(ctx, func, &next_scope);
+                            generic_base_identifier(ctx, func)
+                        }
                         "member_access_expression" => {
                             let expr = func.child_by_field_name("expression");
-                            let name = func
-                                .child_by_field_name("name")
-                                .map(|n| ctx.text(&n))
-                                .unwrap_or_default();
+                            let name_node = func.child_by_field_name("name");
+                            let name = match name_node {
+                                Some(n) if n.kind() == "generic_name" => {
+                                    extract_generic_name_type_args(ctx, n, &next_scope);
+                                    generic_base_identifier(ctx, n)
+                                }
+                                Some(n) => ctx.text(&n),
+                                None => String::new(),
+                            };
                             match expr {
                                 Some(e)
                                     if matches!(e.kind(), "identifier" | "this_expression") =>
@@ -170,23 +423,19 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             }
             "object_creation_expression" => {
                 if let Some(ty) = node.child_by_field_name("type") {
-                    let name = ctx
-                        .text(&ty)
-                        .split('<')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if !name.is_empty() {
+                    let raw = strip_generics(&ctx.text(&ty));
+                    let name = raw.rsplit('.').next().unwrap_or(&raw).trim();
+                    if !name.is_empty() && is_user_type_name(name) {
                         ctx.add_ref(
                             &next_scope,
-                            &name,
+                            name,
                             EdgeKind::Instantiates,
                             ctx.line_of(&node),
                             ctx.col_of(&node),
                             Vec::new(),
                         );
                     }
+                    extract_generic_args_under(ctx, ty, &next_scope);
                 }
             }
             _ => {}
@@ -201,6 +450,181 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             }
         }
     }
+}
+
+fn generic_base_identifier(ctx: &ExtractContext<'_>, generic_node: Node<'_>) -> String {
+    let mut cursor = generic_node.walk();
+    for child in generic_node.named_children(&mut cursor) {
+        if child.kind() == "identifier" {
+            return ctx.text(&child);
+        }
+    }
+    strip_generics(&ctx.text(&generic_node))
+}
+
+fn extract_generic_name_type_args(
+    ctx: &mut ExtractContext<'_>,
+    generic_node: Node<'_>,
+    scope_id: &str,
+) {
+    let mut cursor = generic_node.walk();
+    for child in generic_node.named_children(&mut cursor) {
+        if matches!(child.kind(), "type_argument_list" | "type_arguments") {
+            extract_type_refs_under(ctx, child, scope_id);
+        }
+    }
+}
+
+fn extract_generic_args_under(ctx: &mut ExtractContext<'_>, node: Node<'_>, scope_id: &str) {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur.kind(), "type_argument_list" | "type_arguments") {
+            extract_type_refs_under(ctx, cur, scope_id);
+            continue;
+        }
+        let mut c = cur.walk();
+        for ch in cur.named_children(&mut c) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn extract_field_or_property_type_refs(
+    ctx: &mut ExtractContext<'_>,
+    node: Node<'_>,
+    scope_id: &str,
+) {
+    if let Some(ty) = node.child_by_field_name("type") {
+        extract_type_refs_under(ctx, ty, scope_id);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "variable_declaration" {
+            if let Some(ty) = child.child_by_field_name("type") {
+                extract_type_refs_under(ctx, ty, scope_id);
+            }
+        }
+    }
+}
+
+fn extract_param_list_type_refs(
+    ctx: &mut ExtractContext<'_>,
+    params_node: Node<'_>,
+    scope_id: &str,
+) {
+    let mut cursor = params_node.walk();
+    for param in params_node.named_children(&mut cursor) {
+        if matches!(param.kind(), "parameter" | "formal_parameter" | "spread_parameter") {
+            if let Some(ty) = param.child_by_field_name("type") {
+                extract_type_refs_under(ctx, ty, scope_id);
+            }
+        }
+    }
+}
+
+fn extract_type_refs_under(ctx: &mut ExtractContext<'_>, root: Node<'_>, scope_id: &str) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur.kind() {
+            "identifier" | "type_identifier" => {
+                let name = ctx.text(&cur);
+                if is_user_type_name(&name) {
+                    ctx.add_ref(
+                        scope_id,
+                        &name,
+                        EdgeKind::References,
+                        ctx.line_of(&cur),
+                        ctx.col_of(&cur),
+                        Vec::new(),
+                    );
+                }
+            }
+            "qualified_name" | "scoped_type_identifier" => {
+                let raw = ctx.text(&cur);
+                let tail_raw = raw.rsplit('.').next().unwrap_or(&raw).trim();
+                let tail = strip_generics(tail_raw);
+                if is_user_type_name(&tail) {
+                    ctx.add_ref(
+                        scope_id,
+                        &tail,
+                        EdgeKind::References,
+                        ctx.line_of(&cur),
+                        ctx.col_of(&cur),
+                        Vec::new(),
+                    );
+                }
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    if matches!(ch.kind(), "generic_name" | "generic_type" | "type_argument_list" | "type_arguments") {
+                        stack.push(ch);
+                    }
+                }
+            }
+            "generic_name" | "generic_type" => {
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+            "type_parameter_constraints_clause"
+            | "type_parameter_constraint"
+            | "nullable_type"
+            | "array_type"
+            | "annotated_type"
+            | "type_argument_list"
+            | "type_arguments"
+            | "type_parameters"
+            | "type_parameter"
+            | "type_bound"
+            | "throws"
+            | "tuple_type"
+            | "tuple_element"
+            | "pointer_type"
+            | "ref_type"
+            | "wildcard"
+            | "parameter"
+            | "formal_parameter"
+            | "spread_parameter"
+            | "parameter_list" => {
+                if matches!(cur.kind(), "parameter" | "formal_parameter") {
+                    if let Some(ty) = cur.child_by_field_name("type") {
+                        stack.push(ty);
+                    }
+                } else if cur.kind() == "spread_parameter" {
+                    let mut c = cur.walk();
+                    for ch in cur.named_children(&mut c) {
+                        if ch.kind() != "variable_declarator" {
+                            stack.push(ch);
+                        }
+                    }
+                } else {
+                    let mut c = cur.walk();
+                    for ch in cur.named_children(&mut c) {
+                        stack.push(ch);
+                    }
+                }
+            }
+            "block" | "expression_statement" | "string_literal" | "comment" => {}
+            _ => {
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+}
+
+fn is_user_type_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.len() <= 1 || CS_JAVA_TYPE_BUILTINS.contains(&trimmed) {
+        return false;
+    }
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
 }
 
 fn extract_bases(ctx: &mut ExtractContext<'_>, node: Node<'_>, type_id: &str) {
@@ -218,6 +642,7 @@ fn extract_bases(ctx: &mut ExtractContext<'_>, node: Node<'_>, type_id: &str) {
                         ctx.col_of(&t),
                         Vec::new(),
                     );
+                    extract_generic_args_under(ctx, t, type_id);
                 }
             }
             "super_interfaces" | "extends_interfaces" => {
@@ -232,7 +657,15 @@ fn extract_bases(ctx: &mut ExtractContext<'_>, node: Node<'_>, type_id: &str) {
                         let mut tc = list_or_type.walk();
                         for t in list_or_type.named_children(&mut tc) {
                             let base = strip_generics(&ctx.text(&t));
-                            ctx.add_ref(type_id, &base, kind, ctx.line_of(&t), ctx.col_of(&t), Vec::new());
+                            ctx.add_ref(
+                                type_id,
+                                &base,
+                                kind,
+                                ctx.line_of(&t),
+                                ctx.col_of(&t),
+                                Vec::new(),
+                            );
+                            extract_generic_args_under(ctx, t, type_id);
                         }
                     } else {
                         let base = strip_generics(&ctx.text(&list_or_type));
@@ -244,21 +677,37 @@ fn extract_bases(ctx: &mut ExtractContext<'_>, node: Node<'_>, type_id: &str) {
                             ctx.col_of(&list_or_type),
                             Vec::new(),
                         );
+                        extract_generic_args_under(ctx, list_or_type, type_id);
                     }
                 }
             }
             "base_list" => {
                 let mut bc = child.walk();
                 for t in child.named_children(&mut bc) {
-                    let base = strip_generics(&ctx.text(&t));
-                    ctx.add_ref(
-                        type_id,
-                        &base,
-                        EdgeKind::Extends,
-                        ctx.line_of(&t),
-                        ctx.col_of(&t),
-                        Vec::new(),
-                    );
+                    if t.kind() == "argument_list" {
+                        continue;
+                    }
+                    // C# primary constructor base call: `record R(int x) : Base(x)` or
+                    // `class C(int x) : Base(x) {}` has `primary_constructor_base_type`.
+                    let base_node = if t.kind() == "primary_constructor_base_type" {
+                        t.child_by_field_name("type").unwrap_or(t)
+                    } else {
+                        t
+                    };
+                    let raw = ctx.text(&base_node);
+                    let without_args = raw.split('(').next().unwrap_or(&raw).trim();
+                    let base = strip_generics(without_args);
+                    if !base.is_empty() {
+                        ctx.add_ref(
+                            type_id,
+                            &base,
+                            EdgeKind::Extends,
+                            ctx.line_of(&base_node),
+                            ctx.col_of(&base_node),
+                            Vec::new(),
+                        );
+                    }
+                    extract_generic_args_under(ctx, base_node, type_id);
                 }
             }
             _ => {}

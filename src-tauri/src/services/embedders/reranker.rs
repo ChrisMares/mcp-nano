@@ -8,7 +8,7 @@ use tracing::info;
 
 use super::dense::{
     build_bert_input_tensors, build_session, clamp_text_for_tokenize, inference_run_error,
-    load_tokenizer_with_truncation, InferenceDevice, ModelSession, MAX_SEQ_LEN,
+    load_tokenizer_with_truncation, read_model_config, InferenceDevice, ModelSession, MAX_SEQ_LEN,
 };
 use super::gpu_worker::ModelBackend;
 
@@ -93,7 +93,8 @@ impl RerankerModel {
 
         let tokenizer = load_tokenizer_with_truncation(&tokenizer_path)?;
 
-        let session = build_session(&weights, device)
+        let (hidden_size, num_heads) = read_model_config(&model_dir.join("config.json"));
+        let session = build_session(&weights, device, hidden_size, num_heads)
             .with_context(|| format!("loading ONNX session {}", weights.display()))?;
 
         Ok(Self {
@@ -147,7 +148,7 @@ impl RerankerModel {
                 continue;
             }
             let batch = encodings.len();
-            let (input_ids, attention_mask, token_type_ids, _) =
+            let (input_ids, attention_mask, token_type_ids) =
                 build_bert_input_tensors(&encodings, seq_len)?;
             let tokenize_ms = tok_start.elapsed().as_millis();
 

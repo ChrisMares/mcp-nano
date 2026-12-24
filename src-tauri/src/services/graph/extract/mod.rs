@@ -78,7 +78,7 @@ pub fn extract_file(
         Language::Java => java_cs::extract_java(&mut ctx, root),
         Language::CSharp => java_cs::extract_csharp(&mut ctx, root),
         Language::C | Language::Cpp => c_cpp::extract(&mut ctx, root),
-        Language::Sql => {}
+        Language::Sql => unreachable!("early return above"),
     }
 
     ctx.finish()
@@ -96,7 +96,7 @@ pub struct ExtractContext<'a> {
     pub imports: Vec<GraphImport>,
     pub unresolved_refs: Vec<UnresolvedRef>,
     seen_nodes: HashSet<String>,
-    seen_refs: HashSet<(String, String, EdgeKind, i64)>,
+    seen_refs: HashSet<(String, String, EdgeKind, i64, i64, bool)>,
 }
 
 impl<'a> ExtractContext<'a> {
@@ -108,7 +108,12 @@ impl<'a> ExtractContext<'a> {
             .next()
             .unwrap_or(file_path)
             .to_string();
-        let line_count = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
+        let trimmed_source = source.strip_suffix(b"\n").unwrap_or(source);
+        let line_count = if source.is_empty() {
+            1
+        } else {
+            trimmed_source.iter().filter(|&&b| b == b'\n').count() as i64 + 1
+        };
 
         let file_node = GraphNode {
             id: fid.clone(),
@@ -126,6 +131,7 @@ impl<'a> ExtractContext<'a> {
             signature: None,
             visibility: None,
             is_exported: false,
+            is_default_export: false,
             is_async: false,
             is_static: false,
             is_abstract: false,
@@ -199,7 +205,18 @@ impl<'a> ExtractContext<'a> {
         decorators: Vec<String>,
     ) -> String {
         let start_line = self.line_of(ts_node);
-        let id = node_id(&self.repo_name, &self.file_path, kind, name, start_line);
+        let start_col = self.col_of(ts_node);
+        let mut id = node_id(&self.repo_name, &self.file_path, kind, name, start_line);
+        if self.seen_nodes.contains(&id) {
+            let disambig_name = format!("{name}@{start_col}");
+            id = node_id(&self.repo_name, &self.file_path, kind, &disambig_name, start_line);
+            let mut occ = 1usize;
+            while self.seen_nodes.contains(&id) {
+                let occ_name = format!("{name}@{start_col}#{occ}");
+                id = node_id(&self.repo_name, &self.file_path, kind, &occ_name, start_line);
+                occ += 1;
+            }
+        }
         if self.seen_nodes.insert(id.clone()) {
             self.nodes.push(GraphNode {
                 id: id.clone(),
@@ -211,12 +228,13 @@ impl<'a> ExtractContext<'a> {
                 language: self.language.clone(),
                 start_line,
                 end_line: self.end_line_of(ts_node),
-                start_column: self.col_of(ts_node),
+                start_column: start_col,
                 end_column: self.end_col_of(ts_node),
                 docstring: None,
                 signature: self.signature_of(ts_node),
                 visibility: None,
                 is_exported,
+                is_default_export: false,
                 is_async,
                 is_static,
                 is_abstract: false,
@@ -228,6 +246,13 @@ impl<'a> ExtractContext<'a> {
             self.add_contains(parent_id, &id);
         }
         id
+    }
+
+    pub fn mark_default_export(&mut self, target_node_id: &str) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target_node_id) {
+            node.is_exported = true;
+            node.is_default_export = true;
+        }
     }
 
     pub fn add_contains(&mut self, parent_id: &str, child_id: &str) {
@@ -252,6 +277,48 @@ impl<'a> ExtractContext<'a> {
         is_namespace: bool,
         line: i64,
     ) {
+        self.add_import_impl(
+            source_specifier,
+            imported_name,
+            local_name,
+            is_default,
+            is_namespace,
+            false,
+            line,
+        );
+    }
+
+    pub fn add_reexport(
+        &mut self,
+        source_specifier: &str,
+        imported_name: &str,
+        local_name: &str,
+        is_default: bool,
+        is_namespace: bool,
+        line: i64,
+    ) {
+        self.add_import_impl(
+            source_specifier,
+            imported_name,
+            local_name,
+            is_default,
+            is_namespace,
+            true,
+            line,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_import_impl(
+        &mut self,
+        source_specifier: &str,
+        imported_name: &str,
+        local_name: &str,
+        is_default: bool,
+        is_namespace: bool,
+        is_reexport: bool,
+        line: i64,
+    ) {
         let spec = source_specifier.trim();
         if spec.is_empty() {
             return;
@@ -264,6 +331,7 @@ impl<'a> ExtractContext<'a> {
             local_name: local_name.trim().to_string(),
             is_default,
             is_namespace,
+            is_reexport,
             line,
         });
         let file_id = self.file_id.clone();
@@ -283,7 +351,15 @@ impl<'a> ExtractContext<'a> {
         if name.is_empty() {
             return;
         }
-        let key = (from_node_id.to_string(), name.to_string(), reference_kind, line);
+        let is_jsx = candidates.iter().any(|c| c == JSX_RENDER_MARKER);
+        let key = (
+            from_node_id.to_string(),
+            name.to_string(),
+            reference_kind,
+            line,
+            column,
+            is_jsx,
+        );
         if !self.seen_refs.insert(key) {
             return;
         }

@@ -98,3 +98,12 @@ export const clearWebsiteCache = () => invoke<void>("clear_website_cache");
 
 export const embedWebsite = (urls: string[], group: string, renderJavascript = false) =>
   invoke<EmbedWebsiteResponse>("embed_website", { urls, group, renderJavascript });
+
+export const openGraphViewer = (options?: {
+  repo?: string;
+  nodeId?: string;
+}) =>
+  invoke<void>("open_graph_viewer", {
+    repo: options?.repo ?? null,
+    nodeId: options?.nodeId ?? null,
+  });

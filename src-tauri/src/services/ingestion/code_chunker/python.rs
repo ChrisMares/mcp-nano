@@ -3,7 +3,8 @@
 use tree_sitter::Node;
 
 use super::helpers::{
-    build_remainder_code, collect_dependencies, has_child_of_kind, new_chunk, node_text,
+    assemble_class_outline, build_remainder_code, byte_slice_text, collect_dependencies,
+    has_child_of_kind, new_chunk, node_text, signature_before_body, truncate_outline_text,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, Parameter, PythonFields};
 
@@ -65,12 +66,13 @@ pub fn extract_chunks<'a>(
     let mut chunks = extractor.chunks;
     let remainder = build_remainder_code(source, &extractor.spans);
     if !remainder.trim().is_empty() {
-        chunks.push(make_chunk(
+        chunks.push(new_chunk(
             file_path,
-            PythonFields::default(),
+            "file_remainder",
             remainder,
             "file_remainder",
             deps,
+            CodeChunkKind::Python(PythonFields::default()),
         ));
     }
     chunks
@@ -314,30 +316,67 @@ fn extract_class_properties<'a>(class_node: &Node<'a>, source: &[u8]) -> Vec<Par
 }
 
 fn class_header_and_properties<'a>(node: &Node<'a>, span_node: &Node<'a>, source: &[u8]) -> String {
-    let code = node_text(span_node, source);
     let Some(body) = node.child_by_field_name("body") else {
-        return code;
+        return node_text(span_node, source);
     };
-    let body_start = body.start_byte() - span_node.start_byte();
-    let header = code[..body_start].trim_end().to_string();
-    let properties = extract_class_properties(node, source);
-    if properties.is_empty() {
-        return header;
-    }
-    let property_lines: Vec<String> = class_property_assignments(node)
-        .into_iter()
-        .filter(|a| is_class_property_assignment(a, source))
-        .map(|a| {
-            if let Some(parent) = a.parent() {
-                node_text(&parent, source)
-            } else {
-                node_text(&a, source)
+    let header_raw = byte_slice_text(source, span_node.start_byte(), body.start_byte());
+    let header = header_raw.trim_end();
+
+    let mut always_lines: Vec<String> = Vec::new();
+    let mut member_lines: Vec<String> = Vec::new();
+
+    let mut cursor = body.walk();
+    let mut first_stmt = true;
+    for child in body.named_children(&mut cursor) {
+        if first_stmt {
+            first_stmt = false;
+            if child.kind() == "expression_statement" {
+                if let Some(str_node) = child.named_child(0) {
+                    if str_node.kind() == "string" {
+                        let doc = truncate_outline_text(node_text(&str_node, source).trim(), 300);
+                        if !doc.is_empty() {
+                            always_lines.push(doc);
+                        }
+                        continue;
+                    }
+                }
             }
-        })
-        .collect();
-    let mut parts: Vec<String> = vec![header];
-    parts.extend(property_lines);
-    parts.join("\n")
+        }
+
+        if let Some(assign) = assignment(&child) {
+            if is_class_property_assignment(&assign, source) {
+                always_lines.push(node_text(&child, source).trim().to_string());
+            }
+            continue;
+        }
+
+        if let Some((decl, decorators, _)) = unwrap_declaration(&child, source) {
+            if decl.kind() == FUNCTION_NODE_TYPE {
+                let sig = signature_before_body(&decl, decl.child_by_field_name("body"), source);
+                if !sig.is_empty() {
+                    let line = if decorators.is_empty() {
+                        format!("{sig} ...")
+                    } else {
+                        format!("{} {sig} ...", decorators.join(" "))
+                    };
+                    member_lines.push(line);
+                }
+                continue;
+            }
+            if decl.kind() == CLASS_NODE_TYPE {
+                continue;
+            }
+        }
+
+        if child.kind() != "comment" {
+            let text = node_text(&child, source).trim().to_string();
+            if !text.is_empty() {
+                always_lines.push(truncate_outline_text(&text, 240));
+            }
+        }
+    }
+
+    assemble_class_outline(header, &always_lines, &member_lines, None, None, "#")
 }
 
 fn class_bases<'a>(node: &Node<'a>, source: &[u8]) -> Option<String> {

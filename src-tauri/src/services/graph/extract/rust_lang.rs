@@ -7,11 +7,6 @@ use super::ExtractContext;
 use crate::services::graph::types::{EdgeKind, NodeKind};
 
 const RUST_COMMON_CALLS: &[&str] = &[
-    "new",
-    "default",
-    "from",
-    "into",
-    "clone",
     "to_string",
     "to_owned",
     "unwrap",
@@ -19,8 +14,6 @@ const RUST_COMMON_CALLS: &[&str] = &[
     "unwrap_or_default",
     "unwrap_or_else",
     "expect",
-    "ok",
-    "err",
     "is_some",
     "is_none",
     "is_ok",
@@ -28,19 +21,8 @@ const RUST_COMMON_CALLS: &[&str] = &[
     "as_str",
     "as_ref",
     "as_deref",
-    "iter",
     "into_iter",
     "collect",
-    "len",
-    "is_empty",
-    "push",
-    "pop",
-    "insert",
-    "remove",
-    "contains",
-    "get",
-    "get_mut",
-    "map",
     "map_err",
     "and_then",
     "ok_or",
@@ -52,37 +34,146 @@ const RUST_COMMON_CALLS: &[&str] = &[
     "Vec",
     "String",
     "format",
-    "join",
-    "split",
-    "trim",
-    "context",
     "with_context",
+];
+
+const RUST_TYPE_BUILTINS: &[&str] = &[
+    "Self",
+    "self",
+    "bool",
+    "char",
+    "str",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "f32",
+    "f64",
+    "String",
+    "Vec",
+    "Option",
+    "Result",
+    "Box",
+    "Arc",
+    "Rc",
+    "Cell",
+    "RefCell",
+    "Mutex",
+    "RwLock",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Cow",
+    "Pin",
+    "PhantomData",
+    "Path",
+    "PathBuf",
+    "OsStr",
+    "OsString",
+    "Duration",
+    "Instant",
+    "Error",
+    "Send",
+    "Sync",
+    "Clone",
+    "Copy",
+    "Debug",
+    "Display",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Future",
+    "Iterator",
+    "IntoIterator",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "AsRef",
+    "AsMut",
+    "Deref",
+    "DerefMut",
+    "Sized",
+    "Unpin",
+    "Serialize",
+    "Deserialize",
 ];
 
 pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let file_id: Rc<str> = Rc::from(ctx.file_id.as_str());
-    let mut type_ids: HashMap<String, String> = HashMap::new();
+    let mut type_ids_by_scope: HashMap<(String, String), String> = HashMap::new();
+    let mut type_ids_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut deferred_impls: Vec<(Node<'_>, Rc<str>)> = Vec::new();
     let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>)> = vec![(root, file_id, None)];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 
-    while let Some((node, scope_id, enclosing_type)) = stack.pop() {
-        let mut next_scope = scope_id;
-        let mut next_enclosing = enclosing_type;
-        let mut children_parent: Option<Node<'_>> = Some(node);
-
-        match node.kind() {
-            "use_declaration" => {
-                extract_use_declaration(ctx, node);
-                continue;
+    for pass in 0..2 {
+        if pass == 1 {
+            for (impl_node, scope_id) in deferred_impls.drain(..).rev() {
+                stack.push((impl_node, scope_id, None));
             }
-            "mod_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = ctx.text(&name_node);
-                    if !name.is_empty() {
-                        if let Some(body) = node.child_by_field_name("body") {
-                            let mod_id = ctx.add_node(
+        }
+        while let Some((node, scope_id, enclosing_type)) = stack.pop() {
+            let mut next_scope = scope_id;
+            let mut next_enclosing = enclosing_type;
+            let mut children_parent: Option<Node<'_>> = Some(node);
+
+            match node.kind() {
+                "use_declaration" => {
+                    extract_use_declaration(ctx, node);
+                    continue;
+                }
+                "mod_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = ctx.text(&name_node);
+                        if !name.is_empty() {
+                            if let Some(body) = node.child_by_field_name("body") {
+                                let mod_id = ctx.add_node(
+                                    &next_scope,
+                                    NodeKind::Module,
+                                    &name,
+                                    &name,
+                                    &node,
+                                    is_pub(&node),
+                                    false,
+                                    false,
+                                    None,
+                                    Vec::new(),
+                                );
+                                next_scope = Rc::from(mod_id);
+                                children_parent = Some(body);
+                            } else {
+                                let spec = format!("self::{name}");
+                                ctx.add_import(&spec, &name, &name, false, true, ctx.line_of(&node));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                "struct_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = ctx.text(&name_node);
+                        if !name.is_empty() {
+                            let id = ctx.add_node(
                                 &next_scope,
-                                NodeKind::Module,
+                                NodeKind::Struct,
                                 &name,
                                 &name,
                                 &node,
@@ -92,170 +183,230 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                                 None,
                                 Vec::new(),
                             );
-                            next_scope = Rc::from(mod_id);
-                            children_parent = Some(body);
-                        } else {
-                            let spec = format!("self::{name}");
-                            ctx.add_import(&spec, &name, &name, false, true, ctx.line_of(&node));
+                            extract_rust_type_refs(ctx, node, &id, &name);
+                            type_ids_by_scope
+                                .insert((next_scope.to_string(), name.clone()), id.clone());
+                            type_ids_by_name.entry(name).or_default().push(id);
                             continue;
                         }
                     }
                 }
-            }
-            "struct_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = ctx.text(&name_node);
-                    if !name.is_empty() {
-                        let id = ctx.add_node(
-                            &next_scope,
-                            NodeKind::Struct,
-                            &name,
-                            &name,
-                            &node,
-                            is_pub(&node),
-                            false,
-                            false,
-                            None,
-                            Vec::new(),
-                        );
-                        type_ids.insert(name, id);
-                        continue;
+                "enum_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = ctx.text(&name_node);
+                        if !name.is_empty() {
+                            let id = ctx.add_node(
+                                &next_scope,
+                                NodeKind::Enum,
+                                &name,
+                                &name,
+                                &node,
+                                is_pub(&node),
+                                false,
+                                false,
+                                None,
+                                Vec::new(),
+                            );
+                            extract_rust_type_refs(ctx, node, &id, &name);
+                            type_ids_by_scope
+                                .insert((next_scope.to_string(), name.clone()), id.clone());
+                            type_ids_by_name.entry(name).or_default().push(id);
+                            continue;
+                        }
                     }
                 }
-            }
-            "enum_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = ctx.text(&name_node);
-                    if !name.is_empty() {
-                        let id = ctx.add_node(
-                            &next_scope,
-                            NodeKind::Enum,
-                            &name,
-                            &name,
-                            &node,
-                            is_pub(&node),
-                            false,
-                            false,
-                            None,
-                            Vec::new(),
-                        );
-                        type_ids.insert(name, id);
-                        continue;
-                    }
-                }
-            }
-            "trait_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = ctx.text(&name_node);
-                    if !name.is_empty() {
-                        let trait_id = ctx.add_node(
-                            &next_scope,
-                            NodeKind::Trait,
-                            &name,
-                            &name,
-                            &node,
-                            is_pub(&node),
-                            false,
-                            false,
-                            None,
-                            Vec::new(),
-                        );
-                        type_ids.insert(name.clone(), trait_id.clone());
-                        next_scope = Rc::from(trait_id);
-                        next_enclosing = Some(Rc::from(name));
-                        children_parent = node.child_by_field_name("body");
-                    }
-                }
-            }
-            "type_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = ctx.text(&name_node);
-                    if !name.is_empty() {
-                        ctx.add_node(
-                            &next_scope,
-                            NodeKind::TypeAlias,
-                            &name,
-                            &name,
-                            &node,
-                            is_pub(&node),
-                            false,
-                            false,
-                            None,
-                            Vec::new(),
-                        );
-                        continue;
-                    }
-                }
-            }
-            "impl_item" => {
-                let target_type = node
-                    .child_by_field_name("type")
-                    .map(|n| strip_rust_generics(&ctx.text(&n)));
-                let trait_name = node
-                    .child_by_field_name("trait")
-                    .map(|n| strip_rust_generics(&ctx.text(&n)));
-
-                let owner_id: Rc<str> = target_type
-                    .as_deref()
-                    .and_then(|t| type_ids.get(t).map(|s| Rc::from(s.as_str())))
-                    .unwrap_or_else(|| Rc::clone(&next_scope));
-
-                if let Some(ref tr) = trait_name {
-                    if !tr.is_empty() {
-                        ctx.add_ref(
-                            &owner_id,
-                            tr,
-                            EdgeKind::Implements,
-                            ctx.line_of(&node),
-                            ctx.col_of(&node),
-                            Vec::new(),
-                        );
-                    }
-                }
-
-                next_scope = owner_id;
-                next_enclosing = target_type.map(Rc::from);
-                children_parent = node.child_by_field_name("body");
-            }
-            "function_item" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = ctx.text(&name_node);
-                    if !name.is_empty() {
-                        let (kind, qname) = match next_enclosing.as_deref() {
-                            Some(ty) if !ty.is_empty() => {
-                                (NodeKind::Method, format!("{ty}::{name}"))
+                "trait_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = ctx.text(&name_node);
+                        if !name.is_empty() {
+                            let trait_id = ctx.add_node(
+                                &next_scope,
+                                NodeKind::Trait,
+                                &name,
+                                &name,
+                                &node,
+                                is_pub(&node),
+                                false,
+                                false,
+                                None,
+                                Vec::new(),
+                            );
+                            if let Some(bounds) = node.child_by_field_name("bounds") {
+                                extract_rust_type_refs(ctx, bounds, &trait_id, &name);
                             }
-                            _ => (NodeKind::Function, name.clone()),
-                        };
-                        let ret = node
-                            .child_by_field_name("return_type")
-                            .map(|n| ctx.text(&n).trim().to_string());
-                        let fn_id = ctx.add_node(
-                            &next_scope,
-                            kind,
-                            &name,
-                            &qname,
-                            &node,
-                            is_pub(&node),
-                            is_async(&node),
-                            false,
-                            ret,
-                            Vec::new(),
-                        );
-                        next_scope = Rc::from(fn_id);
-                        children_parent = node.child_by_field_name("body");
+                            if let Some(tp) = node.child_by_field_name("type_parameters") {
+                                extract_rust_type_refs(ctx, tp, &trait_id, &name);
+                            }
+                            extract_where_clauses(ctx, node, &trait_id, &name);
+                            type_ids_by_scope
+                                .insert((next_scope.to_string(), name.clone()), trait_id.clone());
+                            type_ids_by_name
+                                .entry(name.clone())
+                                .or_default()
+                                .push(trait_id.clone());
+                            next_scope = Rc::from(trait_id);
+                            next_enclosing = Some(Rc::from(name));
+                            children_parent = node.child_by_field_name("body");
+                        }
                     }
                 }
-            }
-            "call_expression" => {
-                if let Some(func) = node.child_by_field_name("function") {
-                    if let Some(ref_name) = extract_rust_callee(ctx, func) {
-                        let tail = ref_name.rsplit(['.', ':']).next().unwrap_or(&ref_name);
-                        if !RUST_COMMON_CALLS.contains(&tail) || ref_name.contains("::") {
+                "type_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = ctx.text(&name_node);
+                        if !name.is_empty() {
+                            let id = ctx.add_node(
+                                &next_scope,
+                                NodeKind::TypeAlias,
+                                &name,
+                                &name,
+                                &node,
+                                is_pub(&node),
+                                false,
+                                false,
+                                None,
+                                Vec::new(),
+                            );
+                            if let Some(ty) = node.child_by_field_name("type") {
+                                extract_rust_type_refs(ctx, ty, &id, &name);
+                            }
+                            if let Some(tp) = node.child_by_field_name("type_parameters") {
+                                extract_rust_type_refs(ctx, tp, &id, &name);
+                            }
+                            extract_where_clauses(ctx, node, &id, &name);
+                            continue;
+                        }
+                    }
+                }
+                "impl_item" => {
+                    if pass == 0 {
+                        deferred_impls.push((node, Rc::clone(&next_scope)));
+                        continue;
+                    }
+                    let target_type = node
+                        .child_by_field_name("type")
+                        .map(|n| strip_rust_generics(&ctx.text(&n)));
+                    let trait_name = node
+                        .child_by_field_name("trait")
+                        .map(|n| strip_rust_generics(&ctx.text(&n)));
+
+                    let owner_id: Rc<str> = target_type
+                        .as_deref()
+                        .and_then(|t| {
+                            let tail = t.rsplit("::").next().unwrap_or(t);
+                            type_ids_by_scope
+                                .get(&(next_scope.to_string(), t.to_string()))
+                                .or_else(|| {
+                                    type_ids_by_scope
+                                        .get(&(next_scope.to_string(), tail.to_string()))
+                                })
+                                .or_else(|| {
+                                    type_ids_by_name
+                                        .get(tail)
+                                        .filter(|ids| ids.len() == 1)
+                                        .and_then(|ids| ids.first())
+                                })
+                                .map(|s| Rc::from(s.as_str()))
+                        })
+                        .unwrap_or_else(|| Rc::clone(&next_scope));
+
+                    let self_name = target_type
+                        .as_deref()
+                        .map(|t| t.rsplit("::").next().unwrap_or(t))
+                        .unwrap_or("");
+                    if let Some(tp) = node.child_by_field_name("type_parameters") {
+                        extract_rust_type_refs(ctx, tp, &owner_id, self_name);
+                    }
+                    if let Some(ty_node) = node.child_by_field_name("type") {
+                        extract_rust_type_refs(ctx, ty_node, &owner_id, self_name);
+                    }
+                    extract_where_clauses(ctx, node, &owner_id, self_name);
+
+                    if let Some(ref tr) = trait_name {
+                        if !tr.is_empty() {
+                            ctx.add_ref(
+                                &owner_id,
+                                tr,
+                                EdgeKind::Implements,
+                                ctx.line_of(&node),
+                                ctx.col_of(&node),
+                                Vec::new(),
+                            );
+                        }
+                    }
+
+                    next_scope = owner_id;
+                    next_enclosing = target_type.map(Rc::from);
+                    children_parent = node.child_by_field_name("body");
+                }
+                "function_item" | "function_signature_item" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = ctx.text(&name_node);
+                        if !name.is_empty() {
+                            let (kind, qname) = match next_enclosing.as_deref() {
+                                Some(ty) if !ty.is_empty() => {
+                                    (NodeKind::Method, format!("{ty}::{name}"))
+                                }
+                                _ => (NodeKind::Function, name.clone()),
+                            };
+                            let ret = node
+                                .child_by_field_name("return_type")
+                                .map(|n| ctx.text(&n).trim().to_string());
+                            let fn_id = ctx.add_node(
+                                &next_scope,
+                                kind,
+                                &name,
+                                &qname,
+                                &node,
+                                is_pub(&node),
+                                is_async(&node),
+                                false,
+                                ret,
+                                Vec::new(),
+                            );
+                            if let Some(params) = node.child_by_field_name("parameters") {
+                                extract_rust_type_refs(ctx, params, &fn_id, &name);
+                            }
+                            if let Some(ret_node) = node.child_by_field_name("return_type") {
+                                extract_rust_type_refs(ctx, ret_node, &fn_id, &name);
+                            }
+                            if let Some(tp) = node.child_by_field_name("type_parameters") {
+                                extract_rust_type_refs(ctx, tp, &fn_id, &name);
+                            }
+                            extract_where_clauses(ctx, node, &fn_id, &name);
+                            next_scope = Rc::from(fn_id);
+                            next_enclosing = None;
+                            children_parent = node.child_by_field_name("body");
+                        }
+                    }
+                }
+                "call_expression" => {
+                    if let Some(func) = node.child_by_field_name("function") {
+                        if let Some(ref_name) = extract_rust_callee(ctx, func) {
+                            let is_self_or_path = ref_name.starts_with("self.")
+                                || ref_name.starts_with("Self::")
+                                || ref_name.contains("::");
+                            let tail = ref_name.rsplit(['.', ':']).next().unwrap_or(&ref_name);
+                            if is_self_or_path || !RUST_COMMON_CALLS.contains(&tail) {
+                                ctx.add_ref(
+                                    &next_scope,
+                                    &ref_name,
+                                    EdgeKind::Calls,
+                                    ctx.line_of(&node),
+                                    ctx.col_of(&node),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+                "struct_expression" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = strip_rust_generics(&ctx.text(&name_node));
+                        if !name.is_empty() {
                             ctx.add_ref(
                                 &next_scope,
-                                &ref_name,
-                                EdgeKind::Calls,
+                                &name,
+                                EdgeKind::Instantiates,
                                 ctx.line_of(&node),
                                 ctx.col_of(&node),
                                 Vec::new(),
@@ -263,32 +414,31 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                         }
                     }
                 }
+                _ => {}
             }
-            "struct_expression" => {
-                if let Some(name_node) = node.child_by_field_name("name") {
-                    let name = strip_rust_generics(&ctx.text(&name_node));
-                    if !name.is_empty() {
-                        ctx.add_ref(
-                            &next_scope,
-                            &name,
-                            EdgeKind::Instantiates,
-                            ctx.line_of(&node),
-                            ctx.col_of(&node),
-                            Vec::new(),
-                        );
-                    }
+
+            if let Some(parent) = children_parent {
+                child_buf.clear();
+                let mut cursor = parent.walk();
+                child_buf.extend(parent.named_children(&mut cursor));
+                for child in child_buf.drain(..).rev() {
+                    stack.push((child, Rc::clone(&next_scope), next_enclosing.clone()));
                 }
             }
-            _ => {}
         }
+    }
+}
 
-        if let Some(parent) = children_parent {
-            child_buf.clear();
-            let mut cursor = parent.walk();
-            child_buf.extend(parent.named_children(&mut cursor));
-            for child in child_buf.drain(..).rev() {
-                stack.push((child, Rc::clone(&next_scope), next_enclosing.clone()));
-            }
+fn extract_where_clauses(
+    ctx: &mut ExtractContext<'_>,
+    node: Node<'_>,
+    scope_id: &str,
+    self_name: &str,
+) {
+    let mut wc = node.walk();
+    for ch in node.named_children(&mut wc) {
+        if ch.kind() == "where_clause" {
+            extract_rust_type_refs(ctx, ch, scope_id, self_name);
         }
     }
 }
@@ -319,11 +469,16 @@ fn extract_use_declaration(ctx: &mut ExtractContext<'_>, node: Node<'_>) {
         return;
     };
     let line = ctx.line_of(&node);
+    let reexport = is_pub(&node);
     let mut paths: Vec<(String, String, String)> = Vec::new();
     collect_use_paths(ctx, arg, "", &mut paths);
     for (spec, imported, local) in paths {
         let is_ns = imported == "*";
-        ctx.add_import(&spec, &imported, &local, false, is_ns, line);
+        if reexport {
+            ctx.add_reexport(&spec, &imported, &local, false, is_ns, line);
+        } else {
+            ctx.add_import(&spec, &imported, &local, false, is_ns, line);
+        }
     }
 }
 
@@ -418,12 +573,92 @@ fn extract_rust_callee(ctx: &ExtractContext<'_>, func: Node<'_>) -> Option<Strin
 }
 
 fn strip_rust_generics(raw: &str) -> String {
-    let clean = raw.trim().trim_start_matches('&').trim();
-    let without_turbo = clean.replace("::<", "<");
-    without_turbo
-        .split('<')
-        .next()
-        .unwrap_or(&without_turbo)
+    let clean = raw
         .trim()
-        .to_string()
+        .trim_start_matches('&')
+        .trim();
+    let without_turbo = clean.replace("::<", "<");
+    let mut out = String::with_capacity(without_turbo.len());
+    let mut depth = 0usize;
+    let mut prev = '\0';
+    for ch in without_turbo.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' if depth > 0 && prev != '-' => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+        prev = ch;
+    }
+    let trimmed = out.trim();
+    // Strip leading lifetime/mut tokens from `&'a mut Foo`.
+    let stripped = trimmed
+        .strip_prefix("mut ")
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.starts_with('\'') {
+        let rest = stripped
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim())
+            .unwrap_or(stripped);
+        rest.strip_prefix("mut ").unwrap_or(rest).trim().to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn extract_rust_type_refs(
+    ctx: &mut ExtractContext<'_>,
+    root: Node<'_>,
+    scope_id: &str,
+    self_name: &str,
+) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur.kind() {
+            "type_identifier" => {
+                let name = ctx.text(&cur);
+                if name.len() > 1
+                    && name != self_name
+                    && !RUST_TYPE_BUILTINS.contains(&name.as_str())
+                {
+                    ctx.add_ref(
+                        scope_id,
+                        &name,
+                        EdgeKind::References,
+                        ctx.line_of(&cur),
+                        ctx.col_of(&cur),
+                        Vec::new(),
+                    );
+                }
+            }
+            "scoped_type_identifier" => {
+                let raw = strip_rust_generics(&ctx.text(&cur));
+                let tail = raw.rsplit("::").next().unwrap_or(&raw).trim();
+                if tail.len() > 1 && tail != self_name && !RUST_TYPE_BUILTINS.contains(&tail) {
+                    ctx.add_ref(
+                        scope_id,
+                        &raw,
+                        EdgeKind::References,
+                        ctx.line_of(&cur),
+                        ctx.col_of(&cur),
+                        Vec::new(),
+                    );
+                }
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    if matches!(ch.kind(), "type_arguments" | "generic_type") {
+                        stack.push(ch);
+                    }
+                }
+            }
+            "attribute_item" | "block" => {}
+            _ => {
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
 }

@@ -55,7 +55,7 @@ const MAX_SITEMAP_BYTES: usize = 52_428_800;
 const MAX_DECODED_SITEMAP_BYTES: usize = 104_857_600;
 const MAX_CACHED_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const HTML_CACHE_TTL_SECS: u64 = 300;
-const MERGE_MIN_TOKENS: usize = 512;
+const MERGE_MIN_TOKENS: usize = 384;
 const MIN_ANCHOR_LEN: usize = 4;
 
 /// Domains that social sharing / analytics / app-store pages live on which
@@ -1802,22 +1802,29 @@ pub fn make_website_key(url: &str, group: &str, embedded_at: &str) -> String {
 
 /// Merge small chunks below `min_tokens` into bigger ones. Direct port of
 /// `_merge_small_chunks`.
-pub fn merge_small_chunks(chunks: Vec<String>, min_tokens: usize) -> Vec<String> {
+pub fn merge_small_chunks(chunks: Vec<String>, max_tokens: usize) -> Vec<String> {
     if chunks.is_empty() {
         return Vec::new();
     }
+    let max_chars = max_tokens.saturating_mul(4);
     let mut merged = Vec::new();
-    let mut buffer: Vec<String> = Vec::new();
+    let mut buffer = String::new();
     for chunk in chunks {
-        buffer.push(chunk.clone());
-        let combined = buffer.join("\n");
-        if combined.len() >= min_tokens * 4 {
-            merged.push(combined);
-            buffer.clear();
+        if buffer.is_empty() {
+            buffer = chunk;
+            continue;
+        }
+        let candidate_len = buffer.len() + 1 + chunk.len();
+        if max_chars > 0 && candidate_len > max_chars {
+            merged.push(std::mem::take(&mut buffer));
+            buffer = chunk;
+        } else {
+            buffer.push('\n');
+            buffer.push_str(&chunk);
         }
     }
     if !buffer.is_empty() {
-        merged.push(buffer.join("\n"));
+        merged.push(buffer);
     }
     merged
 }
@@ -2022,24 +2029,39 @@ pub async fn process_website_with_progress(
                     code_entries.push((cb.raw.clone(), cb.language.clone(), hp.clone()));
                 }
             }
-            for (cb_idx, (raw, lang, hp)) in code_entries.into_iter().enumerate() {
-                let mut md = base_md.clone();
-                md.insert("heading_path".into(), Value::String(hp));
-                md.insert("content_type".into(), Value::String("code".into()));
-                if !lang.is_empty() {
-                    md.insert("language".into(), Value::String(lang));
+            for (raw, lang, hp) in code_entries {
+                let code_parts: Vec<String> = splitter
+                    .map(|sp| sp.chunks(&raw).map(str::to_string).collect())
+                    .unwrap_or_else(|| {
+                        simple_chunk(&raw, super::CODE_CHUNK_SIZE, super::CODE_CHUNK_OVERLAP)
+                    });
+                let code_parts = if code_parts.is_empty() {
+                    vec![raw]
+                } else {
+                    code_parts
+                };
+                for part in code_parts {
+                    for piece in super::types::hard_split_chars(&part, 6_000) {
+                        let mut md = base_md.clone();
+                        md.insert("heading_path".into(), Value::String(hp.clone()));
+                        md.insert("content_type".into(), Value::String("code".into()));
+                        if !lang.is_empty() {
+                            md.insert("language".into(), Value::String(lang.clone()));
+                        }
+                        let chunk_idx = page_chunks.len() as i64;
+                        page_chunks.push(DocumentChunk {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            file_name: url.clone(),
+                            content: piece,
+                            doc_type: "website".to_string(),
+                            chunk_index: chunk_idx,
+                            page: None,
+                            metadata: md,
+                            created_at: created_at.clone(),
+                            code_header: None,
+                        });
+                    }
                 }
-                page_chunks.push(DocumentChunk {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    file_name: url.clone(),
-                    content: raw,
-                    doc_type: "website".to_string(),
-                    chunk_index: prose_docs.len() as i64 + cb_idx as i64,
-                    page: None,
-                    metadata: md,
-                    created_at: created_at.clone(),
-                    code_header: None,
-                });
             }
 
             if page_chunks.is_empty() {
@@ -2099,39 +2121,49 @@ pub async fn process_website_with_progress(
 /// `IngestionService` and applied during the embed stage; this keeps the
 /// crawler decoupled from `Tokenizer` so it can run in tests without model
 /// files.
-fn simple_chunk(text: &str, chunk_size: usize, _chunk_overlap: usize) -> Vec<String> {
+fn simple_chunk(text: &str, chunk_size: usize, chunk_overlap: usize) -> Vec<String> {
     if chunk_size == 0 {
         return vec![text.to_string()];
     }
     let target_chars = chunk_size * 4;
-    if text.len() <= target_chars {
+    let overlap_chars = (chunk_overlap * 4).min(target_chars.saturating_sub(1));
+    let char_indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if char_indices.len() <= target_chars {
         return vec![text.to_string()];
     }
     let mut chunks: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    while start < text.len() {
-        // Never slice mid-codepoint (multibyte pages panicked here before).
-        let mut end = (start + target_chars).min(text.len());
-        while end > start && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start {
-            // Single codepoint wider than the window: advance one char.
-            end = start + 1;
-            while !text.is_char_boundary(end) {
-                end += 1;
+    let mut start_ci = 0usize;
+    while start_ci < char_indices.len() {
+        let end_ci = (start_ci + target_chars).min(char_indices.len());
+        let start_byte = char_indices[start_ci];
+        let mut end_byte = if end_ci < char_indices.len() {
+            char_indices[end_ci]
+        } else {
+            text.len()
+        };
+        if end_byte < text.len() {
+            let mut e = end_byte;
+            while e > start_byte && !text.as_bytes()[e].is_ascii_whitespace() {
+                e -= 1;
+            }
+            while e > start_byte && !text.is_char_boundary(e) {
+                e -= 1;
+            }
+            if e > start_byte {
+                end_byte = e;
             }
         }
-        // Walk back to the last whitespace if we're mid-word.
-        let mut e = end;
-        while e > start && e < text.len() && !text.as_bytes()[e].is_ascii_whitespace() {
-            e -= 1;
+        chunks.push(text[start_byte..end_byte].to_string());
+        if end_byte >= text.len() {
+            break;
         }
-        if e == start {
-            e = end;
-        }
-        chunks.push(text[start..e].to_string());
-        start = e;
+        let consumed_ci = char_indices.partition_point(|&b| b < end_byte);
+        let next_ci = consumed_ci.saturating_sub(overlap_chars);
+        start_ci = if next_ci > start_ci {
+            next_ci
+        } else {
+            consumed_ci.max(start_ci + 1)
+        };
     }
     chunks
 }
@@ -2301,12 +2333,18 @@ mod tests {
     #[test]
     fn simple_chunk_splits_on_whitespace_when_possible() {
         let text = "word ".repeat(2000); // 10_000 bytes > 768*4 target
-        let chunks = simple_chunk(&text, 768, 50);
-        assert!(chunks.len() > 1);
-        let rejoined: String = chunks.concat();
-        assert_eq!(rejoined, text);
-        for c in &chunks {
-            assert!(c.len() <= 768 * 4, "chunk over target: {}", c.len());
+        let non_overlap = simple_chunk(&text, 768, 0);
+        assert!(non_overlap.len() > 1);
+        assert_eq!(non_overlap.concat(), text);
+        for c in &non_overlap {
+            assert!(c.chars().count() <= 768 * 4, "chunk over target: {}", c.len());
+        }
+
+        let overlapped = simple_chunk(&text, 768, 50);
+        assert!(overlapped.len() >= non_overlap.len());
+        assert!(overlapped[0].ends_with(&overlapped[1][..50]));
+        for c in &overlapped {
+            assert!(c.chars().count() <= 768 * 4, "chunk over target: {}", c.len());
         }
     }
 

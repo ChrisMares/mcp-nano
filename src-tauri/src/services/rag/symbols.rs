@@ -614,8 +614,11 @@ where
 /// body. A continuation chunk of a large class still has `;` or braces.
 fn is_forward_declaration(result: &RagResult) -> bool {
     let is_type = meta_str(result, "type").is_some_and(|t| C_TYPE_KINDS.contains(&t));
-    let code = meta_str(result, "code").unwrap_or(&result.document);
-    is_type && !code.contains(['{', '}', ';'])
+    let code = meta_str(result, "code")
+        .unwrap_or(&result.document)
+        .trim();
+    let without_trailing_semi = code.strip_suffix(';').unwrap_or(code).trim();
+    is_type && !without_trailing_semi.contains(['{', '}', ';'])
 }
 
 fn without_forward_declarations(mut results: Vec<RagResult>) -> Vec<RagResult> {
@@ -1144,6 +1147,7 @@ mod tests {
     fn forward_declarations_are_dropped_but_class_bodies_are_kept() {
         let results = vec![
             typed("fwd.h", "Session", "class_specifier", "class Session", 0),
+            typed("fwd2.h", "Session", "class_specifier", "class Session;", 0),
             typed(
                 "s.h",
                 "Session",

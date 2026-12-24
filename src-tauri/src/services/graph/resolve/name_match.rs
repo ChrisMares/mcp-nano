@@ -111,16 +111,7 @@ pub fn resolve_same_file<'a>(
                 }
             }
         }
-        return idx
-            .nodes_by_file_and_name
-            .get(&uref.file_path)
-            .and_then(|by_name| by_name.get(member))
-            .and_then(|indices| {
-                indices
-                    .iter()
-                    .map(|&i| &idx.nodes[i])
-                    .find(|n| n.id != uref.from_node_id && n.kind == NodeKind::Method)
-            });
+        return None;
     }
 
     if raw.contains("::") || raw.contains('.') {
@@ -137,6 +128,7 @@ pub fn resolve_same_file<'a>(
                 return Some(hit);
             }
         }
+        return None;
     }
 
     let tail = reference_name_tail(raw);
@@ -195,6 +187,23 @@ pub fn resolve_by_name<'a>(
         }
     }
 
+    if raw.contains("::")
+        || raw.starts_with("this.")
+        || raw.starts_with("self.")
+        || raw.starts_with("super.")
+    {
+        return None;
+    }
+
+    if raw.contains('.') {
+        if uref.reference_kind != EdgeKind::Calls {
+            return None;
+        }
+        let tail = reference_name_tail(raw);
+        return find_best_candidate(uref, tail, &[NodeKind::Method], idx)
+            .map(|n| (n, EdgeProvenance::Heuristic));
+    }
+
     let tail = reference_name_tail(raw);
     find_best_candidate(uref, tail, kinds, idx).map(|n| (n, EdgeProvenance::Heuristic))
 }
@@ -206,9 +215,6 @@ pub fn find_best_candidate<'a>(
     idx: &'a ResolutionIndex,
 ) -> Option<&'a GraphNode> {
     let indices = idx.nodes_by_name.get(name)?;
-    if indices.len() > AMBIGUOUS_NAME_CEILING {
-        return None;
-    }
 
     let filtered: Vec<&GraphNode> = indices
         .iter()
@@ -221,6 +227,10 @@ pub fn find_best_candidate<'a>(
                 && same_language_family(&n.language, &uref.language)
         })
         .collect();
+
+    if filtered.len() > AMBIGUOUS_NAME_CEILING {
+        return None;
+    }
 
     pick_best(&filtered, uref)
 }
@@ -246,7 +256,32 @@ fn pick_best<'a>(candidates: &[&'a GraphNode], uref: &UnresolvedRef) -> Option<&
         if c.language == uref.language {
             score += 10;
         }
-        if score > best_score {
+        if uref.reference_kind == EdgeKind::References
+            && matches!(
+                c.kind,
+                NodeKind::Interface
+                    | NodeKind::Class
+                    | NodeKind::Struct
+                    | NodeKind::Enum
+                    | NodeKind::Trait
+                    | NodeKind::Protocol
+                    | NodeKind::TypeAlias
+            )
+        {
+            score += 50;
+        }
+        let better = score > best_score
+            || (score == best_score
+                && (
+                    c.file_path.as_str(),
+                    c.start_line,
+                    c.id.as_str(),
+                ) < (
+                    best.file_path.as_str(),
+                    best.start_line,
+                    best.id.as_str(),
+                ));
+        if better {
             best_score = score;
             best = c;
         }
@@ -280,21 +315,25 @@ fn path_proximity(a: &str, b: &str) -> i64 {
 }
 
 fn owner_prefix(qname: &str) -> Option<&str> {
-    if let Some((owner, _)) = qname.rsplit_once("::") {
-        return Some(owner);
+    match (qname.rfind("::"), qname.rfind('.')) {
+        (Some(c), Some(d)) => Some(if c > d { &qname[..c] } else { &qname[..d] }),
+        (Some(c), None) => Some(&qname[..c]),
+        (None, Some(d)) => Some(&qname[..d]),
+        (None, None) => None,
     }
-    if let Some((owner, _)) = qname.rsplit_once('.') {
-        return Some(owner);
-    }
-    None
 }
 
 fn split_qualified(name: &str) -> Option<(&str, &str)> {
-    if let Some((a, b)) = name.rsplit_once("::") {
-        return Some((a, b));
+    match (name.rfind("::"), name.rfind('.')) {
+        (Some(c), Some(d)) => {
+            if c > d {
+                Some((&name[..c], &name[c + 2..]))
+            } else {
+                Some((&name[..d], &name[d + 1..]))
+            }
+        }
+        (Some(c), None) => Some((&name[..c], &name[c + 2..])),
+        (None, Some(d)) => Some((&name[..d], &name[d + 1..])),
+        (None, None) => None,
     }
-    if let Some((a, b)) = name.rsplit_once('.') {
-        return Some((a, b));
-    }
-    None
 }

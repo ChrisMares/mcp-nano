@@ -313,7 +313,19 @@ impl CodeChunk {
                 f.class_name.as_deref(),
                 f.function_name.as_deref().or(f.alias_name.as_deref()),
             ),
-            CodeChunkKind::Sql(f) => (f.schema_name.as_deref(), f.object_name.as_deref()),
+            CodeChunkKind::Sql(f) => {
+                let is_dml = f.statement_type.as_deref().is_some_and(|st| {
+                    matches!(
+                        st.to_ascii_uppercase().as_str(),
+                        "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "GRANT" | "REVOKE"
+                    )
+                });
+                if is_dml {
+                    (None, None)
+                } else {
+                    (f.schema_name.as_deref(), f.object_name.as_deref())
+                }
+            }
         }
     }
 
@@ -648,6 +660,9 @@ impl DocumentChunk {
     /// `DocumentChunk.get_chunk_metadata`.
     pub fn chunk_metadata(&self) -> Map<String, Value> {
         let mut m = Map::new();
+        for (k, v) in &self.metadata {
+            m.insert(k.clone(), v.clone());
+        }
         m.insert("file_name".into(), Value::String(self.file_name.clone()));
         m.insert("doc_type".into(), Value::String(self.doc_type.clone()));
         m.insert("chunk_index".into(), Value::Number(self.chunk_index.into()));
@@ -655,9 +670,6 @@ impl DocumentChunk {
         m.insert("created_at".into(), Value::String(self.created_at.clone()));
         if let Some(p) = self.page {
             m.insert("page".into(), Value::Number(p.into()));
-        }
-        for (k, v) in &self.metadata {
-            m.insert(k.clone(), v.clone());
         }
         m
     }

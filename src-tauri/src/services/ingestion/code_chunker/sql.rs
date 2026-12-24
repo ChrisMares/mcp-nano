@@ -77,7 +77,7 @@ fn sql_object_re() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?im)(?:^|\n)(\s*)((?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:PUBLIC\s+)?(?:MATERIALIZED\s+VIEW|MATERIALIZED VIEW|TABLE|VIEW|INDEX|FUNCTION|PROCEDURE|TRIGGER|TYPE\s+BODY|TYPE|SEQUENCE|SCHEMA|DATABASE|EXTENSION|ROLE|POLICY|TABLESPACE|SYNONYM|PACKAGE\s+BODY|PACKAGE)\b|CREATE\s+(?:VIRTUAL\s+)?TABLE\b|CREATE\s+PROCEDURE\S|ALTER\s+TABLE|DROP\s+(?:TABLE|VIEW|FUNCTION|PROCEDURE|INDEX|TYPE|SEQUENCE|EXTENSION|SCHEMA|TRIGGER)\b|GRANT\s|REVOKE\s))",
+            r"(?im)(?:^|\n)(\s*)((?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:PUBLIC\s+)?(?:MATERIALIZED\s+VIEW|UNIQUE\s+INDEX|TABLE|VIEW|INDEX|FUNCTION|PROCEDURE|TRIGGER|TYPE\s+BODY|TYPE|SEQUENCE|SCHEMA|DATABASE|EXTENSION|ROLE|POLICY|TABLESPACE|SYNONYM|PACKAGE\s+BODY|PACKAGE)\b|CREATE\s+(?:VIRTUAL\s+)?TABLE\b|CREATE\s+PROCEDURE\S|ALTER\s+(?:TABLE|VIEW|INDEX|SCHEMA|SEQUENCE|TYPE|ROLE|POLICY|DATABASE|MATERIALIZED\s+VIEW)\b|DROP\s+(?:TABLE|VIEW|FUNCTION|PROCEDURE|INDEX|TYPE|SEQUENCE|EXTENSION|SCHEMA|TRIGGER|DATABASE|ROLE|MATERIALIZED\s+VIEW)\b|GRANT\s|REVOKE\s))",
         )
         .expect("sql_object_re must compile")
     })
@@ -251,10 +251,10 @@ pub fn extract_chunks<'a>(
     // ERROR-node chunks with nothing recognizable are dropped.
     let mut resplit: Vec<CodeChunk> = Vec::new();
     for (chunk, is_error) in raw_chunks {
-        let sub = regex_split_sql_text(&chunk.code, file_path, deps, database_name);
-        if !sub.is_empty() {
+        let sub = regex_split_sql_text(&chunk.code, file_path, deps, database_name, is_error);
+        if is_error || sub.len() > 1 {
             resplit.extend(sub);
-        } else if !is_error {
+        } else {
             resplit.push(chunk);
         }
     }
@@ -267,6 +267,7 @@ pub fn extract_chunks<'a>(
             file_path,
             deps,
             database_name,
+            false,
         ));
     }
 
@@ -288,20 +289,21 @@ fn extract_chunks_impl<'a>(
     spans: &mut Vec<(usize, usize)>,
 ) {
     if node.kind() == "statement" {
-        // The first *named* child of a `statement` node is the actual DDL/DML
-        // construct (create_table, alter_table, ...). Using `child(0)`
-        // would also surface anonymous sibling nodes (whitespace, comments).
-        let inner = node.named_child(0);
-        if let Some(inner) = inner {
-            let inner_kind = inner.kind();
-            if STATEMENT_NODE_TYPES.contains(&inner_kind) {
-                let end = statement_end(node);
-                let chunk =
-                    statement_chunk(node, &inner, source, file_path, deps, database_name, end);
-                chunks.push((chunk, false));
-                spans.push((node.start_byte(), end));
-                return;
+        let mut cursor = node.walk();
+        let mut primary: Option<Node<'a>> = None;
+        for child in node.named_children(&mut cursor) {
+            let ck = child.kind();
+            if STATEMENT_NODE_TYPES.contains(&ck) {
+                primary = Some(child);
+                break;
             }
+        }
+        if let Some(inner) = primary {
+            let end = statement_end(node);
+            let chunk = statement_chunk(node, &inner, source, file_path, deps, database_name, end);
+            chunks.push((chunk, false));
+            spans.push((node.start_byte(), end));
+            return;
         }
     }
 
@@ -501,13 +503,24 @@ fn routine_end(text: &str, start: usize, quoted: &[(usize, usize)]) -> Option<us
                         if depth == 0 {
                             let tail = text[i..].trim_start();
                             let end = text.len() - tail.len();
-                            return Some(if tail.starts_with(';') {
-                                end + 1
+                            if tail.starts_with(';') {
+                                return Some(end + 1);
                             } else if tail.starts_with("$$") || tail.starts_with("//") {
-                                end + 2
+                                return Some(end + 2);
+                            } else if let Some(label_end) = optional_end_label(bytes, end) {
+                                let after_label = text[label_end..].trim_start();
+                                let after_pos = text.len() - after_label.len();
+                                if after_label.starts_with(';') {
+                                    return Some(after_pos + 1);
+                                } else if after_label.starts_with("$$")
+                                    || after_label.starts_with("//")
+                                {
+                                    return Some(after_pos + 2);
+                                }
+                                return Some(label_end);
                             } else {
-                                i
-                            });
+                                return Some(i);
+                            }
                         }
                     }
                 }
@@ -530,6 +543,27 @@ fn next_word(bytes: &[u8], mut i: usize) -> Option<String> {
             i += 1;
         }
         return Some(String::from_utf8_lossy(&bytes[s..i]).to_uppercase());
+    }
+    None
+}
+
+/// If `bytes[pos..]` starts with an optional routine label (e.g. `END proc_name;`)
+/// followed by a terminator, return the byte offset right after the label.
+fn optional_end_label(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos < bytes.len() && (bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_') {
+        let mut j = pos;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
+        {
+            j += 1;
+        }
+        let word = String::from_utf8_lossy(&bytes[pos..j]).to_uppercase();
+        if !matches!(
+            word.as_str(),
+            "CREATE" | "ALTER" | "DROP" | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "BEGIN"
+        ) {
+            return Some(j);
+        }
     }
     None
 }
@@ -559,11 +593,24 @@ fn statement_chunk<'a>(
     // not the file-wide set.
     let stmt_deps = extract_dependencies(*inner_node, source);
 
+    let mut stmt_label = get_statement_label(inner_node.kind());
+    let upper_prefix: String = code
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase();
+    if stmt_label == "CREATE TABLE" && upper_prefix.starts_with("CREATE VIRTUAL TABLE") {
+        stmt_label = "CREATE VIRTUAL TABLE".to_string();
+    } else if stmt_label.starts_with("CREATE ") && upper_prefix.starts_with("CREATE OR REPLACE ") {
+        stmt_label = format!("CREATE OR REPLACE {}", &stmt_label["CREATE ".len()..]);
+    }
+
     let identifier = object_name
         .clone()
         .unwrap_or_else(|| inner_node.kind().to_string());
     let fields = SqlFields {
-        statement_type: Some(get_statement_label(inner_node.kind())),
+        statement_type: Some(stmt_label),
         object_name,
         schema_name,
         database_name: database_name.map(str::to_string),
@@ -612,6 +659,7 @@ fn regex_split_sql_text(
     file_path: &str,
     deps: &[String],
     database_name: Option<&str>,
+    allow_dml_fallback: bool,
 ) -> Vec<CodeChunk> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -619,29 +667,53 @@ fn regex_split_sql_text(
     }
     let dollar_spans = find_quoted_spans(trimmed);
     let re = sql_object_re();
-    // `find_iter` isn't enough because the position of interest is the
-    // *DDL keyword* (capture group 2), not the start of the overall match
-    // (which sits one char back on the `^|\n` boundary, or earlier on the
-    // `\s*` prefix). Iterate `captures_iter` and pull `m.get(2)`.
     let mut positions: Vec<usize> = Vec::new();
     for caps in re.captures_iter(trimmed) {
         if let Some(m) = caps.get(2) {
             let p = m.start();
-            // If the leading match sat on a `\n`, we've consumed the `\n` and
-            // the DDL start is actually after the `\s*` whitespace. The
-            // capture group 2 is the start of the DDL keyword text.
             if !inside_spans(p, &dollar_spans) {
                 positions.push(p);
             }
         }
     }
     if positions.is_empty() {
+        if allow_dml_fallback {
+            let inferred = infer_statement_type(trimmed);
+            if KNOWN_STATEMENT_PREFIXES
+                .iter()
+                .any(|p| inferred.starts_with(p))
+            {
+                return vec![inferred_chunk(
+                    trimmed.to_string(),
+                    file_path,
+                    deps,
+                    database_name,
+                )];
+            }
+        }
         return Vec::new();
     }
     positions.sort();
     positions.dedup();
 
     let mut chunks = Vec::new();
+    if positions[0] > 0 {
+        let leading = trimmed[..positions[0]].trim();
+        if !leading.is_empty() {
+            let inferred = infer_statement_type(leading);
+            if KNOWN_STATEMENT_PREFIXES
+                .iter()
+                .any(|p| inferred.starts_with(p))
+            {
+                chunks.push(inferred_chunk(
+                    leading.to_string(),
+                    file_path,
+                    deps,
+                    database_name,
+                ));
+            }
+        }
+    }
     for (i, start) in positions.iter().enumerate() {
         let end = if i + 1 < positions.len() {
             positions[i + 1]
@@ -736,30 +808,37 @@ fn merge_alter_table_chunks(
     _deps: &[String],
     database_name: Option<&str>,
 ) -> Vec<CodeChunk> {
-    let mut result: Vec<CodeChunk> = Vec::new();
-    let mut groups: Vec<(String, Vec<CodeChunk>)> = Vec::new();
+    let mut slots: Vec<Option<CodeChunk>> = Vec::with_capacity(chunks.len());
+    let mut groups: Vec<(String, usize, Vec<CodeChunk>)> = Vec::new();
 
     for chunk in chunks {
         let key = match &chunk.kind {
             CodeChunkKind::Sql(f) if f.statement_type.as_deref() == Some("ALTER TABLE") => {
-                f.object_name.clone().unwrap_or_default().to_lowercase()
+                let schema = f.schema_name.as_deref().unwrap_or("").to_lowercase();
+                let obj = f.object_name.as_deref().unwrap_or("").to_lowercase();
+                if schema.is_empty() {
+                    obj
+                } else {
+                    format!("{schema}.{obj}")
+                }
             }
             _ => {
-                result.push(chunk);
+                slots.push(Some(chunk));
                 continue;
             }
         };
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, group)) => group.push(chunk),
-            None => groups.push((key, vec![chunk])),
+        match groups.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, group)) => group.push(chunk),
+            None => {
+                let slot_idx = slots.len();
+                slots.push(None);
+                groups.push((key, slot_idx, vec![chunk]));
+            }
         }
     }
 
-    for (key, group) in groups {
-        let mut codes: Vec<&str> = Vec::new();
-        for chunk in &group {
-            codes.push(&chunk.code);
-        }
+    for (key, slot_idx, group) in groups {
+        let codes: Vec<&str> = group.iter().map(|c| c.code.as_str()).collect();
         let (object_name, schema_name) = match &group[0].kind {
             CodeChunkKind::Sql(f) => (f.object_name.clone(), f.schema_name.clone()),
             _ => (None, None),
@@ -772,9 +851,9 @@ fn merge_alter_table_chunks(
         };
         let joined = codes.join("\n\n");
         let merged_deps = infer_reference_deps(&joined);
-        result.push(sql_chunk(file_path, &key, joined, &merged_deps, fields));
+        slots[slot_idx] = Some(sql_chunk(file_path, &key, joined, &merged_deps, fields));
     }
-    result
+    slots.into_iter().flatten().collect()
 }
 
 const KNOWN_STATEMENT_PREFIXES: &[&str] = &[
@@ -804,6 +883,12 @@ const KNOWN_STATEMENT_PREFIXES: &[&str] = &[
     "ALTER VIEW",
     "ALTER INDEX",
     "ALTER SCHEMA",
+    "ALTER SEQUENCE",
+    "ALTER TYPE",
+    "ALTER ROLE",
+    "ALTER POLICY",
+    "ALTER DATABASE",
+    "ALTER MATERIALIZED VIEW",
     "DROP TABLE",
     "DROP VIEW",
     "DROP FUNCTION",
@@ -814,6 +899,9 @@ const KNOWN_STATEMENT_PREFIXES: &[&str] = &[
     "DROP EXTENSION",
     "DROP SCHEMA",
     "DROP TRIGGER",
+    "DROP DATABASE",
+    "DROP ROLE",
+    "DROP MATERIALIZED VIEW",
     "INSERT",
     "SELECT",
     "UPDATE",
@@ -821,6 +909,11 @@ const KNOWN_STATEMENT_PREFIXES: &[&str] = &[
     "MERGE",
     "GRANT",
     "REVOKE",
+    "TRANSACTION",
+    "START TRANSACTION",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
 ];
 
 fn filter_junk_chunks(chunks: Vec<CodeChunk>) -> Vec<CodeChunk> {
@@ -846,6 +939,7 @@ fn infer_statement_type(code: &str) -> String {
         .join(" ")
         .to_uppercase();
     let prefixes = [
+        "CREATE OR REPLACE MATERIALIZED VIEW",
         "CREATE OR REPLACE PACKAGE BODY",
         "CREATE OR REPLACE PACKAGE",
         "CREATE OR REPLACE PUBLIC SYNONYM",
@@ -855,6 +949,16 @@ fn infer_statement_type(code: &str) -> String {
         "CREATE OR REPLACE PROCEDURE",
         "CREATE OR REPLACE FUNCTION",
         "CREATE OR REPLACE TRIGGER",
+        "CREATE OR REPLACE UNIQUE INDEX",
+        "CREATE OR REPLACE VIEW",
+        "CREATE OR REPLACE TABLE",
+        "CREATE OR REPLACE INDEX",
+        "CREATE OR REPLACE SEQUENCE",
+        "CREATE OR REPLACE SCHEMA",
+        "CREATE OR REPLACE DATABASE",
+        "CREATE OR REPLACE EXTENSION",
+        "CREATE OR REPLACE ROLE",
+        "CREATE OR REPLACE POLICY",
         "CREATE MATERIALIZED VIEW",
         "CREATE VIRTUAL TABLE",
         "CREATE PACKAGE BODY",
@@ -876,7 +980,17 @@ fn infer_statement_type(code: &str) -> String {
         "CREATE ROLE",
         "CREATE POLICY",
         "CREATE SYNONYM",
+        "ALTER MATERIALIZED VIEW",
         "ALTER TABLE",
+        "ALTER VIEW",
+        "ALTER INDEX",
+        "ALTER SCHEMA",
+        "ALTER SEQUENCE",
+        "ALTER TYPE",
+        "ALTER ROLE",
+        "ALTER POLICY",
+        "ALTER DATABASE",
+        "DROP MATERIALIZED VIEW",
         "DROP TABLE IF EXISTS",
         "DROP TABLE",
         "DROP VIEW",
@@ -888,6 +1002,9 @@ fn infer_statement_type(code: &str) -> String {
         "DROP EXTENSION",
         "DROP SCHEMA",
         "DROP TRIGGER",
+        "DROP DATABASE",
+        "DROP ROLE",
+        "START TRANSACTION",
     ];
     for keyword in prefixes {
         if normalized.starts_with(keyword) {
@@ -913,7 +1030,16 @@ fn infer_statement_type(code: &str) -> String {
     let first_token = normalized.split_whitespace().next().unwrap_or("");
     if matches!(
         first_token,
-        "INSERT" | "SELECT" | "UPDATE" | "DELETE" | "MERGE" | "GRANT" | "REVOKE"
+        "INSERT"
+            | "SELECT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "GRANT"
+            | "REVOKE"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVEPOINT"
     ) {
         return first_token.to_string();
     }
@@ -931,7 +1057,10 @@ fn infer_schema_and_object_name(code: &str) -> (Option<String>, Option<String>) 
     static RES: std::sync::OnceLock<[Regex; 3]> = std::sync::OnceLock::new();
     let res = RES.get_or_init(|| {
         [
-            Regex::new(r"(?i)^(?:GRANT|REVOKE)\s+.*?\bON\s+(\S+)").unwrap(),
+            Regex::new(
+                r"(?i)^(?:GRANT|REVOKE)\s+.*?\bON\s+(?:ALL\s+(?:TABLES|SEQUENCES|FUNCTIONS)\s+IN\s+SCHEMA\s+|(?:TABLE|VIEW|MATERIALIZED\s+VIEW|SCHEMA|DATABASE|SEQUENCE|FUNCTION|PROCEDURE|TYPE|DOMAIN|FOREIGN\s+TABLE)\s+)?(\S+)",
+            )
+            .unwrap(),
             Regex::new(
                 r"(?i)^(?:CREATE|ALTER|DROP)\s+(?:OR\s+REPLACE\s+)?POLICY(?:\s+IF\s+(?:NOT\s+)?EXISTS)?\s+(\S+)",
             )

@@ -224,14 +224,24 @@ pub async fn execute_traverse(
             code_node_ids.extend(items.iter().take(MAX_INCLUDE_CODE_NODES).map(|r| r.node.id.clone()));
         }
         "both" => {
-            let callers = graph
-                .get_callers(&root.id, depth)
-                .await
-                .map_err(|e| format!("traversing callers: {e:#}"))?;
-            let callees = graph
-                .get_callees(&root.id, depth)
-                .await
-                .map_err(|e| format!("traversing callees: {e:#}"))?;
+            let callers = if edge_kinds.is_empty() {
+                graph.get_callers(&root.id, depth).await
+            } else {
+                graph
+                    .traverser()
+                    .expand_chain_with_kinds(&root.id, depth, TraversalDirection::Incoming, &edge_kinds)
+                    .await
+            }
+            .map_err(|e| format!("traversing callers: {e:#}"))?;
+            let callees = if edge_kinds.is_empty() {
+                graph.get_callees(&root.id, depth).await
+            } else {
+                graph
+                    .traverser()
+                    .expand_chain_with_kinds(&root.id, depth, TraversalDirection::Outgoing, &edge_kinds)
+                    .await
+            }
+            .map_err(|e| format!("traversing callees: {e:#}"))?;
             output.push_str(&format_related_list("Callers", root, depth, &callers));
             output.push_str("\n\n");
             output.push_str(&format_related_list("Callees", root, depth, &callees));
@@ -251,10 +261,19 @@ pub async fn execute_traverse(
                 .await
                 .map_err(|e| format!("computing impact radius: {e:#}"))?;
             output.push_str(&format_subgraph("Impact radius", root, depth, &sub.nodes, &sub.edges));
-            for id in sub.nodes.keys() {
-                if id != &root.id && code_node_ids.len() < MAX_INCLUDE_CODE_NODES {
-                    code_node_ids.push(id.clone());
-                }
+            let mut sorted_ids: Vec<&crate::services::graph::GraphNode> = sub
+                .nodes
+                .values()
+                .filter(|n| n.id != root.id)
+                .collect();
+            sorted_ids.sort_by(|a, b| {
+                a.file_path
+                    .cmp(&b.file_path)
+                    .then_with(|| a.start_line.cmp(&b.start_line))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for node in sorted_ids.into_iter().take(MAX_INCLUDE_CODE_NODES) {
+                code_node_ids.push(node.id.clone());
             }
         }
         "imports" => {
@@ -324,10 +343,16 @@ pub async fn execute_traverse(
                 &sub.nodes,
                 &sub.edges,
             ));
-            for id in sub.nodes.keys() {
-                if code_node_ids.len() < MAX_INCLUDE_CODE_NODES {
-                    code_node_ids.push(id.clone());
-                }
+            let mut sorted_nodes: Vec<&crate::services::graph::GraphNode> =
+                sub.nodes.values().collect();
+            sorted_nodes.sort_by(|a, b| {
+                a.file_path
+                    .cmp(&b.file_path)
+                    .then_with(|| a.start_line.cmp(&b.start_line))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for node in sorted_nodes.into_iter().take(MAX_INCLUDE_CODE_NODES) {
+                code_node_ids.push(node.id.clone());
             }
         }
         other => {

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use tree_sitter::Node;
@@ -11,14 +12,35 @@ const C_BUILTINS: &[&str] = &[
     "abort", "assert", "sizeof",
 ];
 
+struct CppFrame<'a> {
+    node: Node<'a>,
+    scope_id: Rc<str>,
+    enclosing_prefix: Option<Rc<str>>,
+    in_type: bool,
+}
+
 pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let file_id: Rc<str> = Rc::from(ctx.file_id.as_str());
-    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>)> = vec![(root, file_id, None)];
+    let mut type_ids: HashMap<String, String> = HashMap::new();
+    let mut namespace_names: HashSet<String> = HashSet::new();
+    let mut stack: Vec<CppFrame<'_>> = vec![CppFrame {
+        node: root,
+        scope_id: file_id,
+        enclosing_prefix: None,
+        in_type: false,
+    }];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 
-    while let Some((node, scope_id, enclosing_type)) = stack.pop() {
+    while let Some(CppFrame {
+        node,
+        scope_id,
+        enclosing_prefix,
+        in_type,
+    }) = stack.pop()
+    {
         let mut next_scope = scope_id;
-        let mut next_enclosing = enclosing_type;
+        let mut next_enclosing = enclosing_prefix;
+        let mut next_in_type = in_type;
         let mut children_parent: Option<Node<'_>> = Some(node);
 
         match node.kind() {
@@ -38,11 +60,15 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                     .unwrap_or_default();
                 if let Some(body) = node.child_by_field_name("body") {
                     if !name.is_empty() {
+                        let qname = match next_enclosing.as_deref() {
+                            Some(p) if !p.is_empty() => format!("{p}::{name}"),
+                            _ => name.clone(),
+                        };
                         let ns_id = ctx.add_node(
                             &next_scope,
                             NodeKind::Namespace,
                             &name,
-                            &name,
+                            &qname,
                             &node,
                             true,
                             false,
@@ -50,7 +76,10 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             None,
                             Vec::new(),
                         );
+                        namespace_names.insert(name);
+                        namespace_names.insert(qname.clone());
                         next_scope = Rc::from(ns_id);
+                        next_enclosing = Some(Rc::from(qname));
                     }
                     children_parent = Some(body);
                 }
@@ -67,11 +96,15 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                         } else {
                             NodeKind::Struct
                         };
+                        let qname = match next_enclosing.as_deref() {
+                            Some(p) if !p.is_empty() => format!("{p}::{name}"),
+                            _ => name.clone(),
+                        };
                         let cls_id = ctx.add_node(
                             &next_scope,
                             kind,
                             &name,
-                            &name,
+                            &qname,
                             &node,
                             true,
                             false,
@@ -79,24 +112,58 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             None,
                             Vec::new(),
                         );
+                        extract_base_classes(ctx, node, &cls_id);
+                        type_ids.insert(qname.clone(), cls_id.clone());
+                        type_ids.entry(name).or_insert_with(|| cls_id.clone());
                         next_scope = Rc::from(cls_id);
-                        next_enclosing = Some(Rc::from(name));
+                        next_enclosing = Some(Rc::from(qname));
+                        next_in_type = true;
                         children_parent = Some(body);
                     }
                 }
             }
             "function_definition" => {
                 if let Some(decl) = node.child_by_field_name("declarator") {
-                    if let Some((name, qual)) =
+                    if let Some((name, qual, has_explicit_qual)) =
                         extract_function_name(ctx, decl, next_enclosing.as_deref())
                     {
-                        let kind = if qual.contains("::") {
+                        let owner_prefix = qual.rsplit_once("::").map(|(p, _)| p);
+                        let matched_type_scope = if !next_in_type && has_explicit_qual {
+                            owner_prefix.and_then(|p| {
+                                type_ids
+                                    .get(p)
+                                    .or_else(|| {
+                                        p.rsplit("::").next().and_then(|t| type_ids.get(t))
+                                    })
+                                    .cloned()
+                            })
+                        } else {
+                            None
+                        };
+                        let kind = if next_in_type || matched_type_scope.is_some() {
                             NodeKind::Method
+                        } else if has_explicit_qual {
+                            let is_known_ns = owner_prefix.is_some_and(|p| {
+                                namespace_names.contains(p)
+                                    || p.rsplit("::").next().is_some_and(|t| namespace_names.contains(t))
+                            });
+                            let owner_looks_like_type = owner_prefix
+                                .and_then(|p| p.rsplit("::").next())
+                                .and_then(|t| t.chars().next())
+                                .is_some_and(|c| c.is_ascii_uppercase());
+                            if !is_known_ns && (owner_looks_like_type || name.starts_with('~')) {
+                                NodeKind::Method
+                            } else {
+                                NodeKind::Function
+                            }
                         } else {
                             NodeKind::Function
                         };
+                        let parent_scope = matched_type_scope
+                            .as_deref()
+                            .unwrap_or(next_scope.as_ref());
                         let fn_id = ctx.add_node(
-                            &next_scope,
+                            parent_scope,
                             kind,
                             &name,
                             &qual,
@@ -107,7 +174,21 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             node.child_by_field_name("type").map(|t| ctx.text(&t)),
                             Vec::new(),
                         );
-                        next_scope = Rc::from(fn_id);
+                        let fn_scope: Rc<str> = Rc::from(fn_id);
+                        let mut ic = node.walk();
+                        for ch in node.named_children(&mut ic) {
+                            if ch.kind() == "field_initializer_list" {
+                                stack.push(CppFrame {
+                                    node: ch,
+                                    scope_id: Rc::clone(&fn_scope),
+                                    enclosing_prefix: None,
+                                    in_type: false,
+                                });
+                            }
+                        }
+                        next_scope = fn_scope;
+                        next_enclosing = None;
+                        next_in_type = false;
                         children_parent = node.child_by_field_name("body");
                     }
                 }
@@ -137,7 +218,40 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             let mut cursor = parent.walk();
             child_buf.extend(parent.named_children(&mut cursor));
             for child in child_buf.drain(..).rev() {
-                stack.push((child, Rc::clone(&next_scope), next_enclosing.clone()));
+                stack.push(CppFrame {
+                    node: child,
+                    scope_id: Rc::clone(&next_scope),
+                    enclosing_prefix: next_enclosing.clone(),
+                    in_type: next_in_type,
+                });
+            }
+        }
+    }
+}
+
+fn extract_base_classes(ctx: &mut ExtractContext<'_>, class_node: Node<'_>, cls_id: &str) {
+    let mut cursor = class_node.walk();
+    for child in class_node.named_children(&mut cursor) {
+        if child.kind() == "base_class_clause" {
+            let mut bc = child.walk();
+            for item in child.named_children(&mut bc) {
+                match item.kind() {
+                    "type_identifier" | "qualified_identifier" | "template_type" => {
+                        let raw = ctx.text(&item);
+                        let clean = raw.split('<').next().unwrap_or(&raw).trim();
+                        if !clean.is_empty() {
+                            ctx.add_ref(
+                                cls_id,
+                                clean,
+                                EdgeKind::Extends,
+                                ctx.line_of(&item),
+                                ctx.col_of(&item),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -147,25 +261,42 @@ fn extract_function_name(
     ctx: &ExtractContext<'_>,
     decl: Node<'_>,
     enclosing_type: Option<&str>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, bool)> {
     let mut cur = decl;
     loop {
         match cur.kind() {
-            "function_declarator" | "pointer_declarator" | "reference_declarator" => {
-                cur = cur.child_by_field_name("declarator")?;
+            "function_declarator" | "pointer_declarator" | "attributed_declarator" => {
+                cur = cur
+                    .child_by_field_name("declarator")
+                    .or_else(|| cur.named_child(0))?;
             }
-            "identifier" | "field_identifier" => {
+            "reference_declarator" | "parenthesized_declarator" => {
+                cur = cur
+                    .child_by_field_name("declarator")
+                    .or_else(|| cur.named_child(0))?;
+            }
+            "identifier"
+            | "field_identifier"
+            | "destructor_name"
+            | "operator_name"
+            | "operator_cast" => {
                 let name = ctx.text(&cur);
                 let qual = match enclosing_type {
                     Some(c) if !c.is_empty() => format!("{c}::{name}"),
                     _ => name.clone(),
                 };
-                return Some((name, qual));
+                return Some((name, qual, false));
             }
             "qualified_identifier" => {
                 let full = ctx.text(&cur);
                 let name = full.rsplit("::").next().unwrap_or(&full).to_string();
-                return Some((name, full));
+                let qual = match enclosing_type {
+                    Some(c) if !c.is_empty() && !full.starts_with(&format!("{c}::")) => {
+                        format!("{c}::{full}")
+                    }
+                    _ => full,
+                };
+                return Some((name, qual, true));
             }
             _ => return None,
         }

@@ -7,13 +7,18 @@ use crate::services::graph::types::{
     EdgeKind, EdgeProvenance, GraphEdge, NodeKind, UnresolvedRef,
 };
 
-pub const MAX_JSX_CHILDREN_PER_COMPONENT: usize = 30;
+pub const MAX_JSX_CHILDREN_PER_COMPONENT: usize = 256;
 
 const JSX_TARGET_KINDS: [NodeKind; 3] = [NodeKind::Component, NodeKind::Function, NodeKind::Class];
 
 pub fn resolve_jsx_ref(uref: &UnresolvedRef, idx: &ResolutionIndex) -> Option<GraphEdge> {
     let tag = uref.reference_name.as_str();
     let lookup_name = tag.split('.').next().unwrap_or(tag);
+
+    let is_external = idx
+        .external_imports_by_file
+        .get(&uref.file_path)
+        .is_some_and(|exts| exts.contains(lookup_name));
 
     let target = resolve_symbol_via_import(tag, &uref.file_path, idx, Some(&JSX_TARGET_KINDS))
         .or_else(|| {
@@ -30,7 +35,13 @@ pub fn resolve_jsx_ref(uref: &UnresolvedRef, idx: &ResolutionIndex) -> Option<Gr
                 .map(|&i| &idx.nodes[i])
                 .find(|n| n.id != uref.from_node_id && JSX_TARGET_KINDS.contains(&n.kind))
         })
-        .or_else(|| find_best_candidate(uref, lookup_name, &JSX_TARGET_KINDS, idx))?;
+        .or_else(|| {
+            if is_external {
+                None
+            } else {
+                find_best_candidate(uref, lookup_name, &JSX_TARGET_KINDS, idx)
+            }
+        })?;
 
     if target.id == uref.from_node_id {
         return None;

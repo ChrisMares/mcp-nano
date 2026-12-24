@@ -78,6 +78,25 @@ fn similar_texts_produce_higher_similarity_than_unrelated() {
 }
 
 #[test]
+fn arctic_query_prefix_and_l2_normalization_apply() {
+    let Some(emb) = dense_ready() else {
+        eprintln!("skipping: arctic-embed-xs model not downloaded; run scripts/download-models.sh");
+        return;
+    };
+    let text = "how does hybrid search rank results";
+    let q = emb.encode_query(text).expect("encode_query");
+    let d = emb.encode_documents(&[text], 1).expect("encode_documents");
+    let q_norm: f32 = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let d_norm: f32 = d[0].iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((q_norm - 1.0).abs() < 1e-3, "query vector should be L2 normalized: {q_norm}");
+    assert!((d_norm - 1.0).abs() < 1e-3, "doc vector should be L2 normalized: {d_norm}");
+    assert!(
+        cosine(&q, &d[0]) < 0.9999,
+        "encode_query must apply the arctic query prefix and differ from encode_documents"
+    );
+}
+
+#[test]
 fn rerank_returns_one_score_per_document() {
     let Some(r) = reranker_ready() else {
         eprintln!("skipping: minilm-l6-v2 model not downloaded; run scripts/download-models.sh");

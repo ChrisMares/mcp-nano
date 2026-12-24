@@ -115,7 +115,12 @@ impl GraphStore {
         if cancel.is_cancelled() {
             return Err(JobCancelled.into());
         }
-        self.delete_repo(repo_name).await?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("begin replace_repo_resolved tx")?;
+        delete_repo_tx(&mut tx, repo_name).await?;
 
         let mut file_buf: Vec<&GraphFile> = Vec::new();
         let mut node_buf: Vec<&GraphNode> = Vec::new();
@@ -128,27 +133,21 @@ impl GraphStore {
                 if cancel.is_cancelled() {
                     return Err(JobCancelled.into());
                 }
-                let mut tx = self.pool.begin().await.context("begin repo nodes tx")?;
                 for f in file_buf.drain(..) {
                     upsert_file_tx(&mut tx, f).await?;
                 }
                 upsert_node_refs_tx(&mut tx, &node_buf).await?;
-                tx.commit().await.context("commit repo nodes tx")?;
                 node_buf.clear();
-                tokio::task::yield_now().await;
             }
         }
         if !file_buf.is_empty() || !node_buf.is_empty() {
             if cancel.is_cancelled() {
                 return Err(JobCancelled.into());
             }
-            let mut tx = self.pool.begin().await.context("begin repo nodes tail tx")?;
             for f in file_buf.drain(..) {
                 upsert_file_tx(&mut tx, f).await?;
             }
             upsert_node_refs_tx(&mut tx, &node_buf).await?;
-            tx.commit().await.context("commit repo nodes tail tx")?;
-            tokio::task::yield_now().await;
         }
 
         let mut edge_buf: Vec<&GraphEdge> = Vec::with_capacity(TX_BATCH_ROWS);
@@ -162,21 +161,15 @@ impl GraphStore {
                 if cancel.is_cancelled() {
                     return Err(JobCancelled.into());
                 }
-                let mut tx = self.pool.begin().await.context("begin repo edges tx")?;
                 insert_edge_refs_tx(&mut tx, &edge_buf).await?;
-                tx.commit().await.context("commit repo edges tx")?;
                 edge_buf.clear();
-                tokio::task::yield_now().await;
             }
         }
         if !edge_buf.is_empty() {
             if cancel.is_cancelled() {
                 return Err(JobCancelled.into());
             }
-            let mut tx = self.pool.begin().await.context("begin repo edges tail tx")?;
             insert_edge_refs_tx(&mut tx, &edge_buf).await?;
-            tx.commit().await.context("commit repo edges tail tx")?;
-            tokio::task::yield_now().await;
         }
 
         let mut import_buf: Vec<&GraphImport> = Vec::with_capacity(TX_BATCH_ROWS);
@@ -186,42 +179,30 @@ impl GraphStore {
                 if cancel.is_cancelled() {
                     return Err(JobCancelled.into());
                 }
-                let mut tx = self.pool.begin().await.context("begin repo imports tx")?;
                 insert_import_refs_tx(&mut tx, &import_buf).await?;
-                tx.commit().await.context("commit repo imports tx")?;
                 import_buf.clear();
-                tokio::task::yield_now().await;
             }
         }
         if !import_buf.is_empty() {
             if cancel.is_cancelled() {
                 return Err(JobCancelled.into());
             }
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .context("begin repo imports tail tx")?;
             insert_import_refs_tx(&mut tx, &import_buf).await?;
-            tx.commit().await.context("commit repo imports tail tx")?;
-            tokio::task::yield_now().await;
         }
 
         for batch in unresolved_refs.chunks(TX_BATCH_ROWS) {
             if cancel.is_cancelled() {
                 return Err(JobCancelled.into());
             }
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .context("begin repo unresolved_refs tx")?;
             insert_unresolved_refs_tx(&mut tx, batch).await?;
-            tx.commit()
-                .await
-                .context("commit repo unresolved_refs tx")?;
-            tokio::task::yield_now().await;
         }
+
+        if cancel.is_cancelled() {
+            return Err(JobCancelled.into());
+        }
+        tx.commit()
+            .await
+            .context("commit replace_repo_resolved tx")?;
 
         Ok(())
     }
@@ -323,7 +304,15 @@ impl GraphStore {
 
     pub async fn delete_file(&self, repo_name: &str, file_path: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("begin delete_file tx")?;
+        let incoming = get_cross_file_incoming_edges_tx(&mut tx, repo_name, file_path).await?;
         delete_file_tx(&mut tx, repo_name, file_path).await?;
+        if !incoming.is_empty() {
+            let resurrected: Vec<UnresolvedRef> = incoming
+                .into_iter()
+                .map(|snap| resurrected_ref_from_snapshot(repo_name, snap))
+                .collect();
+            insert_unresolved_refs_tx(&mut tx, &resurrected).await?;
+        }
         tx.commit().await.context("commit delete_file tx")
     }
 
@@ -572,6 +561,11 @@ impl GraphStore {
         }
         let ids_json = serde_json::to_string(node_ids).context("serialize node_ids json")?;
         let mut out = Vec::new();
+        let mut seen = if direction == TraversalDirection::Both {
+            Some(std::collections::HashSet::new())
+        } else {
+            None
+        };
 
         if matches!(
             direction,
@@ -590,7 +584,13 @@ impl GraphStore {
                 .await
                 .context("get_edges_for_nodes outgoing")?;
             for row in rows {
-                out.push(row_to_edge(row)?);
+                let edge = row_to_edge(row)?;
+                if let Some(s) = seen.as_mut() {
+                    if !s.insert(edge.identity_key()) {
+                        continue;
+                    }
+                }
+                out.push(edge);
             }
         }
 
@@ -611,7 +611,13 @@ impl GraphStore {
                 .await
                 .context("get_edges_for_nodes incoming")?;
             for row in rows {
-                out.push(row_to_edge(row)?);
+                let edge = row_to_edge(row)?;
+                if let Some(s) = seen.as_mut() {
+                    if !s.insert(edge.identity_key()) {
+                        continue;
+                    }
+                }
+                out.push(edge);
             }
         }
 
@@ -803,6 +809,72 @@ impl GraphStore {
         Ok(out)
     }
 
+    pub async fn get_failed_import_refs(&self, repo_name: &str) -> Result<Vec<UnresolvedRef>> {
+        let rows = sqlx::query(
+            "SELECT * FROM graph_unresolved_refs \
+             WHERE repo_name = ? AND status = 'failed' AND reference_kind = 'imports' \
+             ORDER BY id ASC",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_failed_import_refs")?;
+        rows.into_iter().map(row_to_unresolved_ref).collect()
+    }
+
+    pub async fn get_failed_refs_by_files(
+        &self,
+        repo_name: &str,
+        file_paths: &[String],
+    ) -> Result<Vec<UnresolvedRef>> {
+        if file_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in file_paths.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM graph_unresolved_refs WHERE repo_name = ",
+            );
+            qb.push_bind(repo_name);
+            qb.push(" AND status = 'failed' AND reference_kind != 'imports' AND file_path IN (");
+            let mut separated = qb.separated(", ");
+            for fp in chunk {
+                separated.push_bind(fp);
+            }
+            separated.push_unseparated(") ORDER BY id ASC");
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .context("get_failed_refs_by_files")?;
+            for row in rows {
+                out.push(row_to_unresolved_ref(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_existing_file_import_pairs(
+        &self,
+        repo_name: &str,
+    ) -> Result<std::collections::HashSet<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT source, target FROM graph_edges \
+             WHERE repo_name = ? AND kind = 'imports'",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_existing_file_import_pairs")?;
+        let mut out = std::collections::HashSet::with_capacity(rows.len());
+        for row in rows {
+            let src: String = row.try_get("source")?;
+            let tgt: String = row.try_get("target")?;
+            out.insert((src, tgt));
+        }
+        Ok(out)
+    }
+
     pub async fn get_imports_by_file(
         &self,
         repo_name: &str,
@@ -817,6 +889,37 @@ impl GraphStore {
         .await
         .context("get_imports_by_file")?;
         rows.into_iter().map(row_to_import).collect()
+    }
+
+    pub async fn get_file_record(
+        &self,
+        repo_name: &str,
+        file_path: &str,
+    ) -> Result<Option<GraphFile>> {
+        let row = sqlx::query("SELECT * FROM graph_files WHERE repo_name = ? AND path = ?")
+            .bind(repo_name)
+            .bind(file_path)
+            .fetch_optional(&self.pool)
+            .await
+            .context("get_file_record")?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let errors_json: Option<String> = row.try_get("errors")?;
+        let errors = errors_json
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+        Ok(Some(GraphFile {
+            repo_name: row.try_get("repo_name")?,
+            path: row.try_get("path")?,
+            content_hash: row.try_get("content_hash")?,
+            language: row.try_get("language")?,
+            size: row.try_get("size")?,
+            modified_at: row.try_get("modified_at")?,
+            indexed_at: row.try_get("indexed_at")?,
+            node_count: row.try_get("node_count")?,
+            errors,
+        }))
     }
 
     pub async fn get_all_file_paths(&self, repo_name: &str) -> Result<Vec<String>> {
@@ -961,6 +1064,668 @@ impl GraphStore {
                 .context("has_repo_graph")?;
         Ok(exists.is_some())
     }
+
+    pub async fn list_repos(&self) -> Result<Vec<RepoGraphStats>> {
+        let rows = sqlx::query(
+            "WITH repos AS ( \
+                SELECT DISTINCT repo_name FROM graph_nodes \
+                UNION \
+                SELECT DISTINCT repo_name FROM graph_files \
+             ), \
+             f AS (SELECT repo_name, COUNT(*) AS cnt FROM graph_files GROUP BY repo_name), \
+             n AS (SELECT repo_name, COUNT(*) AS cnt FROM graph_nodes GROUP BY repo_name), \
+             e AS (SELECT repo_name, COUNT(*) AS cnt FROM graph_edges GROUP BY repo_name), \
+             u AS ( \
+                SELECT repo_name, \
+                       SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt, \
+                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt \
+                FROM graph_unresolved_refs GROUP BY repo_name \
+             ) \
+             SELECT r.repo_name, \
+                    COALESCE(f.cnt, 0) AS files, \
+                    COALESCE(n.cnt, 0) AS nodes, \
+                    COALESCE(e.cnt, 0) AS edges, \
+                    COALESCE(u.pending_cnt, 0) AS unresolved_pending, \
+                    COALESCE(u.failed_cnt, 0) AS unresolved_failed \
+             FROM repos r \
+             LEFT JOIN f ON f.repo_name = r.repo_name \
+             LEFT JOIN n ON n.repo_name = r.repo_name \
+             LEFT JOIN e ON e.repo_name = r.repo_name \
+             LEFT JOIN u ON u.repo_name = r.repo_name \
+             ORDER BY r.repo_name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list_repos")?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(RepoGraphStats {
+                repo_name: row.try_get("repo_name")?,
+                files: row.try_get("files")?,
+                nodes: row.try_get("nodes")?,
+                edges: row.try_get("edges")?,
+                unresolved_pending: row.try_get("unresolved_pending")?,
+                unresolved_failed: row.try_get("unresolved_failed")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn load_file_graph(
+        &self,
+        repo_name: &str,
+        max_nodes: usize,
+    ) -> Result<super::types::Subgraph> {
+        let limit = max_nodes.max(1) as i64;
+        let rows = sqlx::query(
+            "WITH deg AS ( \
+                SELECT source AS id, COUNT(*) AS c FROM graph_edges \
+                WHERE repo_name = ?1 AND kind = 'imports' GROUP BY source \
+                UNION ALL \
+                SELECT target AS id, COUNT(*) AS c FROM graph_edges \
+                WHERE repo_name = ?1 AND kind = 'imports' GROUP BY target \
+             ), \
+             ranked AS (SELECT id, SUM(c) AS total_deg FROM deg GROUP BY id) \
+             SELECT n.* FROM graph_nodes n \
+             LEFT JOIN ranked r ON r.id = n.id \
+             WHERE n.repo_name = ?1 AND n.kind = 'file' \
+             ORDER BY COALESCE(r.total_deg, 0) DESC, n.file_path ASC \
+             LIMIT ?2",
+        )
+        .bind(repo_name)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("load_file_graph nodes")?;
+
+        let mut nodes = HashMap::with_capacity(rows.len());
+        let mut node_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let node = row_to_node(row)?;
+            node_ids.push(node.id.clone());
+            nodes.insert(node.id.clone(), node);
+        }
+        let edges = self
+            .find_edges_between_nodes(&node_ids, &[EdgeKind::Imports])
+            .await?;
+        Ok(super::types::Subgraph {
+            nodes,
+            edges,
+            roots: Vec::new(),
+        })
+    }
+
+    pub async fn load_symbol_graph(
+        &self,
+        repo_name: &str,
+        max_nodes: usize,
+    ) -> Result<super::types::Subgraph> {
+        let limit = max_nodes.max(1) as i64;
+        let rows = sqlx::query(
+            "WITH deg AS ( \
+                SELECT source AS id, COUNT(*) AS c FROM graph_edges \
+                WHERE repo_name = ?1 AND kind IN ('calls', 'extends', 'implements', 'instantiates', 'references') \
+                GROUP BY source \
+                UNION ALL \
+                SELECT target AS id, COUNT(*) AS c FROM graph_edges \
+                WHERE repo_name = ?1 AND kind IN ('calls', 'extends', 'implements', 'instantiates', 'references') \
+                GROUP BY target \
+             ), \
+             ranked AS (SELECT id, SUM(c) AS total_deg FROM deg GROUP BY id) \
+             SELECT n.* FROM graph_nodes n \
+             LEFT JOIN ranked r ON r.id = n.id \
+             WHERE n.repo_name = ?1 AND n.kind != 'file' \
+             ORDER BY COALESCE(r.total_deg, 0) DESC, n.name ASC \
+             LIMIT ?2",
+        )
+        .bind(repo_name)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("load_symbol_graph nodes")?;
+
+        let mut nodes = HashMap::with_capacity(rows.len());
+        let mut node_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let node = row_to_node(row)?;
+            node_ids.push(node.id.clone());
+            nodes.insert(node.id.clone(), node);
+        }
+        let edges = self
+            .find_edges_between_nodes(
+                &node_ids,
+                &[
+                    EdgeKind::Calls,
+                    EdgeKind::Extends,
+                    EdgeKind::Implements,
+                    EdgeKind::Instantiates,
+                    EdgeKind::References,
+                ],
+            )
+            .await?;
+        Ok(super::types::Subgraph {
+            nodes,
+            edges,
+            roots: Vec::new(),
+        })
+    }
+
+    pub async fn search_nodes(
+        &self,
+        repo_name: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<GraphNode>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lower = trimmed.to_lowercase();
+        let prefix = format!("{lower}%");
+        let contains = format!("%{lower}%");
+        let rows = sqlx::query(
+            "SELECT * FROM graph_nodes \
+             WHERE repo_name = ?1 \
+               AND (LOWER(name) LIKE ?3 OR LOWER(qualified_name) LIKE ?3 OR LOWER(file_path) LIKE ?3) \
+             ORDER BY \
+               CASE \
+                 WHEN LOWER(name) = ?2 THEN 0 \
+                 WHEN LOWER(qualified_name) = ?2 THEN 1 \
+                 WHEN LOWER(name) LIKE ?4 THEN 2 \
+                 WHEN LOWER(qualified_name) LIKE ?4 THEN 3 \
+                 ELSE 4 \
+               END, \
+               LENGTH(name) ASC, \
+               file_path ASC \
+             LIMIT ?5",
+        )
+        .bind(repo_name)
+        .bind(&lower)
+        .bind(&contains)
+        .bind(&prefix)
+        .bind(limit.max(1) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("search_nodes")?;
+        rows.into_iter().map(row_to_node).collect()
+    }
+
+    pub async fn get_repo_kind_counts(
+        &self,
+        repo_name: &str,
+    ) -> Result<(HashMap<NodeKind, i64>, HashMap<EdgeKind, i64>)> {
+        let node_rows = sqlx::query(
+            "SELECT kind, COUNT(*) AS cnt FROM graph_nodes WHERE repo_name = ? GROUP BY kind",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_repo_kind_counts nodes")?;
+
+        let mut node_counts = HashMap::new();
+        for row in node_rows {
+            let kind_str: String = row.try_get("kind")?;
+            let cnt: i64 = row.try_get("cnt")?;
+            if let Ok(kind) = kind_str.parse::<NodeKind>() {
+                node_counts.insert(kind, cnt);
+            }
+        }
+
+        let edge_rows = sqlx::query(
+            "SELECT kind, COUNT(*) AS cnt FROM (
+                SELECT DISTINCT source, target, kind
+                FROM graph_edges
+                WHERE repo_name = ? AND source != target
+            ) GROUP BY kind",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_repo_kind_counts edges")?;
+
+        let mut edge_counts = HashMap::new();
+        for row in edge_rows {
+            let kind_str: String = row.try_get("kind")?;
+            let cnt: i64 = row.try_get("cnt")?;
+            if let Ok(kind) = kind_str.parse::<EdgeKind>() {
+                edge_counts.insert(kind, cnt);
+            }
+        }
+
+        Ok((node_counts, edge_counts))
+    }
+
+    pub async fn find_edges_in_repo_between(
+        &self,
+        repo_name: &str,
+        node_ids: &std::collections::HashSet<String>,
+        kinds: &[EdgeKind],
+    ) -> Result<Vec<GraphEdge>> {
+        if node_ids.is_empty() || kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if node_ids.len() <= 2000 {
+            let id_vec: Vec<&String> = node_ids.iter().collect();
+            let ids_json = serde_json::to_string(&id_vec).context("serialize node_ids json")?;
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM graph_edges WHERE repo_name = ",
+            );
+            qb.push_bind(repo_name);
+            qb.push(" AND source != target AND source IN (SELECT value FROM json_each(");
+            qb.push_bind(&ids_json);
+            qb.push(")) AND target IN (SELECT value FROM json_each(");
+            qb.push_bind(&ids_json);
+            qb.push("))");
+            push_edge_kind_filter(&mut qb, kinds);
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .context("find_edges_in_repo_between")?;
+            return rows.into_iter().map(row_to_edge).collect();
+        }
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT * FROM graph_edges WHERE repo_name = ",
+        );
+        qb.push_bind(repo_name);
+        push_edge_kind_filter(&mut qb, kinds);
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("find_edges_in_repo_between")?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let edge = row_to_edge(row)?;
+            if edge.source == edge.target
+                || !node_ids.contains(&edge.source)
+                || !node_ids.contains(&edge.target)
+            {
+                continue;
+            }
+            out.push(edge);
+        }
+        Ok(out)
+    }
+
+    pub async fn load_direct_connections(
+        &self,
+        node_id: &str,
+        allowed_node_kinds: &[NodeKind],
+        allowed_edge_kinds: &[EdgeKind],
+        depth: usize,
+    ) -> Result<(Vec<GraphNode>, Vec<GraphEdge>)> {
+        if allowed_edge_kinds.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let max_hops = depth.clamp(1, 4);
+        let max_extra_nodes = 260usize;
+        let allowed_kind_set: std::collections::HashSet<NodeKind> =
+            allowed_node_kinds.iter().copied().collect();
+
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut checked: std::collections::HashSet<String> = std::collections::HashSet::new();
+        visited.insert(node_id.to_string());
+        checked.insert(node_id.to_string());
+        let mut frontier: Vec<String> = vec![node_id.to_string()];
+        let mut collected_nodes: HashMap<String, GraphNode> = HashMap::new();
+        let mut collected_edges: Vec<GraphEdge> = Vec::new();
+        let mut seen_edges: std::collections::HashSet<(String, String, EdgeKind)> =
+            std::collections::HashSet::new();
+
+        for _hop in 0..max_hops {
+            if frontier.is_empty() || collected_nodes.len() >= max_extra_nodes {
+                break;
+            }
+            let hop_edges = self
+                .get_edges_for_nodes(&frontier, TraversalDirection::Both, allowed_edge_kinds)
+                .await?;
+
+            let mut candidate_ids: Vec<String> = Vec::new();
+            let mut candidate_set: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for edge in &hop_edges {
+                if edge.source == edge.target {
+                    continue;
+                }
+                for endpoint in [&edge.source, &edge.target] {
+                    if !checked.contains(endpoint) && candidate_set.insert(endpoint.clone()) {
+                        candidate_ids.push(endpoint.clone());
+                    }
+                }
+            }
+
+            let fetched = if candidate_ids.is_empty() {
+                HashMap::new()
+            } else {
+                self.get_nodes_by_ids(&candidate_ids).await?
+            };
+
+            let mut next_frontier: Vec<String> = Vec::new();
+            for id in candidate_ids {
+                if collected_nodes.len() >= max_extra_nodes {
+                    break;
+                }
+                checked.insert(id.clone());
+                if let Some(node) = fetched.get(&id) {
+                    if allowed_kind_set.is_empty() || allowed_kind_set.contains(&node.kind) {
+                        visited.insert(id.clone());
+                        collected_nodes.insert(id.clone(), node.clone());
+                        next_frontier.push(id);
+                    }
+                }
+            }
+
+            for edge in hop_edges {
+                if edge.source != edge.target
+                    && visited.contains(&edge.source)
+                    && visited.contains(&edge.target)
+                    && seen_edges.insert((edge.source.clone(), edge.target.clone(), edge.kind))
+                {
+                    collected_edges.push(edge);
+                }
+            }
+
+            frontier = next_frontier;
+        }
+
+        Ok((collected_nodes.into_values().collect(), collected_edges))
+    }
+
+    pub async fn load_filtered_graph(
+        &self,
+        repo_name: &str,
+        node_kind_groups: &[Vec<NodeKind>],
+        edge_kinds: &[EdgeKind],
+        max_nodes: usize,
+    ) -> Result<super::types::Subgraph> {
+        let active_groups: Vec<&[NodeKind]> = node_kind_groups
+            .iter()
+            .filter(|g| !g.is_empty())
+            .map(Vec::as_slice)
+            .collect();
+        if active_groups.is_empty() || max_nodes == 0 {
+            return Ok(super::types::Subgraph::default());
+        }
+
+        let mut kind_to_group: HashMap<NodeKind, usize> = HashMap::new();
+        let mut all_kinds: Vec<NodeKind> = Vec::new();
+        for (gi, group) in active_groups.iter().enumerate() {
+            for &kind in *group {
+                if kind_to_group.insert(kind, gi).is_none() {
+                    all_kinds.push(kind);
+                }
+            }
+        }
+
+        let mut nqb = QueryBuilder::<Sqlite>::new("SELECT * FROM graph_nodes WHERE repo_name = ");
+        nqb.push_bind(repo_name);
+        nqb.push(" AND kind IN (");
+        {
+            let mut sep = nqb.separated(", ");
+            for kind in &all_kinds {
+                sep.push_bind(kind.as_str());
+            }
+        }
+        nqb.push(")");
+        let node_rows = nqb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("load_filtered_graph nodes")?;
+
+        let mut all_nodes = Vec::with_capacity(node_rows.len());
+        let mut valid_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(node_rows.len());
+        for row in node_rows {
+            let node = row_to_node(row)?;
+            valid_ids.insert(node.id.clone());
+            all_nodes.push(node);
+        }
+
+        if all_nodes.is_empty() {
+            return Ok(super::types::Subgraph::default());
+        }
+
+        let candidate_edges = if edge_kinds.is_empty() {
+            Vec::new()
+        } else {
+            self.find_edges_in_repo_between(repo_name, &valid_ids, edge_kinds)
+                .await?
+        };
+
+        let mut degrees: HashMap<&str, usize> = HashMap::with_capacity(all_nodes.len());
+        for edge in &candidate_edges {
+            *degrees.entry(edge.source.as_str()).or_insert(0) += 1;
+            *degrees.entry(edge.target.as_str()).or_insert(0) += 1;
+        }
+
+        let selected_indices: Vec<usize> = if all_nodes.len() <= max_nodes {
+            (0..all_nodes.len()).collect()
+        } else {
+            let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); active_groups.len()];
+            for (idx, node) in all_nodes.iter().enumerate() {
+                if let Some(&gi) = kind_to_group.get(&node.kind) {
+                    grouped[gi].push(idx);
+                }
+            }
+            for bucket in &mut grouped {
+                bucket.sort_by(|&a, &b| {
+                    let da = degrees.get(all_nodes[a].id.as_str()).copied().unwrap_or(0);
+                    let db = degrees.get(all_nodes[b].id.as_str()).copied().unwrap_or(0);
+                    db.cmp(&da)
+                        .then_with(|| all_nodes[a].name.cmp(&all_nodes[b].name))
+                        .then_with(|| all_nodes[a].file_path.cmp(&all_nodes[b].file_path))
+                });
+            }
+
+            let mut taken = vec![0usize; grouped.len()];
+            let mut remaining = max_nodes;
+            while remaining > 0 {
+                let open: Vec<usize> = (0..grouped.len())
+                    .filter(|&gi| taken[gi] < grouped[gi].len())
+                    .collect();
+                if open.is_empty() {
+                    break;
+                }
+                let share = (remaining / open.len()).max(1);
+                let mut progressed = false;
+                for gi in open {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let avail = grouped[gi].len() - taken[gi];
+                    let add = avail.min(share).min(remaining);
+                    if add > 0 {
+                        taken[gi] += add;
+                        remaining -= add;
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+
+            let mut out = Vec::with_capacity(max_nodes);
+            for (gi, count) in taken.into_iter().enumerate() {
+                out.extend_from_slice(&grouped[gi][..count]);
+            }
+            out
+        };
+
+        let mut kept_mask = vec![false; all_nodes.len()];
+        for &idx in &selected_indices {
+            kept_mask[idx] = true;
+        }
+
+        let mut nodes = HashMap::with_capacity(selected_indices.len());
+        let mut kept_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(selected_indices.len());
+        for (idx, node) in all_nodes.into_iter().enumerate() {
+            if kept_mask[idx] {
+                kept_ids.insert(node.id.clone());
+                nodes.insert(node.id.clone(), node);
+            }
+        }
+
+        let edges: Vec<GraphEdge> = candidate_edges
+            .into_iter()
+            .filter(|e| kept_ids.contains(&e.source) && kept_ids.contains(&e.target))
+            .collect();
+
+        Ok(super::types::Subgraph {
+            nodes,
+            edges,
+            roots: Vec::new(),
+        })
+    }
+
+    pub async fn search_nodes_by_kinds(
+        &self,
+        repo_name: &str,
+        node_kinds: &[NodeKind],
+        tokens: &[String],
+        limit: usize,
+    ) -> Result<Vec<GraphNode>> {
+        if node_kinds.is_empty() || tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM graph_nodes WHERE repo_name = ");
+        qb.push_bind(repo_name);
+        qb.push(" AND kind IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for kind in node_kinds {
+                sep.push_bind(kind.as_str());
+            }
+        }
+        qb.push(")");
+
+        for token in tokens {
+            let fuzzy = build_fuzzy_like_pattern(token);
+            qb.push(" AND (LOWER(name) LIKE ");
+            qb.push_bind(fuzzy.clone());
+            qb.push(" ESCAPE '\\' OR LOWER(qualified_name) LIKE ");
+            qb.push_bind(fuzzy.clone());
+            qb.push(" ESCAPE '\\' OR LOWER(file_path) LIKE ");
+            qb.push_bind(fuzzy);
+            qb.push(" ESCAPE '\\')");
+        }
+
+        let first = &tokens[0];
+        let first_sub = build_substring_like_pattern(first);
+        let first_fuzzy = build_fuzzy_like_pattern(first);
+
+        qb.push(" ORDER BY CASE WHEN LOWER(name) LIKE ");
+        qb.push_bind(first_sub.clone());
+        qb.push(" ESCAPE '\\' THEN 0 WHEN LOWER(qualified_name) LIKE ");
+        qb.push_bind(first_sub.clone());
+        qb.push(" ESCAPE '\\' THEN 1 WHEN LOWER(name) LIKE ");
+        qb.push_bind(first_fuzzy.clone());
+        qb.push(" ESCAPE '\\' THEN 2 WHEN LOWER(qualified_name) LIKE ");
+        qb.push_bind(first_fuzzy);
+        qb.push(" ESCAPE '\\' THEN 3 WHEN LOWER(file_path) LIKE ");
+        qb.push_bind(first_sub);
+        qb.push(" ESCAPE '\\' THEN 4 ELSE 5 END, LENGTH(name) ASC, file_path ASC LIMIT ");
+        qb.push_bind(limit.max(1) as i64);
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("search_nodes_by_kinds")?;
+        rows.into_iter().map(row_to_node).collect()
+    }
+}
+
+pub(crate) fn resurrected_ref_from_snapshot(
+    repo_name: &str,
+    snap: CrossFileIncomingEdge,
+) -> UnresolvedRef {
+    let is_jsx = snap
+        .edge
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("synthesizedBy"))
+        .and_then(|v| v.as_str())
+        == Some("jsx-render");
+    let jsx_via = if is_jsx {
+        snap.edge
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("via"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    let ref_name = if let Some(via) = jsx_via {
+        via
+    } else if snap.edge.kind == EdgeKind::Imports {
+        if !snap.target_qualified_name.is_empty() {
+            snap.target_qualified_name
+        } else {
+            snap.target_name
+        }
+    } else if !snap.target_qualified_name.is_empty() && snap.target_kind != NodeKind::File {
+        snap.target_qualified_name
+    } else {
+        snap.target_name
+    };
+    let tail = reference_name_tail(&ref_name).to_string();
+    let candidates = if is_jsx {
+        vec![super::extract::JSX_RENDER_MARKER.to_string()]
+    } else {
+        Vec::new()
+    };
+    UnresolvedRef {
+        id: None,
+        repo_name: repo_name.to_string(),
+        from_node_id: snap.edge.source,
+        reference_name: ref_name,
+        reference_kind: snap.edge.kind,
+        line: snap.edge.line.unwrap_or(1),
+        column: snap.edge.column.unwrap_or(0),
+        candidates,
+        file_path: snap.source_file_path,
+        language: snap.source_language,
+        status: RefStatus::Failed,
+        name_tail: tail,
+    }
+}
+
+fn escape_like_char(c: char, out: &mut String) {
+    if matches!(c, '%' | '_' | '\\') {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+fn build_substring_like_pattern(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() + 4);
+    out.push('%');
+    for c in token.chars() {
+        escape_like_char(c, &mut out);
+    }
+    out.push('%');
+    out
+}
+
+fn build_fuzzy_like_pattern(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() * 2 + 2);
+    out.push('%');
+    for c in token.chars().take(24) {
+        escape_like_char(c, &mut out);
+        out.push('%');
+    }
+    out
 }
 
 fn push_edge_kind_filter(qb: &mut QueryBuilder<Sqlite>, kinds: &[EdgeKind]) {
@@ -1062,11 +1827,11 @@ async fn upsert_nodes_tx(tx: &mut Transaction<'_, Sqlite>, nodes: &[GraphNode]) 
 async fn upsert_node_refs_tx(tx: &mut Transaction<'_, Sqlite>, nodes: &[&GraphNode]) -> Result<()> {
     for chunk in nodes.chunks(NODES_PER_STMT) {
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "INSERT OR REPLACE INTO graph_nodes ( \
+            "INSERT INTO graph_nodes ( \
                id, repo_name, kind, name, qualified_name, file_path, language, \
                start_line, end_line, start_column, end_column, \
                docstring, signature, visibility, \
-               is_exported, is_async, is_static, is_abstract, \
+               is_exported, is_default_export, is_async, is_static, is_abstract, \
                decorators, type_parameters, return_type, updated_at \
              ) ",
         );
@@ -1101,6 +1866,7 @@ async fn upsert_node_refs_tx(tx: &mut Transaction<'_, Sqlite>, nodes: &[&GraphNo
                 .push_bind(&node.signature)
                 .push_bind(&node.visibility)
                 .push_bind(i64::from(node.is_exported))
+                .push_bind(i64::from(node.is_default_export))
                 .push_bind(i64::from(node.is_async))
                 .push_bind(i64::from(node.is_static))
                 .push_bind(i64::from(node.is_abstract))
@@ -1109,6 +1875,31 @@ async fn upsert_node_refs_tx(tx: &mut Transaction<'_, Sqlite>, nodes: &[&GraphNo
                 .push_bind(&node.return_type)
                 .push_bind(node.updated_at);
         });
+        qb.push(
+            " ON CONFLICT(id) DO UPDATE SET \
+               repo_name = excluded.repo_name, \
+               kind = excluded.kind, \
+               name = excluded.name, \
+               qualified_name = excluded.qualified_name, \
+               file_path = excluded.file_path, \
+               language = excluded.language, \
+               start_line = excluded.start_line, \
+               end_line = excluded.end_line, \
+               start_column = excluded.start_column, \
+               end_column = excluded.end_column, \
+               docstring = excluded.docstring, \
+               signature = excluded.signature, \
+               visibility = excluded.visibility, \
+               is_exported = excluded.is_exported, \
+               is_default_export = excluded.is_default_export, \
+               is_async = excluded.is_async, \
+               is_static = excluded.is_static, \
+               is_abstract = excluded.is_abstract, \
+               decorators = excluded.decorators, \
+               type_parameters = excluded.type_parameters, \
+               return_type = excluded.return_type, \
+               updated_at = excluded.updated_at",
+        );
         qb.build()
             .execute(&mut **tx)
             .await
@@ -1170,7 +1961,7 @@ async fn insert_import_refs_tx(
     for chunk in imports.chunks(IMPORTS_PER_STMT) {
         let mut qb = QueryBuilder::<Sqlite>::new(
             "INSERT INTO graph_imports \
-             (repo_name, file_path, source_specifier, imported_name, local_name, is_default, is_namespace, line) ",
+             (repo_name, file_path, source_specifier, imported_name, local_name, is_default, is_namespace, is_reexport, line) ",
         );
         qb.push_values(chunk, |mut b, imp| {
             b.push_bind(&imp.repo_name)
@@ -1180,6 +1971,7 @@ async fn insert_import_refs_tx(
                 .push_bind(&imp.local_name)
                 .push_bind(i64::from(imp.is_default))
                 .push_bind(i64::from(imp.is_namespace))
+                .push_bind(i64::from(imp.is_reexport))
                 .push_bind(imp.line);
         });
         qb.build()
@@ -1242,7 +2034,7 @@ async fn get_cross_file_incoming_edges_tx(
 ) -> Result<Vec<CrossFileIncomingEdge>> {
     let rows = sqlx::query(
         "SELECT e.repo_name, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance, \
-                tgt.name AS target_name, tgt.kind AS target_kind, \
+                tgt.name AS target_name, tgt.qualified_name AS target_qualified_name, tgt.kind AS target_kind, \
                 src.file_path AS source_file_path, src.language AS source_language \
          FROM graph_edges e \
          JOIN graph_nodes tgt ON tgt.id = e.target \
@@ -1265,12 +2057,14 @@ async fn get_cross_file_incoming_edges_tx(
         let target_kind_str: String = row.try_get("target_kind")?;
         let target_kind = NodeKind::from_str(&target_kind_str).map_err(anyhow::Error::msg)?;
         let target_name: String = row.try_get("target_name")?;
+        let target_qualified_name: String = row.try_get("target_qualified_name")?;
         let source_file_path: String = row.try_get("source_file_path")?;
         let source_language: String = row.try_get("source_language")?;
         let edge = row_to_edge(row)?;
         out.push(CrossFileIncomingEdge {
             edge,
             target_name,
+            target_qualified_name,
             target_kind,
             source_file_path,
             source_language,
@@ -1309,6 +2103,10 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Result<GraphNode> {
         signature: row.try_get("signature")?,
         visibility: row.try_get("visibility")?,
         is_exported: row.try_get::<i64, _>("is_exported")? != 0,
+        is_default_export: row
+            .try_get::<i64, _>("is_default_export")
+            .unwrap_or(0)
+            != 0,
         is_async: row.try_get::<i64, _>("is_async")? != 0,
         is_static: row.try_get::<i64, _>("is_static")? != 0,
         is_abstract: row.try_get::<i64, _>("is_abstract")? != 0,
@@ -1379,6 +2177,7 @@ fn row_to_import(row: sqlx::sqlite::SqliteRow) -> Result<GraphImport> {
         local_name: row.try_get("local_name")?,
         is_default: row.try_get::<i64, _>("is_default")? != 0,
         is_namespace: row.try_get::<i64, _>("is_namespace")? != 0,
+        is_reexport: row.try_get::<i64, _>("is_reexport").unwrap_or(0) != 0,
         line: row.try_get("line")?,
     })
 }

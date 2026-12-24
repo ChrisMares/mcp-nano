@@ -34,38 +34,35 @@ const PYTHON_BUILTINS: &[&str] = &[
     "sum",
     "any",
     "all",
-    "append",
-    "extend",
-    "insert",
-    "remove",
-    "pop",
-    "clear",
-    "sort",
-    "copy",
-    "update",
-    "keys",
-    "values",
-    "items",
-    "get",
-    "split",
-    "join",
-    "strip",
-    "replace",
-    "lower",
-    "upper",
-    "startswith",
-    "endswith",
-    "format",
 ];
+
+struct PyFrame<'a> {
+    node: Node<'a>,
+    scope_id: Rc<str>,
+    enclosing_qname: Option<Rc<str>>,
+    in_class: bool,
+}
 
 pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let file_id: Rc<str> = Rc::from(ctx.file_id.as_str());
-    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>)> = vec![(root, file_id, None)];
+    let mut stack: Vec<PyFrame<'_>> = vec![PyFrame {
+        node: root,
+        scope_id: file_id,
+        enclosing_qname: None,
+        in_class: false,
+    }];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 
-    while let Some((node, scope_id, enclosing_class)) = stack.pop() {
+    while let Some(PyFrame {
+        node,
+        scope_id,
+        enclosing_qname,
+        in_class,
+    }) = stack.pop()
+    {
         let mut next_scope = scope_id;
-        let mut next_enclosing = enclosing_class;
+        let mut next_enclosing = enclosing_qname;
+        let mut next_in_class = in_class;
         let mut children_parent: Option<Node<'_>> = Some(node);
 
         match node.kind() {
@@ -94,26 +91,33 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             decorators.push(dec);
                         }
                     } else if matches!(child.kind(), "class_definition" | "function_definition") {
-                        if let Some((body, def_scope, def_enclosing)) = extract_def(
+                        if let Some(frame) = extract_def(
                             ctx,
                             child,
                             &next_scope,
                             next_enclosing.as_deref(),
+                            next_in_class,
                             decorators.clone(),
                         ) {
-                            stack.push((body, def_scope, def_enclosing));
+                            stack.push(frame);
                         }
                     }
                 }
                 continue;
             }
             "class_definition" | "function_definition" => {
-                if let Some((body, def_scope, def_enclosing)) =
-                    extract_def(ctx, node, &next_scope, next_enclosing.as_deref(), Vec::new())
-                {
-                    next_scope = def_scope;
-                    next_enclosing = def_enclosing;
-                    children_parent = Some(body);
+                if let Some(frame) = extract_def(
+                    ctx,
+                    node,
+                    &next_scope,
+                    next_enclosing.as_deref(),
+                    next_in_class,
+                    Vec::new(),
+                ) {
+                    next_scope = frame.scope_id;
+                    next_enclosing = frame.enclosing_qname;
+                    next_in_class = frame.in_class;
+                    children_parent = Some(frame.node);
                 } else {
                     continue;
                 }
@@ -121,8 +125,7 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             "call" => {
                 if let Some(func) = node.child_by_field_name("function") {
                     if let Some(ref_name) = extract_py_callee(ctx, func) {
-                        let tail = ref_name.rsplit('.').next().unwrap_or(&ref_name);
-                        if !PYTHON_BUILTINS.contains(&tail) {
+                        if ref_name.contains('.') || !PYTHON_BUILTINS.contains(&ref_name.as_str()) {
                             ctx.add_ref(
                                 &next_scope,
                                 &ref_name,
@@ -143,7 +146,12 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             let mut cursor = parent.walk();
             child_buf.extend(parent.named_children(&mut cursor));
             for child in child_buf.drain(..).rev() {
-                stack.push((child, Rc::clone(&next_scope), next_enclosing.clone()));
+                stack.push(PyFrame {
+                    node: child,
+                    scope_id: Rc::clone(&next_scope),
+                    enclosing_qname: next_enclosing.clone(),
+                    in_class: next_in_class,
+                });
             }
         }
     }
@@ -153,19 +161,21 @@ fn extract_def<'a>(
     ctx: &mut ExtractContext<'_>,
     node: Node<'a>,
     scope_id: &str,
-    enclosing_class: Option<&str>,
+    enclosing_qname: Option<&str>,
+    in_class: bool,
     decorators: Vec<String>,
-) -> Option<(Node<'a>, Rc<str>, Option<Rc<str>>)> {
+) -> Option<PyFrame<'a>> {
     let name_node = node.child_by_field_name("name")?;
     let name = ctx.text(&name_node);
     if name.is_empty() {
         return None;
     }
 
+    let is_top_level = scope_id == ctx.file_id;
     if node.kind() == "class_definition" {
-        let qname = match enclosing_class {
-            Some(c) => format!("{c}.{name}"),
-            None => name.clone(),
+        let qname = match enclosing_qname {
+            Some(c) if !c.is_empty() => format!("{c}.{name}"),
+            _ => name.clone(),
         };
         let cls_id = ctx.add_node(
             scope_id,
@@ -173,7 +183,7 @@ fn extract_def<'a>(
             &name,
             &qname,
             &node,
-            !name.starts_with('_'),
+            is_top_level && !name.starts_with('_'),
             false,
             false,
             None,
@@ -192,27 +202,88 @@ fn extract_def<'a>(
         if let Some(bases) = node.child_by_field_name("superclasses") {
             let mut bc = bases.walk();
             for base in bases.named_children(&mut bc) {
-                let bname = ctx.text(&base);
-                if !bname.is_empty() && bname != "object" {
-                    ctx.add_ref(
-                        &cls_id,
-                        &bname,
-                        EdgeKind::Extends,
-                        ctx.line_of(&base),
-                        ctx.col_of(&base),
-                        Vec::new(),
-                    );
+                match base.kind() {
+                    "keyword_argument" => {
+                        if let Some(val) = base.child_by_field_name("value") {
+                            let vname = ctx.text(&val);
+                            if !vname.is_empty() && vname != "object" {
+                                ctx.add_ref(
+                                    &cls_id,
+                                    &vname,
+                                    EdgeKind::References,
+                                    ctx.line_of(&val),
+                                    ctx.col_of(&val),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                    "subscript" => {
+                        if let Some(val) = base.child_by_field_name("value") {
+                            let bname = ctx.text(&val);
+                            if !bname.is_empty() && bname != "object" {
+                                ctx.add_ref(
+                                    &cls_id,
+                                    &bname,
+                                    EdgeKind::Extends,
+                                    ctx.line_of(&val),
+                                    ctx.col_of(&val),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        let mut sc = base.walk();
+                        for sub in base.named_children(&mut sc) {
+                            if base.child_by_field_name("value") == Some(sub) {
+                                continue;
+                            }
+                            let tname = ctx.text(&sub);
+                            if !tname.is_empty() && tname != "object" {
+                                ctx.add_ref(
+                                    &cls_id,
+                                    &tname,
+                                    EdgeKind::References,
+                                    ctx.line_of(&sub),
+                                    ctx.col_of(&sub),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        let bname = ctx.text(&base);
+                        if !bname.is_empty() && bname != "object" {
+                            ctx.add_ref(
+                                &cls_id,
+                                &bname,
+                                EdgeKind::Extends,
+                                ctx.line_of(&base),
+                                ctx.col_of(&base),
+                                Vec::new(),
+                            );
+                        }
+                    }
                 }
             }
         }
-        node.child_by_field_name("body")
-            .map(|b| (b, Rc::from(cls_id), Some(Rc::from(name))))
+        node.child_by_field_name("body").map(|b| PyFrame {
+            node: b,
+            scope_id: Rc::from(cls_id),
+            enclosing_qname: Some(Rc::from(qname)),
+            in_class: true,
+        })
     } else {
-        let (kind, qname) = match enclosing_class {
-            Some(c) => (NodeKind::Method, format!("{c}.{name}")),
-            None => (NodeKind::Function, name.clone()),
+        let kind = if in_class {
+            NodeKind::Method
+        } else {
+            NodeKind::Function
         };
-        let is_async = ctx.text(&node).trim_start().starts_with("async ");
+        let qname = match enclosing_qname {
+            Some(c) if !c.is_empty() => format!("{c}.{name}"),
+            _ => name.clone(),
+        };
+        let mut ac = node.walk();
+        let is_async = node.children(&mut ac).any(|c| c.kind() == "async");
         let ret = node
             .child_by_field_name("return_type")
             .map(|r| ctx.text(&r).trim().to_string());
@@ -222,7 +293,7 @@ fn extract_def<'a>(
             &name,
             &qname,
             &node,
-            enclosing_class.is_none() && !name.starts_with('_'),
+            is_top_level && !name.starts_with('_'),
             is_async,
             decorators.iter().any(|d| d == "staticmethod"),
             ret,
@@ -238,8 +309,12 @@ fn extract_def<'a>(
                 Vec::new(),
             );
         }
-        node.child_by_field_name("body")
-            .map(|b| (b, Rc::from(fn_id), enclosing_class.map(Rc::from)))
+        node.child_by_field_name("body").map(|b| PyFrame {
+            node: b,
+            scope_id: Rc::from(fn_id),
+            enclosing_qname: Some(Rc::from(qname)),
+            in_class: false,
+        })
     }
 }
 
