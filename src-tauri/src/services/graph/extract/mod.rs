@@ -1,0 +1,346 @@
+pub mod c_cpp;
+pub mod java_cs;
+pub mod python;
+pub mod rust_lang;
+pub mod ts_js_react;
+
+use std::collections::HashSet;
+
+use sha2::{Digest, Sha256};
+use tree_sitter::{Node, Parser};
+
+use super::ids::{file_node_id, node_id};
+use super::types::{
+    reference_name_tail, EdgeKind, EdgeProvenance, FileExtraction, GraphEdge, GraphFile,
+    GraphImport, GraphNode, NodeKind, RefStatus, UnresolvedRef,
+};
+use crate::services::ingestion::code_chunker::Language;
+
+pub const JSX_RENDER_MARKER: &str = "jsx-render";
+
+pub fn language_label(lang: Language, file_path: &str) -> &'static str {
+    match lang {
+        Language::C => "c",
+        Language::Cpp => "cpp",
+        Language::CSharp => "csharp",
+        Language::Java => "java",
+        Language::JavaScript => {
+            if file_path.ends_with(".jsx") {
+                "jsx"
+            } else {
+                "javascript"
+            }
+        }
+        Language::TypeScript => "typescript",
+        Language::TypeScriptTsx => {
+            if file_path.ends_with(".jsx") {
+                "jsx"
+            } else {
+                "tsx"
+            }
+        }
+        Language::Rust => "rust",
+        Language::Python => "python",
+        Language::Sql => "sql",
+    }
+}
+
+pub fn extract_file(
+    repo_name: &str,
+    file_path: &str,
+    lang: Language,
+    source: &str,
+) -> FileExtraction {
+    if lang == Language::Sql || source.is_empty() {
+        return FileExtraction::default();
+    }
+
+    let mut parser = Parser::new();
+    if parser.set_language(&lang.tree_sitter_language()).is_err() {
+        return FileExtraction::default();
+    }
+
+    let bytes = source.as_bytes();
+    let Some(tree) = parser.parse(bytes, None) else {
+        return FileExtraction::default();
+    };
+
+    let lang_str = language_label(lang, file_path);
+    let mut ctx = ExtractContext::new(repo_name, file_path, lang_str, bytes);
+    let root = tree.root_node();
+
+    match lang {
+        Language::JavaScript | Language::TypeScript | Language::TypeScriptTsx => {
+            ts_js_react::extract(&mut ctx, root, matches!(lang, Language::TypeScriptTsx));
+        }
+        Language::Rust => rust_lang::extract(&mut ctx, root),
+        Language::Python => python::extract(&mut ctx, root),
+        Language::Java => java_cs::extract_java(&mut ctx, root),
+        Language::CSharp => java_cs::extract_csharp(&mut ctx, root),
+        Language::C | Language::Cpp => c_cpp::extract(&mut ctx, root),
+        Language::Sql => {}
+    }
+
+    ctx.finish()
+}
+
+pub struct ExtractContext<'a> {
+    pub repo_name: String,
+    pub file_path: String,
+    pub language: String,
+    pub source: &'a [u8],
+    pub file_id: String,
+    pub now_ms: i64,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub imports: Vec<GraphImport>,
+    pub unresolved_refs: Vec<UnresolvedRef>,
+    seen_nodes: HashSet<String>,
+    seen_refs: HashSet<(String, String, EdgeKind, i64)>,
+}
+
+impl<'a> ExtractContext<'a> {
+    pub fn new(repo_name: &str, file_path: &str, language: &str, source: &'a [u8]) -> Self {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let fid = file_node_id(repo_name, file_path);
+        let file_name = file_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(file_path)
+            .to_string();
+        let line_count = source.iter().filter(|&&b| b == b'\n').count() as i64 + 1;
+
+        let file_node = GraphNode {
+            id: fid.clone(),
+            repo_name: repo_name.to_string(),
+            kind: NodeKind::File,
+            name: file_name,
+            qualified_name: file_path.to_string(),
+            file_path: file_path.to_string(),
+            language: language.to_string(),
+            start_line: 1,
+            end_line: line_count,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: now_ms,
+        };
+
+        let mut seen_nodes = HashSet::new();
+        seen_nodes.insert(fid.clone());
+
+        Self {
+            repo_name: repo_name.to_string(),
+            file_path: file_path.to_string(),
+            language: language.to_string(),
+            source,
+            file_id: fid,
+            now_ms,
+            nodes: vec![file_node],
+            edges: Vec::new(),
+            imports: Vec::new(),
+            unresolved_refs: Vec::new(),
+            seen_nodes,
+            seen_refs: HashSet::new(),
+        }
+    }
+
+    pub fn text(&self, node: &Node<'_>) -> String {
+        node.utf8_text(self.source).unwrap_or("").to_string()
+    }
+
+    pub fn line_of(&self, node: &Node<'_>) -> i64 {
+        node.start_position().row as i64 + 1
+    }
+
+    pub fn end_line_of(&self, node: &Node<'_>) -> i64 {
+        node.end_position().row as i64 + 1
+    }
+
+    pub fn col_of(&self, node: &Node<'_>) -> i64 {
+        node.start_position().column as i64
+    }
+
+    pub fn end_col_of(&self, node: &Node<'_>) -> i64 {
+        node.end_position().column as i64
+    }
+
+    pub fn signature_of(&self, node: &Node<'_>) -> Option<String> {
+        let raw = self.text(node);
+        let first_line = raw.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
+            return None;
+        }
+        let capped: String = first_line.chars().take(200).collect();
+        Some(capped)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_node(
+        &mut self,
+        parent_id: &str,
+        kind: NodeKind,
+        name: &str,
+        qualified_name: &str,
+        ts_node: &Node<'_>,
+        is_exported: bool,
+        is_async: bool,
+        is_static: bool,
+        return_type: Option<String>,
+        decorators: Vec<String>,
+    ) -> String {
+        let start_line = self.line_of(ts_node);
+        let id = node_id(&self.repo_name, &self.file_path, kind, name, start_line);
+        if self.seen_nodes.insert(id.clone()) {
+            self.nodes.push(GraphNode {
+                id: id.clone(),
+                repo_name: self.repo_name.clone(),
+                kind,
+                name: name.to_string(),
+                qualified_name: qualified_name.to_string(),
+                file_path: self.file_path.clone(),
+                language: self.language.clone(),
+                start_line,
+                end_line: self.end_line_of(ts_node),
+                start_column: self.col_of(ts_node),
+                end_column: self.end_col_of(ts_node),
+                docstring: None,
+                signature: self.signature_of(ts_node),
+                visibility: None,
+                is_exported,
+                is_async,
+                is_static,
+                is_abstract: false,
+                decorators,
+                type_parameters: Vec::new(),
+                return_type,
+                updated_at: self.now_ms,
+            });
+            self.add_contains(parent_id, &id);
+        }
+        id
+    }
+
+    pub fn add_contains(&mut self, parent_id: &str, child_id: &str) {
+        self.edges.push(GraphEdge {
+            repo_name: self.repo_name.clone(),
+            source: parent_id.to_string(),
+            target: child_id.to_string(),
+            kind: EdgeKind::Contains,
+            metadata: None,
+            line: None,
+            column: None,
+            provenance: Some(EdgeProvenance::TreeSitter),
+        });
+    }
+
+    pub fn add_import(
+        &mut self,
+        source_specifier: &str,
+        imported_name: &str,
+        local_name: &str,
+        is_default: bool,
+        is_namespace: bool,
+        line: i64,
+    ) {
+        let spec = source_specifier.trim();
+        if spec.is_empty() {
+            return;
+        }
+        self.imports.push(GraphImport {
+            repo_name: self.repo_name.clone(),
+            file_path: self.file_path.clone(),
+            source_specifier: spec.to_string(),
+            imported_name: imported_name.trim().to_string(),
+            local_name: local_name.trim().to_string(),
+            is_default,
+            is_namespace,
+            line,
+        });
+        let file_id = self.file_id.clone();
+        self.add_ref(&file_id, spec, EdgeKind::Imports, line, 0, Vec::new());
+    }
+
+    pub fn add_ref(
+        &mut self,
+        from_node_id: &str,
+        reference_name: &str,
+        reference_kind: EdgeKind,
+        line: i64,
+        column: i64,
+        candidates: Vec<String>,
+    ) {
+        let name = reference_name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let key = (from_node_id.to_string(), name.to_string(), reference_kind, line);
+        if !self.seen_refs.insert(key) {
+            return;
+        }
+        self.unresolved_refs.push(UnresolvedRef {
+            id: None,
+            repo_name: self.repo_name.clone(),
+            from_node_id: from_node_id.to_string(),
+            reference_name: name.to_string(),
+            reference_kind,
+            line,
+            column,
+            candidates,
+            file_path: self.file_path.clone(),
+            language: self.language.clone(),
+            status: RefStatus::Pending,
+            name_tail: reference_name_tail(name).to_string(),
+        });
+    }
+
+    pub fn finish(self) -> FileExtraction {
+        let mut hasher = Sha256::new();
+        hasher.update(self.source);
+        let digest = hasher.finalize();
+        let mut hash_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hash_hex, "{b:02x}");
+        }
+
+        let file = GraphFile {
+            repo_name: self.repo_name,
+            path: self.file_path,
+            content_hash: hash_hex,
+            language: self.language,
+            size: self.source.len() as i64,
+            modified_at: self.now_ms,
+            indexed_at: self.now_ms,
+            node_count: self.nodes.len() as i64,
+            errors: Vec::new(),
+        };
+
+        FileExtraction {
+            file: Some(file),
+            nodes: self.nodes,
+            edges: self.edges,
+            imports: self.imports,
+            unresolved_refs: self.unresolved_refs,
+        }
+    }
+}
+
+pub fn strip_quotes(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>'))
+        .to_string()
+}
+
+pub fn is_pascal_case(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}

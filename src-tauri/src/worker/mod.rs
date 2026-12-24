@@ -377,7 +377,8 @@ async fn finish_failed_job(
         return;
     };
     let qdrant = qdrant_from_app(app);
-    match crate::services::job_cleanup::cleanup_failed_job(qdrant.as_ref(), task_name, params).await
+    match crate::services::job_cleanup::cleanup_failed_job(qdrant.as_ref(), pool, task_name, params)
+        .await
     {
         Ok(()) => info!("worker: removed partial output of failed job {job_id}"),
         Err(e) => error!("failed-job cleanup failed for {job_id}: {e:#}"),

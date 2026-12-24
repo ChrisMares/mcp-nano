@@ -648,8 +648,10 @@ async fn gojs_api_crawl_and_embed_e2e() {
         urls.len()
     );
 
+    let db_dir = tempfile::tempdir().expect("db tempdir");
+    let pool = mcp_nano_lib::controllers::debug::open_sqlite_pool(db_dir.path()).await;
     let qdrant_service = QdrantService::new(qdrant_client.clone());
-    let ingest = IngestionService::new(embedders.clone(), qdrant_service, &models_dir())
+    let ingest = IngestionService::new(embedders.clone(), qdrant_service, pool, &models_dir())
         .expect("build ingestion service");
 
     let group = format!("gojs-api-itest-{}", std::process::id());

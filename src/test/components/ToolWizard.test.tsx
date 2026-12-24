@@ -8,74 +8,80 @@ describe('ToolWizard', () => {
   const baseProps = {
     repoOptions: ['repo-1'],
     groupOptions: ['group-1'],
-    websiteOptions: [] as string[],
+    websiteOptions: ['docs.example.com'],
     onSave: vi.fn(),
     saving: false,
-    saveLabel: 'Add Tool',
+    saveLabel: 'Create Tool',
     onCancel: vi.fn(),
   }
 
-  it('starts on step 1 (data selection)', () => {
-    renderWithProviders(<ToolWizard {...baseProps} />)
-    expect(screen.getByText('Select Data for Your Tool')).toBeInTheDocument()
-  })
-
-  it('shows back to tool list link', () => {
-    renderWithProviders(<ToolWizard {...baseProps} />)
-    expect(screen.getByText(/Back to tool list/)).toBeInTheDocument()
-  })
-
-  it('shows delete button when onDelete provided', () => {
-    renderWithProviders(<ToolWizard {...baseProps} onDelete={vi.fn()} editMode />)
-    expect(screen.getByText('Delete Tool')).toBeInTheDocument()
-  })
-
-  it('does not show delete button by default', () => {
-    renderWithProviders(<ToolWizard {...baseProps} editMode />)
-    expect(screen.queryByText('Delete Tool')).not.toBeInTheDocument()
-  })
-
-  it('navigates from step 1 to step 2', async () => {
+  it('walks through selecting code and docs, validates tool name, and saves', async () => {
     const user = userEvent.setup()
-    renderWithProviders(<ToolWizard {...baseProps} />)
+    const onSave = vi.fn()
+    renderWithProviders(<ToolWizard {...baseProps} onSave={onSave} />)
+
+    const next = screen.getByRole('button', { name: 'Next' })
+    expect(next).toBeDisabled()
+
     await user.click(screen.getByText('repo-1'))
-    await user.click(screen.getByText('Next'))
-    expect(screen.getByText('Tool Name & Description')).toBeInTheDocument()
+    await user.click(screen.getByText('group-1'))
+    await user.click(screen.getByText('docs.example.com'))
+    expect(next).toBeEnabled()
+
+    await user.click(next)
+
+    const nameInput = screen.getByPlaceholderText('e.g. search_backend_code')
+    const saveBtn = screen.getByRole('button', { name: 'Create Tool' })
+    expect(saveBtn).toBeDisabled()
+
+    await user.type(nameInput, 'bad-name')
+    expect(saveBtn).toBeDisabled()
+
+    await user.clear(nameInput)
+    await user.type(nameInput, 'search all')
+    expect(nameInput).toHaveValue('searchall')
+    expect(saveBtn).toBeEnabled()
+
+    await user.click(saveBtn)
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'searchall',
+        selectedRepos: new Set(['repo-1']),
+        selectedGroups: new Set(['group-1']),
+        selectedWebsites: new Set(['docs.example.com']),
+      }),
+    )
   })
 
-  it('navigates back from step 2 to step 1', async () => {
-    const user = userEvent.setup()
-    renderWithProviders(<ToolWizard {...baseProps} />)
-    await user.click(screen.getByText('repo-1'))
-    await user.click(screen.getByText('Next'))
-    await user.click(screen.getByText('Back'))
-    expect(screen.getByText('Select Data for Your Tool')).toBeInTheDocument()
-  })
-
-  it('calls onCancel when back-to-list is clicked', async () => {
+  it('pre-populates existing data in edit mode and supports delete and cancel', async () => {
     const user = userEvent.setup()
     const onCancel = vi.fn()
-    renderWithProviders(<ToolWizard {...baseProps} onCancel={onCancel} />)
-    await user.click(screen.getByText(/Back to tool list/))
-    expect(onCancel).toHaveBeenCalledOnce()
-  })
-
-  it('pre-populates form when initialData is provided', async () => {
-    const user = userEvent.setup()
+    const onDelete = vi.fn()
     renderWithProviders(
       <ToolWizard
         {...baseProps}
-        initialData={{ name: 'my-tool', description: 'my desc', selectedRepos: new Set(['repo-1']), selectedGroups: new Set(), selectedWebsites: new Set(), maxChunkLimit: 5 }}
-      />
+        editMode
+        saveLabel="Save Changes"
+        onCancel={onCancel}
+        onDelete={onDelete}
+        initialData={{
+          name: 'existing_tool',
+          description: 'desc',
+          selectedRepos: new Set(['repo-1']),
+          selectedGroups: new Set(),
+          selectedWebsites: new Set(),
+          maxChunkLimit: 5,
+        }}
+      />,
     )
-    await user.click(screen.getByText('Next'))
-    expect(screen.getByDisplayValue('my-tool')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('my desc')).toBeInTheDocument()
-  })
 
-  it('shows step indicator with correct labels', () => {
-    renderWithProviders(<ToolWizard {...baseProps} />)
-    expect(screen.getByText('Select Data')).toBeInTheDocument()
-    expect(screen.getByText('Tool Details')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('existing_tool')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled()
+
+    await user.click(screen.getByRole('button', { name: 'Delete Tool' }))
+    expect(onDelete).toHaveBeenCalledOnce()
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(onCancel).toHaveBeenCalledOnce()
   })
 })

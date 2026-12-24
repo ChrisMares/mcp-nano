@@ -1,12 +1,13 @@
 //! Plain-text rendering of RAG results for MCP tool output.
 
+use std::collections::HashMap;
+
 use crate::models::response::RagResponse;
 use crate::models::RagResult;
+use crate::services::graph::NodeDegreeSummary;
 use crate::services::rag::{distinct_calls, metadata_strings};
 
-/// Payload keys printed on their own lines (or as the body) rather than
-/// inside the metadata JSON.
-const SEPARATE_KEYS: [&str; 7] = [
+const SEPARATE_KEYS: [&str; 10] = [
     "content",
     "code",
     "path",
@@ -14,20 +15,27 @@ const SEPARATE_KEYS: [&str; 7] = [
     "qualified_symbol",
     "calls",
     "members",
+    "node_id",
+    "start_line",
+    "end_line",
 ];
 
-/// Format a RAG response for MCP tool output: one block per hit with a short
-/// header, the remaining metadata as compact JSON, and the chunk text verbatim
-/// so the client does not have to unescape it from JSON.
-///
-/// `ranked` is false for symbol lookups without query text; their results
-/// (and `related` definitions, which are never ranked) are labelled
-/// "file order" instead of showing a meaningless zero score.
+#[cfg(test)]
 pub fn format_rag_response(
     result: &RagResponse,
     query: &str,
     limit: usize,
     ranked: bool,
+) -> String {
+    format_rag_response_with_graph(result, query, limit, ranked, &HashMap::new())
+}
+
+pub fn format_rag_response_with_graph(
+    result: &RagResponse,
+    query: &str,
+    limit: usize,
+    ranked: bool,
+    graph_summaries: &HashMap<String, NodeDegreeSummary>,
 ) -> String {
     let total = result.total_count;
     let mut notes = String::new();
@@ -46,28 +54,47 @@ pub fn format_rag_response(
     };
 
     let limited = &result.results[..result.results.len().min(limit)];
+    let has_node_ids = limited
+        .iter()
+        .chain(result.related.iter())
+        .any(|r| r.metadata.get("node_id").and_then(|v| v.as_str()).is_some());
+
     let mut text = format!(
         "Found {total} results for '{display_query}'\n{notes}\n{}",
-        format_results(limited, ranked)
+        format_results(limited, ranked, graph_summaries)
     );
     if !result.related.is_empty() {
         text.push_str(&format!(
             "\n\n===\nRelated definitions (functions called by the results above):\n\n{}",
-            format_results(&result.related, false)
+            format_results(&result.related, false, graph_summaries)
         ));
+    }
+    if has_node_ids {
+        text.push_str(
+            "\n\nTip: Pass any Node ID above to `code_graph_traverse` (direction: \"callers\" | \"callees\" | \"both\" | \"impact\" | \"imports\" | \"importers\" | \"members\" | \"type_hierarchy\") or `code_graph_path` to trace chains.",
+        );
     }
     text
 }
 
-fn format_results(items: &[RagResult], ranked: bool) -> String {
+fn format_results(
+    items: &[RagResult],
+    ranked: bool,
+    graph_summaries: &HashMap<String, NodeDegreeSummary>,
+) -> String {
     let mut formatted = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        formatted.push(format_result(idx + 1, item, ranked));
+        formatted.push(format_result(idx + 1, item, ranked, graph_summaries));
     }
     formatted.join("\n---\n\n")
 }
 
-fn format_result(number: usize, item: &RagResult, ranked: bool) -> String {
+fn format_result(
+    number: usize,
+    item: &RagResult,
+    ranked: bool,
+    graph_summaries: &HashMap<String, NodeDegreeSummary>,
+) -> String {
     let source = source_label(&item.metadata);
     let label = if source.is_empty() {
         String::new()
@@ -101,7 +128,12 @@ fn format_result(number: usize, item: &RagResult, ranked: bool) -> String {
         serde_json::Value::Object(metadata)
     );
     if let Some(path) = item.metadata.get("path").and_then(|v| v.as_str()) {
-        out.push_str(&format!("\nFile: {path}"));
+        let start_line = item.metadata.get("start_line").and_then(|v| v.as_i64());
+        let end_line = item.metadata.get("end_line").and_then(|v| v.as_i64());
+        match (start_line, end_line) {
+            (Some(s), Some(e)) => out.push_str(&format!("\nFile: {path} (lines {s}-{e})")),
+            _ => out.push_str(&format!("\nFile: {path}")),
+        }
     }
     let symbol = item
         .metadata
@@ -110,6 +142,15 @@ fn format_result(number: usize, item: &RagResult, ranked: bool) -> String {
         .and_then(|v| v.as_str());
     if let Some(symbol) = symbol {
         out.push_str(&format!("\nSymbol: {symbol}"));
+    }
+    if let Some(node_id) = item.metadata.get("node_id").and_then(|v| v.as_str()) {
+        out.push_str(&format!("\nNode ID: {node_id}"));
+        if let Some(summary) = graph_summaries.get(node_id) {
+            out.push_str(&format!(
+                "\nGraph: {} callers | {} callees | {} importers",
+                summary.callers, summary.callees, summary.importers
+            ));
+        }
     }
     let members = metadata_strings(item, "members");
     if !members.is_empty() {
@@ -265,5 +306,38 @@ mod tests {
         let r = response_with(serde_json::json!({"file_name": "a.md"}), "legacy text");
         let text = format_rag_response(&r, "q", 5, true);
         assert!(text.contains("Content:\nlegacy text"));
+        assert!(!text.contains("Node ID:"));
+        assert!(!text.contains("code_graph_traverse"));
+    }
+
+    #[test]
+    fn prints_node_id_lines_graph_summary_and_tip() {
+        let r = response_with(
+            serde_json::json!({
+                "path": "src/hooks/useAuth.ts",
+                "symbol": "useAuth",
+                "node_id": "function:abcd1234",
+                "start_line": 12,
+                "end_line": 45,
+                "code": "export function useAuth() {}"
+            }),
+            "",
+        );
+        let mut summaries = HashMap::new();
+        summaries.insert(
+            "function:abcd1234".to_string(),
+            NodeDegreeSummary {
+                callers: 6,
+                callees: 2,
+                importers: 3,
+                imports: 1,
+            },
+        );
+        let text = format_rag_response_with_graph(&r, "auth", 5, true, &summaries);
+        assert!(text.contains("File: src/hooks/useAuth.ts (lines 12-45)"));
+        assert!(text.contains("Node ID: function:abcd1234"));
+        assert!(text.contains("Graph: 6 callers | 2 callees | 3 importers"));
+        assert!(text.contains("code_graph_traverse"));
+        assert!(!text.contains(r#""node_id""#));
     }
 }

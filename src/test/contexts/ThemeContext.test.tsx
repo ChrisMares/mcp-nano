@@ -19,47 +19,25 @@ describe('ThemeContext', () => {
     document.documentElement.classList.remove('dark')
   })
 
-  it('defaults to light theme', async () => {
-    render(
+  it('toggles theme, persists to localStorage, and restores saved preference', async () => {
+    const user = userEvent.setup()
+    const { unmount } = render(
       <ThemeProvider>
         <ThemeConsumer />
-      </ThemeProvider>
+      </ThemeProvider>,
     )
-    // Wait for useEffect to initialize
     await act(() => Promise.resolve())
     expect(screen.getByTestId('theme').textContent).toBe('light')
-  })
 
-  it('toggles to dark theme', async () => {
-    const user = userEvent.setup()
-    render(
-      <ThemeProvider>
-        <ThemeConsumer />
-      </ThemeProvider>
-    )
-    await act(() => Promise.resolve())
-    await user.click(screen.getByText('Toggle'))
+    await user.click(screen.getByRole('button', { name: 'Toggle' }))
     expect(screen.getByTestId('theme').textContent).toBe('dark')
-  })
-
-  it('persists theme to localStorage', async () => {
-    const user = userEvent.setup()
-    render(
-      <ThemeProvider>
-        <ThemeConsumer />
-      </ThemeProvider>
-    )
-    await act(() => Promise.resolve())
-    await user.click(screen.getByText('Toggle'))
     expect(localStorage.getItem('theme')).toBe('dark')
-  })
+    unmount()
 
-  it('reads saved theme from localStorage', async () => {
-    localStorage.setItem('theme', 'dark')
     render(
       <ThemeProvider>
         <ThemeConsumer />
-      </ThemeProvider>
+      </ThemeProvider>,
     )
     await act(() => Promise.resolve())
     expect(screen.getByTestId('theme').textContent).toBe('dark')
@@ -68,7 +46,7 @@ describe('ThemeContext', () => {
   it('throws when useTheme is used outside provider', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     expect(() => render(<ThemeConsumer />)).toThrow(
-      'useTheme must be used within a ThemeProvider'
+      'useTheme must be used within a ThemeProvider',
     )
     spy.mockRestore()
   })
