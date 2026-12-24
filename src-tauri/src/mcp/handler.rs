@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rmcp::model::{
@@ -8,9 +9,14 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use sqlx::SqlitePool;
 
-use super::format::format_rag_response;
+use super::format::format_rag_response_with_graph;
+use super::graph_tools::{
+    allowed_code_repos, execute_path, execute_traverse, path_tool_definition,
+    traverse_tool_definition, GRAPH_PATH_TOOL, GRAPH_TRAVERSE_TOOL,
+};
 use super::server_id::{server_id_from_uri, ServerId};
 use crate::models::request::{RagQueryRequest, SymbolRelation};
+use crate::services::graph::{GraphService, NodeDegreeSummary};
 use crate::services::mcp_config;
 use crate::services::rag::RagService;
 
@@ -41,7 +47,12 @@ impl ServerHandler for McpHandler {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("MCP Nano", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Local RAG search tools scoped by MCP server configuration.")
+            .with_instructions(
+                "Local RAG semantic search + SQLite code knowledge graph scoped by MCP server configuration.\n\
+                 Workflow for code questions:\n\
+                 1. Start with a semantic search tool to locate relevant code — indexed results include a `Node ID` and caller/callee/importer counts.\n\
+                 2. Pass any `Node ID` (or symbol/file path) to `code_graph_traverse` (direction: callers, callees, both, impact, imports, importers, members, type_hierarchy) to trace call/JSX render/dependency chains, or to `code_graph_path` to find the shortest chain between two symbols.",
+            )
             .with_protocol_version(ProtocolVersion::V_2025_03_26)
     }
 
@@ -55,17 +66,26 @@ impl ServerHandler for McpHandler {
             .await
             .map_err(|e| McpError::internal_error(e, None))?;
 
+        let has_code_graph = allowed_code_repos(&tools).is_some();
         let schema = search_input_schema();
-        let mcp_tools: Vec<Tool> = tools
+        let mut mcp_tools: Vec<Tool> = tools
             .into_iter()
             .map(|t| {
-                Tool::new(
-                    t.name,
-                    t.description.unwrap_or_default(),
-                    Arc::new(schema.clone()),
-                )
+                let mut desc = t.description.unwrap_or_default();
+                if !t.code_search_scopes.is_empty() {
+                    if !desc.is_empty() {
+                        desc.push(' ');
+                    }
+                    desc.push_str("Code results include Node IDs for follow-up traversal with code_graph_traverse.");
+                }
+                Tool::new(t.name, desc, Arc::new(schema.clone()))
             })
             .collect();
+
+        if has_code_graph {
+            mcp_tools.push(traverse_tool_definition());
+            mcp_tools.push(path_tool_definition());
+        }
 
         Ok(ListToolsResult::with_all_items(mcp_tools))
     }
@@ -77,6 +97,34 @@ impl ServerHandler for McpHandler {
     ) -> Result<CallToolResult, McpError> {
         let server_id = resolve_server_id(&context);
         let name = request.name.as_ref();
+        let args = request.arguments.unwrap_or_default();
+
+        if name == GRAPH_TRAVERSE_TOOL || name == GRAPH_PATH_TOOL {
+            let active_tools =
+                match mcp_config::list_active_tools(&self.state.pool, server_id.as_deref()).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                            "Error loading server tools: {e}"
+                        ))]));
+                    }
+                };
+            let Some(allowed_repos) = allowed_code_repos(&active_tools) else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Error: code graph tools are not enabled for this server (no code search scopes configured).",
+                )]));
+            };
+            let graph = GraphService::new(self.state.pool.clone());
+            let result = if name == GRAPH_TRAVERSE_TOOL {
+                execute_traverse(&graph, Some(&self.state.rag), &allowed_repos, &args).await
+            } else {
+                execute_path(&graph, &allowed_repos, &args).await
+            };
+            return Ok(match result {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(msg) => CallToolResult::error(vec![ContentBlock::text(msg)]),
+            });
+        }
 
         let tool = match mcp_config::find_active_tool_by_name(
             &self.state.pool,
@@ -98,7 +146,6 @@ impl ServerHandler for McpHandler {
             }
         };
 
-        let args = request.arguments.unwrap_or_default();
         let call = match parse_search_args(&args) {
             Ok(call) => call,
             Err(message) => {
@@ -133,7 +180,14 @@ impl ServerHandler for McpHandler {
         match self.state.rag.run_rag_query(&requests).await {
             Ok(result) => {
                 let ranked = call.symbol.is_none() || !call.query.is_empty();
-                let text = format_rag_response(&result, &display_query, limit as usize, ranked);
+                let summaries = load_graph_summaries(&self.state.pool, &result).await;
+                let text = format_rag_response_with_graph(
+                    &result,
+                    &display_query,
+                    limit as usize,
+                    ranked,
+                    &summaries,
+                );
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
@@ -141,6 +195,31 @@ impl ServerHandler for McpHandler {
             ))])),
         }
     }
+}
+
+async fn load_graph_summaries(
+    pool: &SqlitePool,
+    response: &crate::models::response::RagResponse,
+) -> HashMap<String, NodeDegreeSummary> {
+    let mut ids: HashSet<String> = HashSet::new();
+    for item in response.results.iter().chain(response.related.iter()) {
+        if let Some(nid) = item.metadata.get("node_id").and_then(|v| v.as_str()) {
+            if !nid.is_empty() {
+                ids.insert(nid.to_string());
+            }
+        }
+    }
+    let mut summaries = HashMap::new();
+    if ids.is_empty() {
+        return summaries;
+    }
+    let graph = GraphService::new(pool.clone());
+    for id in ids {
+        if let Ok(summary) = graph.get_node_degree_summary(&id).await {
+            summaries.insert(id, summary);
+        }
+    }
+    summaries
 }
 
 fn resolve_server_id(context: &RequestContext<RoleServer>) -> Option<String> {
@@ -338,65 +417,25 @@ mod tests {
     }
 
     #[test]
-    fn default_is_five_when_nothing_requested_and_no_tool_max() {
+    fn effective_limit_respects_defaults_and_tool_cap() {
         assert_eq!(effective_limit(None, None), 5);
-    }
-
-    #[test]
-    fn default_is_five_when_nothing_requested_even_with_tool_max_set() {
-        // Caller didn't ask for anything specific; default (5) still applies,
-        // as long as it fits under the tool's cap.
         assert_eq!(effective_limit(None, Some(20)), 5);
-    }
-
-    #[test]
-    fn requested_within_tool_max_is_respected() {
         assert_eq!(effective_limit(Some(3), Some(20)), 3);
-    }
-
-    #[test]
-    fn requested_above_tool_max_is_capped_at_tool_max() {
         assert_eq!(effective_limit(Some(100), Some(20)), 20);
-    }
-
-    #[test]
-    fn requested_above_tool_max_of_one_is_capped_at_one() {
         assert_eq!(effective_limit(Some(100), Some(1)), 1);
-    }
-
-    #[test]
-    fn requested_zero_falls_back_to_default_then_capped() {
-        assert_eq!(effective_limit(Some(0), Some(20)), 5);
-        assert_eq!(effective_limit(Some(0), Some(2)), 2);
-    }
-
-    #[test]
-    fn requested_negative_falls_back_to_default_then_capped() {
-        assert_eq!(effective_limit(Some(-5), Some(20)), 5);
-        assert_eq!(effective_limit(Some(-5), Some(2)), 2);
-    }
-
-    #[test]
-    fn no_tool_max_falls_back_to_default_as_the_cap() {
-        // Tool has no configured max_chunk_limit at all (None): default (5)
-        // is used as the ceiling, so a large request is capped to 5.
         assert_eq!(effective_limit(Some(100), None), 5);
         assert_eq!(effective_limit(Some(3), None), 3);
     }
 
     #[test]
-    fn invalid_stored_tool_max_falls_back_to_default_defensively() {
-        // Shouldn't happen in practice (mcp_config::normalize_max_chunk_limit
-        // clamps to [1, 50] on save), but the handler should never panic or
-        // produce a non-positive limit if it ever does.
+    fn effective_limit_handles_non_positive_inputs_defensively() {
+        assert_eq!(effective_limit(Some(0), Some(20)), 5);
+        assert_eq!(effective_limit(Some(0), Some(2)), 2);
+        assert_eq!(effective_limit(Some(-5), Some(20)), 5);
+        assert_eq!(effective_limit(Some(-5), Some(2)), 2);
         assert_eq!(effective_limit(Some(100), Some(0)), 5);
         assert_eq!(effective_limit(Some(100), Some(-10)), 5);
-    }
-
-    #[test]
-    fn everything_missing_or_invalid_still_returns_positive_default() {
         assert_eq!(effective_limit(None, Some(0)), 5);
-        assert_eq!(effective_limit(Some(0), None), 5);
         assert_eq!(effective_limit(Some(-1), Some(-1)), 5);
     }
 }

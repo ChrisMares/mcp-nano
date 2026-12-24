@@ -147,11 +147,12 @@ pub const PREFETCH_OVERFETCH: u64 = 4;
 const COLLECTIONS: [&str; 2] = ["codebase", "general"];
 
 /// Payload indexes. `is_tenant` marks primary partition keys for filtered HNSW.
-const PAYLOAD_INDEXES: [(&str, &str, FieldType, bool); 16] = [
+const PAYLOAD_INDEXES: [(&str, &str, FieldType, bool); 17] = [
     ("codebase", "repo_name", FieldType::Keyword, true),
     ("codebase", "path", FieldType::Keyword, false),
     ("codebase", "symbol", FieldType::Keyword, false),
     ("codebase", "qualified_symbol", FieldType::Keyword, false),
+    ("codebase", "node_id", FieldType::Keyword, false),
     ("codebase", "calls", FieldType::Keyword, false),
     ("codebase", "class_name", FieldType::Keyword, false),
     ("codebase", "interface_name", FieldType::Keyword, false),

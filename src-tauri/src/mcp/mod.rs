@@ -4,6 +4,7 @@
 //! `/mcp` route. Clients pass `?server_id=<server_name>` to scope dynamic tools.
 
 mod format;
+mod graph_tools;
 mod handler;
 mod server_id;
 

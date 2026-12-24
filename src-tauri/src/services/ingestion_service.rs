@@ -20,6 +20,7 @@ use crate::models::request::EmbeddingOptions;
 use crate::services::embedder_state::EmbedderState;
 use crate::services::embedders::{EncodeDocuments, GpuInferenceError};
 use crate::services::file_filters::{self, IngestFilter};
+use crate::services::graph::{self, FileExtraction, GraphService, STANDALONE_REPO};
 use crate::services::ingestion;
 use crate::services::ingestion::{
     CODE_CHUNK_OVERLAP, CODE_CHUNK_SIZE, DOC_CHUNK_OVERLAP, DOC_CHUNK_SIZE,
@@ -202,12 +203,9 @@ pub fn zip_file_progress_bounds(idx: usize, total_files: usize) -> (i32, i32) {
 pub struct IngestionService {
     embedders: Arc<EmbedderState>,
     qdrant: QdrantService,
+    graph: GraphService,
     splitter: Arc<TextSplitter<Tokenizer>>,
-    /// Second splitter used by `split_oversized_code_chunks`.
     code_splitter: Arc<TextSplitter<Tokenizer>>,
-    /// Markdown-aware splitter used for `md`/`mdx` documents (CommonMark
-    /// structure: headings, paragraphs, code blocks). Same size/overlap
-    /// config as the plain text splitter.
     markdown_splitter: Arc<MarkdownSplitter<Tokenizer>>,
 }
 
@@ -248,11 +246,9 @@ impl IngestionService {
     pub fn new(
         embedders: Arc<EmbedderState>,
         qdrant: QdrantService,
+        pool: sqlx::SqlitePool,
         models_dir: &Path,
     ) -> Result<Self> {
-        // Each splitter owns its own `Tokenizer` instance loaded from the
-        // same file. The markdown splitter shares the doc size and overlap so
-        // chunk budgets stay consistent.
         let tokenizer = models_dir.join("arctic-embed-xs/tokenizer.json");
         let splitter = TextSplitter::new(chunk_config(
             &tokenizer,
@@ -276,6 +272,7 @@ impl IngestionService {
         Ok(Self {
             embedders,
             qdrant,
+            graph: GraphService::new(pool),
             splitter: Arc::new(splitter),
             code_splitter: Arc::new(code_splitter),
             markdown_splitter: Arc::new(markdown_splitter),
@@ -357,6 +354,12 @@ impl IngestionService {
                 .delete_items(&collection, None, Some(filter))
                 .await
                 .with_context(|| format!("deleting prior {prior_kind} vectors for zip"))?;
+            if is_codebase {
+                self.graph
+                    .delete_repo(value)
+                    .await
+                    .with_context(|| format!("deleting prior code graph for {value}"))?;
+            }
         }
 
         let filter = IngestFilter::new(
@@ -395,18 +398,12 @@ impl IngestionService {
         let concurrency = ZIP_FILE_CONCURRENCY.min(total_files);
         let processed = AtomicUsize::new(0);
         let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        // Per-file progress bands overlap when files run concurrently. Clamp
-        // the percentage to a monotonic high-water mark so the bar never moves
-        // backwards, but still forward every update so the current stage
-        // message is always shown.
+        let extractions: std::sync::Mutex<Vec<FileExtraction>> = std::sync::Mutex::new(Vec::new());
         let max_pct = AtomicI32::new(19);
         let file_progress: ProgressCallback = {
             let outer = progress.clone();
             Arc::new(move |pct, msg| -> crate::worker::progress::ProgressFuture {
                 let high = max_pct.fetch_max(pct, Ordering::SeqCst);
-                // Never let the bar regress, but always deliver the message:
-                // the frontend clamps the percentage itself, so suppressing
-                // the event here would only hide the current stage.
                 outer(pct.max(high), msg)
             })
         };
@@ -420,6 +417,7 @@ impl IngestionService {
                 let file_progress = file_progress.clone();
                 let processed = &processed;
                 let errors = &errors;
+                let extractions = &extractions;
                 let collection = &collection;
                 let embedding_options = &embedding_options;
                 let extract_dir = &extract_dir;
@@ -427,8 +425,6 @@ impl IngestionService {
                 let cancel = file_cancel.clone();
                 let strip_root = strip_root.as_deref();
                 async move {
-                    // A cancelled zip stops before the next file starts; the
-                    // worker deletes the partially written data afterwards.
                     if cancel.is_cancelled() {
                         return Ok(());
                     }
@@ -480,7 +476,12 @@ impl IngestionService {
                     .await;
                     let file_ms = file_t0.elapsed().as_millis();
                     match result {
-                        Ok(n) => {
+                        Ok((n, maybe_ext)) => {
+                            if let Some(ext) = maybe_ext {
+                                if let Ok(mut guard) = extractions.lock() {
+                                    guard.push(ext);
+                                }
+                            }
                             let total = processed.fetch_add(n, Ordering::SeqCst) + n;
                             if file_ms >= 2_000 {
                                 info!(
@@ -544,6 +545,30 @@ impl IngestionService {
 
         let processed = processed.load(Ordering::SeqCst);
         let errors = errors.into_inner().unwrap_or_default();
+        let collected_extractions = extractions.into_inner().unwrap_or_default();
+
+        if is_codebase && !collected_extractions.is_empty() {
+            if let Some(repo) = repo_name_for_dispatch.filter(|s| !s.is_empty()) {
+                let file_count = collected_extractions.len();
+                progress(99, Some("Resolving code graph...".to_string())).await;
+                match self
+                    .graph
+                    .index_repo_extractions_with_cancel(repo, collected_extractions, &cancel)
+                    .await
+                {
+                    Ok(summary) => info!(
+                        "process_zip_upload: graph indexed repo={repo} files={file_count} resolved={} failed={}",
+                        summary.resolved,
+                        summary.failed
+                    ),
+                    Err(e) if crate::worker::cancel::is_job_cancelled(&e) => {
+                        return Err(e);
+                    }
+                    Err(e) => error!("process_zip_upload: graph index failed for {repo}: {e:#}"),
+                }
+            }
+        }
+
         crate::write_ingest_breadcrumb(
             "zip_complete",
             &format!("processed_chunks={processed} errors={}", errors.len()),
@@ -603,7 +628,7 @@ impl IngestionService {
             repo_name: None,
             options: &options,
         };
-        let n = catch_async_panic(
+        let (n, _) = catch_async_panic(
             &format!("document {}", p.path),
             self.ingest_file(target, &ProgressBand::upload(&progress, &cancel)),
         )
@@ -640,6 +665,21 @@ impl IngestionService {
             .await
             .context("deleting prior code file vectors")?;
 
+        let graph_repo = p
+            .repo_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(STANDALONE_REPO);
+        let clean_name = strip_job_prefix(file_name_or(Path::new(&p.path), "unknown"));
+        let resolved_graph_path = if p.collection == "codebase" {
+            self.graph
+                .resolve_existing_file_path(graph_repo, &clean_name)
+                .await
+                .unwrap_or(clean_name)
+        } else {
+            clean_name
+        };
+
         let options = EmbeddingOptions {
             collection: Some(p.collection.clone()),
             repo_name: p.repo_name.clone(),
@@ -650,16 +690,29 @@ impl IngestionService {
         };
         let target = FileTarget {
             path: Path::new(&p.path),
-            repo_path: None,
+            repo_path: Some(&resolved_graph_path),
             collection: &p.collection,
             repo_name: p.repo_name.as_deref(),
             options: &options,
         };
-        let n = catch_async_panic(
+        let (n, maybe_ext) = catch_async_panic(
             &format!("code file {}", p.path),
             self.ingest_file(target, &ProgressBand::upload(&progress, &cancel)),
         )
         .await?;
+        if p.collection == "codebase" {
+            if let Some(ext) = maybe_ext {
+                if let Err(e) = self
+                    .graph
+                    .index_single_file_extraction(graph_repo, &resolved_graph_path, &ext)
+                    .await
+                {
+                    error!(
+                        "process_code_file_upload: graph index failed for {graph_repo}/{resolved_graph_path}: {e:#}"
+                    );
+                }
+            }
+        }
         finish_upload(
             &p.path,
             n,
@@ -790,7 +843,11 @@ impl IngestionService {
     /// upserted. Dispatches code files (by extension) through the language-
     /// specific chunkers; everything else goes through `document_loaders`
     /// then the text-splitter.
-    async fn ingest_file(&self, target: FileTarget<'_>, band: &ProgressBand<'_>) -> Result<usize> {
+    async fn ingest_file(
+        &self,
+        target: FileTarget<'_>,
+        band: &ProgressBand<'_>,
+    ) -> Result<(usize, Option<FileExtraction>)> {
         let FileTarget {
             path,
             repo_path,
@@ -805,7 +862,7 @@ impl IngestionService {
             ..
         } = *band;
         if file_filters::is_junk(path) {
-            return Ok(0);
+            return Ok((0, None));
         }
         ensure_not_cancelled(cancel)?;
         let file_name = strip_job_prefix(file_name_or(path, "unknown"));
@@ -816,31 +873,78 @@ impl IngestionService {
             .unwrap_or("txt")
             .to_lowercase();
 
-        // Load + chunk are CPU-bound and can take minutes on large PDFs.
-        // Report distinct stages so the UI is not frozen on one percentage.
         let load_pct = (range_start.saturating_sub(5)).max(5).min(range_start);
         let chunk_pct = load_pct.saturating_add(2).min(range_start);
         progress(load_pct, Some(format!("Extracting text from {display}"))).await;
 
         let path_buf = path.to_path_buf();
         let path_display = path.display().to_string();
-        // Match Python ZIP routing: general uploads treat every file as a
-        // document; only codebase uploads use language-specific chunkers.
         let is_code = collection == "codebase" && ingestion::code_chunker::is_code_file(path);
+        let mut file_extraction: Option<FileExtraction> = None;
         let chunks: Vec<ingestion::DocumentChunk> = if is_code {
             progress(chunk_pct, Some(format!("Chunking code in {display}"))).await;
             let repo = repo_name.unwrap_or("");
+            let graph_repo = if repo.trim().is_empty() {
+                STANDALONE_REPO
+            } else {
+                repo
+            };
+            let graph_path = repo_path.unwrap_or(&file_name);
             let name_override = Some(file_name.clone());
             let t0 = std::time::Instant::now();
-            let code_chunks = catch_sync_panic(&format!("code chunker {path_display}"), || {
-                ingestion::code_chunker::chunk_file_to_documents(
-                    &path_buf,
-                    repo,
-                    name_override.as_deref(),
-                    &self.code_splitter,
-                    CODE_CHUNK_SIZE,
-                )
-            })?;
+            let (mut code_chunks, maybe_ext) =
+                catch_sync_panic(&format!("code chunker {path_display}"), || {
+                    let docs = ingestion::code_chunker::chunk_file_to_documents(
+                        &path_buf,
+                        repo,
+                        name_override.as_deref(),
+                        &self.code_splitter,
+                        CODE_CHUNK_SIZE,
+                    );
+                    let ext = ingestion::code_chunker::read_file_text(&path_buf)
+                        .ok()
+                        .and_then(|src| {
+                            let lang = ingestion::code_chunker::language_for_file(
+                                &path_buf,
+                                Some(&src),
+                            )?;
+                            let e = graph::extract_file(graph_repo, graph_path, lang, &src);
+                            if e.nodes.is_empty() {
+                                None
+                            } else {
+                                Some(e)
+                            }
+                        });
+                    (docs, ext)
+                })?;
+            if let Some(ref ext) = maybe_ext {
+                for chunk in &mut code_chunks {
+                    let sym = chunk.metadata.get("symbol").and_then(|v| v.as_str());
+                    let qsym = chunk
+                        .metadata
+                        .get("qualified_symbol")
+                        .and_then(|v| v.as_str());
+                    let ctype = chunk
+                        .metadata
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(node) = graph::match_chunk_node(ext, sym, qsym, ctype) {
+                        chunk.metadata.insert(
+                            "node_id".into(),
+                            serde_json::Value::String(node.id.clone()),
+                        );
+                        chunk.metadata.insert(
+                            "start_line".into(),
+                            serde_json::Value::from(node.start_line),
+                        );
+                        chunk
+                            .metadata
+                            .insert("end_line".into(), serde_json::Value::from(node.end_line));
+                    }
+                }
+            }
+            file_extraction = maybe_ext;
             let chunk_ms = t0.elapsed().as_millis();
             debug!(
                 "ingest: chunked code {} -> {} chunk(s) elapsed_ms={chunk_ms}",
@@ -939,7 +1043,7 @@ impl IngestionService {
 
         if chunks.is_empty() {
             debug!("ingest: no chunks for {path_display}");
-            return Ok(0);
+            return Ok((0, file_extraction));
         }
 
         progress(
@@ -958,9 +1062,11 @@ impl IngestionService {
             options,
             file_filters::data_file_stats(path),
         );
-        self.embed_and_upsert_documents(&chunks, collection, extra_meta, band)
+        let count = self
+            .embed_and_upsert_documents(&chunks, collection, extra_meta, band)
             .await
-            .with_context(|| format!("embed/upsert failed for {path_display}"))
+            .with_context(|| format!("embed/upsert failed for {path_display}"))?;
+        Ok((count, file_extraction))
     }
 
     /// Embed a list of prebuilt `DocumentChunk`s into Qdrant, merging

@@ -8,6 +8,7 @@ use crate::models::response::{
 };
 use crate::models::{RepoItem, WebsiteItem};
 use crate::qdrant::QdrantState;
+use crate::services::graph::{GraphService, STANDALONE_REPO};
 use crate::services::qdrant_service::QdrantService;
 use tracing::error;
 
@@ -134,6 +135,10 @@ pub async fn delete_repo(app: AppHandle, repo_name: String) -> Result<DeleteResp
     delete_vectors(&app, "codebase", filter, "delete repo vectors").await?;
 
     let pool = pool(&app)?;
+    GraphService::new(pool.clone())
+        .delete_repo(&repo_name)
+        .await
+        .map_err(|e| format!("deleting repo graph: {e:#}"))?;
     sqlx::query("DELETE FROM file_metadata WHERE repo_name = ? AND status = 'completed'")
         .bind(&repo_name)
         .execute(&pool)
@@ -186,6 +191,23 @@ pub async fn delete_document(
             "delete document vectors",
         )
         .await?;
+
+        if collection == "codebase" {
+            let graph = GraphService::new(pool.clone());
+            let repo = row
+                .repo_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(STANDALONE_REPO);
+            let resolved_path = graph
+                .resolve_existing_file_path(repo, file_name)
+                .await
+                .unwrap_or_else(|_| file_name.to_string());
+            graph
+                .delete_file(repo, &resolved_path)
+                .await
+                .map_err(|e| format!("deleting file graph: {e:#}"))?;
+        }
     }
 
     sqlx::query("DELETE FROM file_metadata WHERE storage_object_id = ?")
@@ -235,6 +257,12 @@ pub async fn clear_user_collection(
     delete_vectors(&app, &collection_name, filter, "clear collection vectors").await?;
 
     let pool = pool(&app)?;
+    if collection_name == "codebase" {
+        GraphService::new(pool.clone())
+            .clear_all()
+            .await
+            .map_err(|e| format!("clearing code graph: {e:#}"))?;
+    }
     sqlx::query("DELETE FROM file_metadata WHERE collection = ?")
         .bind(&collection_name)
         .execute(&pool)

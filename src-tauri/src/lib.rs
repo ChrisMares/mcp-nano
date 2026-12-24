@@ -503,8 +503,12 @@ pub fn run() {
                     Err(e) => error!("MCP endpoint failed to start: {e}"),
                 }
 
-                let ingestion = match IngestionService::new(embedders, qdrant_service, &models_dir)
-                {
+                let ingestion = match IngestionService::new(
+                    embedders,
+                    qdrant_service,
+                    pool.clone(),
+                    &models_dir,
+                ) {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
                         error!("Worker not started: IngestionService init failed: {e:#}");

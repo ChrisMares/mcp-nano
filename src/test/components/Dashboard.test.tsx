@@ -68,12 +68,10 @@ describe('Dashboard', () => {
       expect(screen.queryByText('Loading stats...')).not.toBeInTheDocument()
     })
 
-    const cardValue = (label: string) =>
-      screen.getByText(label).closest('a')?.querySelector('span.text-2xl')?.textContent
-    expect(cardValue('Repositories')).toBe('2')
-    expect(cardValue('Documents')).toBe('3')
-    expect(cardValue('MCP Servers')).toBe('1')
-    expect(cardValue('MCP Tools')).toBe('2')
+    expect(screen.getByRole('link', { name: /Repositories/ })).toHaveTextContent('2')
+    expect(screen.getByRole('link', { name: /Documents/ })).toHaveTextContent('3')
+    expect(screen.getByRole('link', { name: /MCP Servers/ })).toHaveTextContent('1')
+    expect(screen.getByRole('link', { name: /MCP Tools/ })).toHaveTextContent('2')
 
     expect(screen.queryByText('Embed data first')).not.toBeInTheDocument()
     expect(screen.queryByText('Loading stats...')).not.toBeInTheDocument()

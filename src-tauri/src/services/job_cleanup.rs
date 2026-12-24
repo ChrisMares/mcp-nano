@@ -25,21 +25,20 @@ use qdrant_client::qdrant::{Condition, Filter};
 use sqlx::SqlitePool;
 use tracing::{info, warn};
 
+use super::graph::{GraphService, STANDALONE_REPO};
 use super::ingestion_service::{
-    metadata_user_id, repo_name_from_zip_filename, strip_zip_ext, upload_conditions, UploadScope,
+    metadata_user_id, repo_name_from_zip_filename, strip_job_prefix, strip_zip_ext,
+    upload_conditions, UploadScope,
 };
 use super::qdrant_service::QdrantService;
 
-/// Delete everything a cancelled job produced, including its
-/// `file_metadata` row. Best-effort: a failure to remove one artifact is
-/// logged by the caller and does not stop the rest.
 pub async fn cleanup_cancelled_job(
     qdrant: Option<&QdrantService>,
     pool: &SqlitePool,
     task_name: &str,
     params: &serde_json::Value,
 ) -> Result<()> {
-    cleanup_failed_job(qdrant, task_name, params).await?;
+    cleanup_failed_job(qdrant, pool, task_name, params).await?;
 
     if let Some(storage_object_id) = params.get("storage_object_id").and_then(|v| v.as_str()) {
         sqlx::query("DELETE FROM file_metadata WHERE storage_object_id = ?")
@@ -52,19 +51,19 @@ pub async fn cleanup_cancelled_job(
     Ok(())
 }
 
-/// Delete the vectors and uploaded files of a failed job so a partial index
-/// is not left searchable. The `file_metadata` row is kept (the worker marks
-/// it `failed` with the error message).
 pub async fn cleanup_failed_job(
     qdrant: Option<&QdrantService>,
+    pool: &SqlitePool,
     task_name: &str,
     params: &serde_json::Value,
 ) -> Result<()> {
     match task_name {
-        "process_zip" => cleanup_zip(qdrant, params).await?,
-        "process_documents_upload" => cleanup_single_file(qdrant, params, "general", true).await?,
+        "process_zip" => cleanup_zip(qdrant, pool, params).await?,
+        "process_documents_upload" => {
+            cleanup_single_file(qdrant, pool, params, "general", true).await?
+        }
         "process_code_file_upload" => {
-            cleanup_single_file(qdrant, params, "codebase", false).await?
+            cleanup_single_file(qdrant, pool, params, "codebase", false).await?
         }
         "process_website_scrape" => cleanup_website(qdrant, params).await?,
         other => warn!("cleanup: no cleanup rule for task {other}"),
@@ -83,7 +82,11 @@ async fn delete_by(qdrant: Option<&QdrantService>, collection: &str, filter: Fil
         .with_context(|| format!("deleting job vectors from {collection}"))
 }
 
-async fn cleanup_zip(qdrant: Option<&QdrantService>, params: &serde_json::Value) -> Result<()> {
+async fn cleanup_zip(
+    qdrant: Option<&QdrantService>,
+    pool: &SqlitePool,
+    params: &serde_json::Value,
+) -> Result<()> {
     let collection = params
         .pointer("/embedding_options/collection")
         .and_then(|v| v.as_str())
@@ -97,14 +100,15 @@ async fn cleanup_zip(qdrant: Option<&QdrantService>, params: &serde_json::Value)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
 
-    // Mirrors process_zip_upload: codebase is keyed by repo_name (defaulted
-    // from zip_filename when omitted), general by the original zip filename.
+    let resolved_repo = repo_name
+        .map(str::to_string)
+        .or_else(|| zip_filename.map(repo_name_from_zip_filename))
+        .filter(|name| !name.is_empty());
+
     let condition = if collection == "codebase" {
-        repo_name
-            .map(str::to_string)
-            .or_else(|| zip_filename.map(repo_name_from_zip_filename))
-            .filter(|name| !name.is_empty())
-            .map(|name| Condition::matches("repo_name", name))
+        resolved_repo
+            .as_ref()
+            .map(|name| Condition::matches("repo_name", name.clone()))
             .or_else(|| {
                 zip_filename.map(|name| Condition::matches("zip_filename", name.to_string()))
             })
@@ -115,6 +119,11 @@ async fn cleanup_zip(qdrant: Option<&QdrantService>, params: &serde_json::Value)
     };
     if let Some(condition) = condition {
         delete_by(qdrant, collection, Filter::must([condition])).await?;
+    }
+    if collection == "codebase" {
+        if let Some(repo) = resolved_repo.as_deref() {
+            GraphService::new(pool.clone()).delete_repo(repo).await?;
+        }
     }
 
     if let Some(zip_path) = params.get("zip_path").and_then(|v| v.as_str()) {
@@ -148,6 +157,7 @@ fn file_conditions(params: &serde_json::Value, is_document: bool) -> Vec<Conditi
 
 async fn cleanup_single_file(
     qdrant: Option<&QdrantService>,
+    pool: &SqlitePool,
     params: &serde_json::Value,
     default_collection: &str,
     is_document: bool,
@@ -162,6 +172,26 @@ async fn cleanup_single_file(
         Filter::must(file_conditions(params, is_document)),
     )
     .await?;
+    if !is_document && collection == "codebase" {
+        if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
+            let base = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            let clean_name = strip_job_prefix(base);
+            let repo = params
+                .get("repo_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(STANDALONE_REPO);
+            let graph = GraphService::new(pool.clone());
+            let resolved_path = graph
+                .resolve_existing_file_path(repo, &clean_name)
+                .await
+                .unwrap_or(clean_name);
+            graph.delete_file(repo, &resolved_path).await?;
+        }
+    }
     if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
         warn_unless_missing(path, std::fs::remove_file(path));
     }
@@ -279,10 +309,25 @@ mod tests {
     #[tokio::test]
     async fn failed_cleanup_removes_upload_but_keeps_metadata_row() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("abc_main.rs");
+        let path = dir
+            .path()
+            .join("2bc57ac7-1234-5678-9abc-def012345678_main.rs");
         std::fs::write(&path, b"fn main() {}").unwrap();
 
         let pool = open_sqlite_pool(dir.path()).await;
+        let graph = GraphService::new(pool.clone());
+        let ext = crate::services::graph::extract_file(
+            STANDALONE_REPO,
+            "main.rs",
+            crate::services::ingestion::code_chunker::Language::Rust,
+            "fn main() {}",
+        );
+        graph
+            .index_single_file_extraction(STANDALONE_REPO, "main.rs", &ext)
+            .await
+            .unwrap();
+        assert!(graph.get_repo_stats(STANDALONE_REPO).await.unwrap().nodes > 0);
+
         sqlx::query(
             "INSERT INTO file_metadata (storage_object_id, full_path, status, created_at) \
              VALUES ('job-2', 'main.rs', 'failed', '2026-01-01T00:00:00Z')",
@@ -295,11 +340,16 @@ mod tests {
             "path": path.to_string_lossy(),
             "storage_object_id": "job-2",
         });
-        cleanup_failed_job(None, "process_code_file_upload", &params)
+        cleanup_failed_job(None, &pool, "process_code_file_upload", &params)
             .await
             .unwrap();
 
         assert!(!path.exists(), "upload should be removed");
+        assert_eq!(
+            graph.get_repo_stats(STANDALONE_REPO).await.unwrap().nodes,
+            0,
+            "failed code file cleanup should remove graph rows"
+        );
         let remaining: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM file_metadata WHERE storage_object_id = 'job-2'",
         )
@@ -310,7 +360,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_zip_removes_archive_and_extract_dir() {
+    async fn cleanup_zip_removes_archive_extract_dir_and_code_graph() {
         let dir = tempfile::tempdir().unwrap();
         let zip_path = dir.path().join("abc_repo.zip");
         std::fs::write(&zip_path, b"PK").unwrap();
@@ -319,6 +369,16 @@ mod tests {
         std::fs::write(extract_dir.join("file.rs"), b"fn main() {}").unwrap();
 
         let pool = open_sqlite_pool(dir.path()).await;
+        let graph = GraphService::new(pool.clone());
+        let ext = crate::services::graph::extract_file(
+            "repo",
+            "src/file.rs",
+            crate::services::ingestion::code_chunker::Language::Rust,
+            "fn main() {}",
+        );
+        graph.index_repo_extractions("repo", &[ext]).await.unwrap();
+        assert!(graph.get_repo_stats("repo").await.unwrap().nodes > 0);
+
         let params = serde_json::json!({
             "zip_path": zip_path.to_string_lossy(),
             "zip_filename": "repo.zip",
@@ -334,5 +394,10 @@ mod tests {
 
         assert!(!zip_path.exists(), "archive should be removed");
         assert!(!extract_dir.exists(), "extraction dir should be removed");
+        assert_eq!(
+            graph.get_repo_stats("repo").await.unwrap().nodes,
+            0,
+            "cancelled zip cleanup should remove repo graph rows"
+        );
     }
 }

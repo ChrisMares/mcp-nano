@@ -138,8 +138,11 @@ async fn mcp_http_list_tools_via_streamable_http() {
     let client = ().serve(transport).await.expect("mcp client connect");
 
     let tools = client.list_all_tools().await.expect("list tools");
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name.as_ref(), "http_search");
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        vec!["http_search", "code_graph_traverse", "code_graph_path"]
+    );
 
     let _ = client.cancel().await;
     ct.cancel();

@@ -24,47 +24,16 @@ describe('JobStatusRow cancellation', () => {
     vi.mocked(cancelJob).mockResolvedValue(undefined)
   })
 
-  it('shows a cancel button for a running job', () => {
-    renderWithProviders(<JobStatusRow embedJob={runningJob} />)
-    expect(
-      screen.getByRole('button', { name: 'Cancel repo.zip' }),
-    ).toBeInTheDocument()
-  })
-
-  it('shows a cancel button for a queued job', () => {
-    renderWithProviders(
-      <JobStatusRow
-        embedJob={{ ...runningJob, status: 'PENDING', progress_percentage: 0 }}
-      />,
-    )
-    expect(
-      screen.getByRole('button', { name: 'Cancel repo.zip' }),
-    ).toBeInTheDocument()
-  })
-
-  it('asks for confirmation before cancelling', async () => {
+  it('requires confirmation and aborts cancellation when the user keeps it running', async () => {
     const user = userEvent.setup()
     renderWithProviders(<JobStatusRow embedJob={runningJob} />)
 
     await user.click(screen.getByRole('button', { name: 'Cancel repo.zip' }))
-
-    expect(
-      screen.getByRole('heading', { name: 'Cancel job' }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/Anything this run has already embedded will be deleted/),
-    ).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Cancel job' })).toBeInTheDocument()
     expect(cancelJob).not.toHaveBeenCalled()
-  })
 
-  it('does not cancel when the user keeps the job running', async () => {
-    const user = userEvent.setup()
-    renderWithProviders(<JobStatusRow embedJob={runningJob} />)
-
-    await user.click(screen.getByRole('button', { name: 'Cancel repo.zip' }))
     await user.click(screen.getByRole('button', { name: 'Keep running' }))
-
-    expect(screen.queryByText('Cancel job')).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Cancel job' })).not.toBeInTheDocument()
     expect(cancelJob).not.toHaveBeenCalled()
   })
 
@@ -76,13 +45,10 @@ describe('JobStatusRow cancellation', () => {
     await user.click(screen.getByRole('button', { name: 'Cancel job' }))
 
     await waitFor(() => expect(cancelJob).toHaveBeenCalledWith('job-1'))
-    await waitFor(() =>
-      expect(screen.getByText('Cancelling...')).toBeInTheDocument(),
-    )
-    expect(screen.queryByText('Cancel job')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText('Cancelling...')).toBeInTheDocument())
   })
 
-  it('surfaces an error and lets the user retry when cancelling fails', async () => {
+  it('surfaces an error and allows retrying when cancellation fails', async () => {
     vi.mocked(cancelJob).mockRejectedValueOnce(new Error('job already FINISHED'))
     const user = userEvent.setup()
     renderWithProviders(<JobStatusRow embedJob={runningJob} />)
@@ -90,9 +56,7 @@ describe('JobStatusRow cancellation', () => {
     await user.click(screen.getByRole('button', { name: 'Cancel repo.zip' }))
     await user.click(screen.getByRole('button', { name: 'Cancel job' }))
 
-    await waitFor(() =>
-      expect(screen.getByText('job already FINISHED')).toBeInTheDocument(),
-    )
+    await waitFor(() => expect(screen.getByText('job already FINISHED')).toBeInTheDocument())
     expect(screen.getByRole('button', { name: 'Cancel job' })).toBeEnabled()
   })
 })

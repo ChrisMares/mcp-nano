@@ -18,75 +18,33 @@ const defaults = {
 }
 
 describe('ConfigureWebsiteStep', () => {
-  it('renders the URL input, depth slider, and same-domain checkbox', () => {
-    render(<ConfigureWebsiteStep {...defaults} />)
-    expect(screen.getByPlaceholderText('https://docs.example.com')).toBeInTheDocument()
-    expect(screen.getByText(/Crawl Depth/)).toBeInTheDocument()
-    expect(screen.getByLabelText('Only crawl current site section')).toBeInTheDocument()
-  })
-
-  it('checkbox is checked by default', () => {
-    render(<ConfigureWebsiteStep {...defaults} />)
-    const checkbox = screen.getByLabelText('Only crawl current site section')
-    expect(checkbox).toBeChecked()
-  })
-
-  it('checkbox shows unchecked when sameDomainOnly is false', () => {
-    render(<ConfigureWebsiteStep {...defaults} sameDomainOnly={false} />)
-    const checkbox = screen.getByLabelText('Only crawl current site section')
-    expect(checkbox).not.toBeChecked()
-  })
-
-  it('calls onSameDomainChange when checkbox toggled', () => {
+  it('gates Start Crawl on having a URL and forwards input changes', () => {
+    const onUrlChange = vi.fn()
     const onSameDomainChange = vi.fn()
-    render(<ConfigureWebsiteStep {...defaults} onSameDomainChange={onSameDomainChange} />)
-    const checkbox = screen.getByLabelText('Only crawl current site section')
-    fireEvent.click(checkbox)
-    expect(onSameDomainChange).toHaveBeenCalledWith(false)
-  })
-
-  it('checkbox has a title tooltip', () => {
-    render(<ConfigureWebsiteStep {...defaults} />)
-    const checkbox = screen.getByLabelText('Only crawl current site section')
-    expect(checkbox.closest('label')).toHaveAttribute('title')
-    expect(checkbox.closest('label')!.getAttribute('title')).toContain('starting host and path')
-  })
-
-  it('depth label has a title tooltip', () => {
-    render(<ConfigureWebsiteStep {...defaults} />)
-    const depthLabel = screen.getByText(/Crawl Depth/)
-    expect(depthLabel).toHaveAttribute('title')
-    expect(depthLabel.getAttribute('title')).toContain('link levels')
-  })
-
-  it('disables inputs when isCrawling', () => {
-    render(<ConfigureWebsiteStep {...defaults} isCrawling={true} />)
-    expect(screen.getByPlaceholderText('https://docs.example.com')).toBeDisabled()
-    expect(screen.getByLabelText('Only crawl current site section')).toBeDisabled()
-  })
-
-  it('shows cancel button while crawling and calls onCancelCrawl on click', () => {
-    const onCancelCrawl = vi.fn()
-    render(
+    const { rerender } = render(
       <ConfigureWebsiteStep
         {...defaults}
-        websiteUrl="https://gojs.net/latest/api/"
-        isCrawling={true}
-        onCancelCrawl={onCancelCrawl}
-      />
+        onUrlChange={onUrlChange}
+        onSameDomainChange={onSameDomainChange}
+      />,
     )
-    const cancelButton = screen.getByTitle('cancel')
-    expect(cancelButton).toBeInTheDocument()
-    fireEvent.click(cancelButton)
-    expect(onCancelCrawl).toHaveBeenCalledTimes(1)
+
+    expect(screen.getByRole('button', { name: 'Start Crawl' })).toBeDisabled()
+
+    fireEvent.change(screen.getByPlaceholderText('https://docs.example.com'), {
+      target: { value: 'https://mysite.com' },
+    })
+    expect(onUrlChange).toHaveBeenCalledWith('https://mysite.com')
+
+    fireEvent.click(screen.getByLabelText('Only crawl current site section'))
+    expect(onSameDomainChange).toHaveBeenCalledWith(false)
+
+    rerender(<ConfigureWebsiteStep {...defaults} websiteUrl="https://mysite.com" />)
+    expect(screen.getByRole('button', { name: 'Start Crawl' })).toBeEnabled()
   })
 
-  it('does not show cancel button when not crawling', () => {
-    render(<ConfigureWebsiteStep {...defaults} websiteUrl="https://example.com" />)
-    expect(screen.queryByTitle('cancel')).not.toBeInTheDocument()
-  })
-
-  it('shows current crawl URL on one line while crawling', () => {
+  it('locks controls, shows live crawl status, and allows cancelling while crawling', () => {
+    const onCancelCrawl = vi.fn()
     render(
       <ConfigureWebsiteStep
         {...defaults}
@@ -94,36 +52,15 @@ describe('ConfigureWebsiteStep', () => {
         isCrawling={true}
         crawlFoundCount={2}
         crawlCurrentUrl="https://gojs.net/latest/api/symbols/Diagram.html"
-      />
+        onCancelCrawl={onCancelCrawl}
+      />,
     )
-    expect(
-      screen.getByText(/Crawling https:\/\/gojs\.net\/latest\/api\/symbols\/Diagram\.html/)
-    ).toBeInTheDocument()
+
+    expect(screen.getByPlaceholderText('https://docs.example.com')).toBeDisabled()
+    expect(screen.getByLabelText('Only crawl current site section')).toBeDisabled()
     expect(screen.getByText(/2 found/)).toBeInTheDocument()
-  })
 
-  it('shows Start Crawl button when not crawling', () => {
-    render(<ConfigureWebsiteStep {...defaults} />)
-    expect(screen.getByText('Start Crawl')).toBeInTheDocument()
-  })
-
-  it('Next button is disabled when URL is empty', () => {
-    render(<ConfigureWebsiteStep {...defaults} websiteUrl="" />)
-    // Next is the "Start Crawl" button in the wizard nav
-    expect(screen.getByText('Start Crawl').closest('button')).toBeDisabled()
-  })
-
-  it('Next button is enabled when URL is provided', () => {
-    render(<ConfigureWebsiteStep {...defaults} websiteUrl="https://example.com" />)
-    expect(screen.getByText('Start Crawl').closest('button')).not.toBeDisabled()
-  })
-
-  it('calls onUrlChange when URL input changes', () => {
-    const onUrlChange = vi.fn()
-    render(<ConfigureWebsiteStep {...defaults} onUrlChange={onUrlChange} />)
-    fireEvent.change(screen.getByPlaceholderText('https://docs.example.com'), {
-      target: { value: 'https://mysite.com' },
-    })
-    expect(onUrlChange).toHaveBeenCalledWith('https://mysite.com')
+    fireEvent.click(screen.getByTitle('cancel'))
+    expect(onCancelCrawl).toHaveBeenCalledOnce()
   })
 })

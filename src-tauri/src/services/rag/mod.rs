@@ -4,12 +4,12 @@
 
 mod symbols;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
-use qdrant_client::qdrant::Filter;
+use qdrant_client::qdrant::{Condition, Filter};
 use tracing::{debug, info};
 
 pub use symbols::{distinct_calls, metadata_strings};
@@ -72,6 +72,40 @@ impl RagService {
         Self { embedders, qdrant }
     }
 
+    pub async fn fetch_chunks_by_node_ids(
+        &self,
+        node_ids: &[String],
+        max_chunks: usize,
+    ) -> Result<HashMap<String, Vec<RagResult>>> {
+        let mut out: HashMap<String, Vec<RagResult>> = HashMap::new();
+        if node_ids.is_empty() || max_chunks == 0 {
+            return Ok(out);
+        }
+        let conditions: Vec<Condition> = node_ids
+            .iter()
+            .map(|id| Condition::matches("node_id", id.clone()))
+            .collect();
+        let filter = Filter::should(conditions);
+        let raw = self
+            .qdrant
+            .scroll_items(CODE_COLLECTION, filter, max_chunks)
+            .await
+            .context("scrolling code chunks by node_id")?;
+        let mut results = vec_db_to_rag_results(&raw);
+        results.sort_by_key(|r| {
+            r.metadata
+                .get("chunk_index")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        });
+        for item in results {
+            if let Some(nid) = item.metadata.get("node_id").and_then(|v| v.as_str()) {
+                out.entry(nid.to_string()).or_default().push(item);
+            }
+        }
+        Ok(out)
+    }
+
     /// Run one or more RAG requests and merge their results.
     ///
     /// A request with a `symbol` performs a symbol lookup (definition,
@@ -94,10 +128,15 @@ impl RagService {
         let mut related: Vec<RagResult> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut combined_query = String::new();
+        let mut seen_queries: HashSet<String> = HashSet::new();
+        let mut dense_cache: HashMap<String, Vec<f32>> = HashMap::new();
         let mut last_show_documents = true;
+        let mut merged_limit: usize = 0;
+        let mut any_ranked = false;
 
         for req in requests {
             let limit = normalize_limit(req.limit) as usize;
+            merged_limit = merged_limit.max(limit);
             last_show_documents = req.show_documents.unwrap_or(true);
             let query = req.query.trim();
             let symbol = req.symbol.as_deref().map(str::trim).unwrap_or("");
@@ -119,29 +158,35 @@ impl RagService {
             };
 
             if !symbol.is_empty() {
+                if !query.is_empty() {
+                    any_ranked = true;
+                }
                 let relation = req.relation.unwrap_or_default();
                 let lookup = self
                     .symbol_lookup(symbol, relation, query, scope, limit)
                     .await?;
                 all_results.extend(lookup.results);
                 notes.extend(lookup.note);
-                append_query(&mut combined_query, symbol);
+                append_query(&mut combined_query, &mut seen_queries, symbol);
                 continue;
             }
 
             if query.is_empty() {
                 return Err(anyhow!("a query or a symbol is required"));
             }
+            any_ranked = true;
             let results = self
-                .semantic_search(&req.collection, query, scope.clone(), limit)
+                .semantic_search(&req.collection, query, scope.clone(), limit, &mut dense_cache)
                 .await?;
             if req.expand.unwrap_or(false) && req.collection == CODE_COLLECTION {
                 let expanded = self.expand_callees(&results, scope).await?;
                 related.extend(expanded);
             }
             all_results.extend(results);
-            append_query(&mut combined_query, query);
+            append_query(&mut combined_query, &mut seen_queries, query);
         }
+
+        let mut all_results = merge_rag_results(all_results, any_ranked, merged_limit);
 
         let mut seen_ids: HashSet<String> = HashSet::new();
         for r in &all_results {
@@ -183,19 +228,26 @@ impl RagService {
         query: &str,
         filter: Option<Filter>,
         limit: usize,
+        dense_cache: &mut HashMap<String, Vec<f32>>,
     ) -> Result<Vec<RagResult>> {
         let device = self.embedders.device_mode();
-        let encode_start = Instant::now();
-        let dense = self
-            .embedders
-            .dense
-            .encode_query(query)
-            .context("encoding query")?;
-        info!(
-            "RAG dense encode_query done device={device} dim={} elapsed_ms={}",
-            dense.len(),
-            encode_start.elapsed().as_millis()
-        );
+        let dense = if let Some(cached) = dense_cache.get(query) {
+            cached.clone()
+        } else {
+            let encode_start = Instant::now();
+            let encoded = self
+                .embedders
+                .dense
+                .encode_query(query)
+                .context("encoding query")?;
+            info!(
+                "RAG dense encode_query done device={device} dim={} elapsed_ms={}",
+                encoded.len(),
+                encode_start.elapsed().as_millis()
+            );
+            dense_cache.insert(query.to_string(), encoded.clone());
+            encoded
+        };
 
         // Over-fetch so the reranker has candidates to reorder.
         let multiple = match limit {
@@ -284,11 +336,46 @@ impl RagService {
     }
 }
 
-fn append_query(combined: &mut String, text: &str) {
+fn append_query(combined: &mut String, seen: &mut HashSet<String>, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+        return;
+    }
     if !combined.is_empty() {
         combined.push(' ');
     }
-    combined.push_str(text);
+    combined.push_str(trimmed);
+}
+
+fn merge_rag_results(results: Vec<RagResult>, ranked: bool, limit: usize) -> Vec<RagResult> {
+    if results.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let mut deduped: Vec<RagResult> = Vec::with_capacity(results.len());
+    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(results.len());
+    for item in results {
+        if let Some(&idx) = index_by_id.get(&item.id) {
+            if ranked && item.score > deduped[idx].score {
+                deduped[idx] = item;
+            }
+        } else {
+            index_by_id.insert(item.id.clone(), deduped.len());
+            deduped.push(item);
+        }
+    }
+
+    if ranked {
+        deduped.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        deduped = demote_import_only(deduped);
+    }
+
+    deduped.truncate(limit);
+    deduped
 }
 
 /// Move leftover chunks that are mostly import/export lines behind every
@@ -525,5 +612,60 @@ mod tests {
     #[test]
     fn empty_vec_db_maps_to_empty() {
         assert!(vec_db_to_rag_results(&crate::models::VecDbResult::default()).is_empty());
+    }
+
+    #[test]
+    fn merge_rag_results_interleaves_code_and_docs_by_score_and_deduplicates() {
+        let hit = |id: &str, doc: &str, score: f64| RagResult {
+            id: id.into(),
+            document: doc.into(),
+            score,
+            ..Default::default()
+        };
+        let mut import_chunk = remainder("import foo from './foo';");
+        import_chunk.id = "imp".into();
+        import_chunk.score = 9.5;
+
+        let combined = vec![
+            hit("code-1", "fn low_code() {}", 1.2),
+            hit("code-2", "fn mid_code() {}", 6.5),
+            hit("dup", "fn auth() {}", 4.0),
+            import_chunk,
+            hit("doc-1", "Architecture guide for auth", 8.8),
+            hit("doc-2", "Deployment runbook", 7.1),
+            hit("dup", "fn auth() {}", 7.9),
+        ];
+
+        let merged = merge_rag_results(combined, true, 4);
+        let ids: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["doc-1", "dup", "doc-2", "code-2"]);
+        assert_eq!(merged[1].score, 7.9);
+    }
+
+    #[test]
+    fn merge_rag_results_preserves_order_for_unranked_symbol_lookups() {
+        let hit = |id: &str, score: f64| RagResult {
+            id: id.into(),
+            document: "fn x() {}".into(),
+            score,
+            ..Default::default()
+        };
+        let merged = merge_rag_results(
+            vec![hit("a", 0.1), hit("b", 9.9), hit("a", 5.0), hit("c", 2.0)],
+            false,
+            2,
+        );
+        let ids: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn append_query_deduplicates_identical_multi_scope_queries() {
+        let mut combined = String::new();
+        let mut seen = HashSet::new();
+        append_query(&mut combined, &mut seen, "auth flow");
+        append_query(&mut combined, &mut seen, "auth flow");
+        append_query(&mut combined, &mut seen, "token refresh");
+        assert_eq!(combined, "auth flow token refresh");
     }
 }

@@ -209,8 +209,15 @@ impl RagService {
         if query.is_empty() {
             self.scan_matching(filter).await
         } else {
+            let mut dense_cache = std::collections::HashMap::new();
             let results = self
-                .semantic_search(CODE_COLLECTION, query, Some(filter), ranked_n)
+                .semantic_search(
+                    CODE_COLLECTION,
+                    query,
+                    Some(filter),
+                    ranked_n,
+                    &mut dense_cache,
+                )
                 .await?;
             Ok(without_forward_declarations(results))
         }
