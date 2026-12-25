@@ -204,6 +204,7 @@ pub struct IngestionService {
     embedders: Arc<EmbedderState>,
     qdrant: QdrantService,
     graph: GraphService,
+    tokenizer_path: PathBuf,
     splitter: Arc<TextSplitter<Tokenizer>>,
     code_splitter: Arc<TextSplitter<Tokenizer>>,
     markdown_splitter: Arc<MarkdownSplitter<Tokenizer>>,
@@ -249,21 +250,21 @@ impl IngestionService {
         pool: sqlx::SqlitePool,
         models_dir: &Path,
     ) -> Result<Self> {
-        let tokenizer = models_dir.join("arctic-embed-xs/tokenizer.json");
+        let tokenizer_path = models_dir.join("arctic-embed-xs/tokenizer.json");
         let splitter = TextSplitter::new(chunk_config(
-            &tokenizer,
+            &tokenizer_path,
             DOC_CHUNK_SIZE,
             DOC_CHUNK_OVERLAP,
             "chunk",
         )?);
         let code_splitter = TextSplitter::new(chunk_config(
-            &tokenizer,
+            &tokenizer_path,
             CODE_CHUNK_SIZE,
             CODE_CHUNK_OVERLAP,
             "code",
         )?);
         let markdown_splitter = MarkdownSplitter::new(chunk_config(
-            &tokenizer,
+            &tokenizer_path,
             DOC_CHUNK_SIZE,
             DOC_CHUNK_OVERLAP,
             "markdown",
@@ -273,6 +274,7 @@ impl IngestionService {
             embedders,
             qdrant,
             graph: GraphService::new(pool),
+            tokenizer_path,
             splitter: Arc::new(splitter),
             code_splitter: Arc::new(code_splitter),
             markdown_splitter: Arc::new(markdown_splitter),
@@ -732,6 +734,19 @@ impl IngestionService {
         .await
     }
 
+    fn website_splitter(
+        &self,
+        chunk_size: usize,
+        chunk_overlap: usize,
+    ) -> Result<TextSplitter<Tokenizer>> {
+        Ok(TextSplitter::new(chunk_config(
+            &self.tokenizer_path,
+            chunk_size,
+            chunk_overlap,
+            "website",
+        )?))
+    }
+
     /// Website embedding: scrape + chunk + embed + upsert. Mirrors the
     /// Python `process_website_embed`.
     pub async fn process_website_embed(
@@ -767,14 +782,25 @@ impl IngestionService {
         }
         let _cache_guard = HtmlCacheClearGuard;
 
+        let options = ingestion::website::WebsiteChunkOptions {
+            render_javascript: p.render_javascript.unwrap_or(false),
+            chunk_size: p.chunk_size.unwrap_or(DOC_CHUNK_SIZE),
+            chunk_overlap: p.chunk_overlap.unwrap_or(DOC_CHUNK_OVERLAP),
+        };
+        let custom_splitter =
+            if options.chunk_size != DOC_CHUNK_SIZE || options.chunk_overlap != DOC_CHUNK_OVERLAP {
+                Some(self.website_splitter(options.chunk_size, options.chunk_overlap)?)
+            } else {
+                None
+            };
         ensure_not_cancelled(&cancel)?;
         progress(5, Some(format!("Scraping {} page(s)", p.urls.len()))).await;
         let chunks = catch_async_panic("website scrape", async {
             ingestion::website::process_website_with_progress(
                 &p.urls,
                 &base_metadata,
-                Some(&self.splitter),
-                p.render_javascript.unwrap_or(false),
+                Some(custom_splitter.as_ref().unwrap_or(&*self.splitter)),
+                &options,
                 Some(&progress),
                 Some(&cancel),
             )
@@ -1603,6 +1629,8 @@ struct ProcessWebsiteParams {
     group: String,
     metadata: Option<serde_json::Value>,
     render_javascript: Option<bool>,
+    chunk_size: Option<usize>,
+    chunk_overlap: Option<usize>,
 }
 
 #[cfg(test)]

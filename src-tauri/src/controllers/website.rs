@@ -131,7 +131,12 @@ pub async fn embed_website(
     urls: Vec<String>,
     group: Option<String>,
     render_javascript: Option<bool>,
+    chunk_size: Option<i64>,
+    chunk_overlap: Option<i64>,
 ) -> Result<EmbedWebsiteResponse, String> {
+    let chunk_size = chunk_size.unwrap_or(ingestion::DOC_CHUNK_SIZE as i64);
+    let chunk_overlap = chunk_overlap.unwrap_or(ingestion::DOC_CHUNK_OVERLAP as i64);
+    ingestion::website::validate_chunk_options(chunk_size, chunk_overlap)?;
     let mut normalized_urls: Vec<String> = Vec::with_capacity(urls.len());
     for url in &urls {
         match ingestion::website::normalize_website_url(url) {
@@ -161,6 +166,8 @@ pub async fn embed_website(
         "urls": urls,
         "group": group_str,
         "render_javascript": render_javascript.unwrap_or(false),
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
     });
     let params_str = serde_json::to_string(&task_params).unwrap_or_else(|_| "{}".to_string());
     sqlx::query(

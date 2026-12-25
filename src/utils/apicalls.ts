@@ -96,8 +96,8 @@ export const cancelWebsiteCrawl = () => invoke<void>("cancel_website_crawl");
 
 export const clearWebsiteCache = () => invoke<void>("clear_website_cache");
 
-export const embedWebsite = (urls: string[], group: string, renderJavascript = false) =>
-  invoke<EmbedWebsiteResponse>("embed_website", { urls, group, renderJavascript });
+export const embedWebsite = (urls: string[], group: string, renderJavascript = false, chunkSize = 448, chunkOverlap = 50) =>
+  invoke<EmbedWebsiteResponse>("embed_website", { urls, group, renderJavascript, chunkSize, chunkOverlap });
 
 export const openGraphViewer = (options?: {
   repo?: string;

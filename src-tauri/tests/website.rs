@@ -1,8 +1,9 @@
 //! Integration tests for the website crawler + section-aware scraper.
 //!
 //! - Offline fixture tests exercise `scrape_html` / helpers.
-//! - Local HTTP server tests exercise `crawl_website` link discovery and the
-//!   directory-trailing-slash join fix without external network.
+//! - Local HTTP server tests exercise the crawler's link discovery, the
+//!   directory-trailing-slash join fix, and JavaScript rendering through a
+//!   stand-in browser, all without external network.
 //! - Live GoJS tests crawl/scrape/embed https://gojs.net/latest/api/ (network).
 
 use std::collections::HashSet;
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use axum::response::Html;
 use axum::routing::get;
 use axum::Router;
+use mcp_nano_lib::services::ingestion::types::DocumentChunk;
 use mcp_nano_lib::services::ingestion::website;
 use serde_json::Map;
 use tokio::sync::oneshot;
@@ -88,17 +90,37 @@ fn merge_small_chunks_keeps_passthrough_for_single_chunk() {
 }
 
 #[test]
-fn merge_small_chunks_combines_below_threshold() {
+fn merge_small_chunks_batches_small_chunks_together() {
     let chunks: Vec<String> = (0..6).map(|i| format!("chunk-{i} with padding")).collect();
-    let out = website::merge_small_chunks(chunks, 1);
-    assert!(!out.is_empty(), "expected at least one merged chunk");
+    let packed = website::merge_small_chunks(chunks.clone(), 384);
+    assert_eq!(
+        packed.len(),
+        1,
+        "six ~20-char chunks fit the 384-token budget"
+    );
+    assert_eq!(packed[0], chunks.join("\n"));
+
+    let kept = website::merge_small_chunks(chunks, 5);
+    assert_eq!(
+        kept.len(),
+        6,
+        "a 5-token budget cannot hold two ~20-char chunks"
+    );
 }
 
 #[test]
 fn merge_small_chunks_respects_max_token_budget() {
     let chunk = "word ".repeat(200); // ~1000 chars (~250 tokens)
     let out = website::merge_small_chunks(vec![chunk.clone(), chunk.clone(), chunk], 384);
-    assert_eq!(out.len(), 3, "should not merge chunks that would exceed 384*4 chars");
+    assert_eq!(
+        out.len(),
+        3,
+        "two ~250-token chunks would exceed the 384-token budget"
+    );
+}
+
+fn default_options() -> website::WebsiteChunkOptions {
+    website::WebsiteChunkOptions::default()
 }
 
 /// Serve a tiny multi-page site that mirrors the GoJS layout: index lives at a
@@ -246,9 +268,10 @@ async fn crawl_website_resolves_relative_links_from_directory_index() {
     let start = format!("{origin}/latest/api/");
     // same_domain_only=false: the `../learn/` link intentionally leaves the
     // /latest/api/ path scope, which the scope filter would drop.
-    let urls = website::crawl_website(&start, 1, false, None)
-        .await
-        .expect("crawl");
+    let urls =
+        website::crawl_website_with_options_and_cancellation(&start, 1, false, false, None, None)
+            .await
+            .expect("crawl");
     let _ = shutdown.send(());
 
     let set: HashSet<_> = urls.iter().cloned().collect();
@@ -277,9 +300,10 @@ async fn crawl_website_resolves_relative_links_from_directory_index() {
 #[tokio::test]
 async fn crawl_website_discovers_urls_from_nested_sitemap() {
     let (origin, shutdown) = spawn_sitemap_site().await;
-    let urls = website::crawl_website(&origin, 0, true, None)
-        .await
-        .expect("crawl");
+    let urls =
+        website::crawl_website_with_options_and_cancellation(&origin, 0, true, false, None, None)
+            .await
+            .expect("crawl");
     let _ = shutdown.send(());
 
     let set: HashSet<_> = urls.iter().cloned().collect();
@@ -294,9 +318,10 @@ async fn crawl_website_discovers_urls_from_nested_sitemap() {
 async fn crawl_website_current_site_section_excludes_sibling_paths() {
     let (origin, shutdown) = spawn_sitemap_site().await;
     let start = format!("{origin}/docs/");
-    let urls = website::crawl_website(&start, 0, true, None)
-        .await
-        .expect("crawl");
+    let urls =
+        website::crawl_website_with_options_and_cancellation(&start, 0, true, false, None, None)
+            .await
+            .expect("crawl");
     let _ = shutdown.send(());
 
     assert!(urls.iter().any(|url| url.ends_with("/docs/guide.html")));
@@ -305,6 +330,7 @@ async fn crawl_website_current_site_section_excludes_sibling_paths() {
 
 #[tokio::test]
 async fn crawl_website_stops_when_cancelled() {
+    let _cache_guard = CACHE_LOCK.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = Router::new().route(
@@ -346,9 +372,9 @@ async fn crawl_website_stops_when_cancelled() {
     assert!(result.unwrap_err().to_string().contains("cancelled"));
 }
 
-/// `process_website` scrapes pages concurrently: 5 pages that each take 400ms
-/// must finish well under the 2s a sequential loop would need, and chunks
-/// must stay in input order.
+/// `process_website_with_progress` scrapes pages concurrently: 5 pages that
+/// each take 400ms must finish well under the 2s a sequential loop would
+/// need, and chunks must stay in input order.
 #[tokio::test]
 async fn process_website_scrapes_pages_concurrently() {
     async fn slow_page() -> Html<&'static str> {
@@ -378,9 +404,16 @@ async fn process_website_scrapes_pages_concurrently() {
 
     let urls: Vec<String> = (0..5).map(|n| format!("http://{addr}/p{n}")).collect();
     let started = std::time::Instant::now();
-    let chunks = website::process_website(&urls, &Map::new())
-        .await
-        .expect("process website");
+    let chunks = website::process_website_with_progress(
+        &urls,
+        &Map::new(),
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    .expect("process website");
     let elapsed = started.elapsed();
     let _ = shutdown.send(());
 
@@ -400,11 +433,551 @@ async fn process_website_scrapes_pages_concurrently() {
     );
 }
 
+/// Serve `routes` as HTML from a local server. Returns the origin and a
+/// shutdown handle.
+async fn spawn_static_site(routes: Vec<(&'static str, String)>) -> (String, oneshot::Sender<()>) {
+    let mut app = Router::new();
+    for (path, body) in routes {
+        app = app.route(path, get(move || async move { Html(body.clone()) }));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await
+            .ok();
+    });
+    (format!("http://{addr}"), tx)
+}
+
+fn heading_path(chunk: &DocumentChunk) -> String {
+    chunk
+        .metadata
+        .get("heading_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The HTML cache is process-wide and some tests clear it, so tests that
+/// depend on cached pages take turns.
+static CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn process_website_honours_a_small_chunk_size() {
+    let body = format!(
+        "<html><head><title>Long</title></head><body><h1>Long</h1><p>{}</p></body></html>",
+        "word ".repeat(1000)
+    );
+    let (origin, shutdown) = spawn_static_site(vec![("/long", body)]).await;
+    let urls = vec![format!("{origin}/long")];
+    let with_defaults = website::process_website_with_progress(
+        &urls,
+        &Map::new(),
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    .expect("process website with default chunk size");
+    let small = website::WebsiteChunkOptions {
+        chunk_size: 64,
+        chunk_overlap: 0,
+        ..Default::default()
+    };
+    let with_small =
+        website::process_website_with_progress(&urls, &Map::new(), None, &small, None, None)
+            .await
+            .expect("process website with small chunks");
+    let _ = shutdown.send(());
+
+    let longest = |chunks: &[DocumentChunk]| {
+        chunks
+            .iter()
+            .map(|c| c.content.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    assert!(
+        longest(&with_small) <= 64 * 4,
+        "a 64-token chunk size must cap chunks near 256 characters, got {}",
+        longest(&with_small)
+    );
+    assert!(
+        longest(&with_defaults) > 64 * 4,
+        "the default chunk size should produce longer chunks"
+    );
+    assert!(
+        with_small.len() > with_defaults.len(),
+        "a smaller chunk size should produce more chunks: {} vs {}",
+        with_small.len(),
+        with_defaults.len()
+    );
+}
+
+#[tokio::test]
+async fn process_website_chunks_with_the_tokenizer_splitter() {
+    use text_splitter::{ChunkConfig, TextSplitter};
+    use tokenizers::Tokenizer;
+
+    let tokenizer_path = common::models_dir().join("arctic-embed-xs/tokenizer.json");
+    let Ok(tokenizer) = Tokenizer::from_file(&tokenizer_path) else {
+        eprintln!("skipping: {} not found", tokenizer_path.display());
+        return;
+    };
+    let body = format!(
+        "<html><head><title>Site Name</title></head><body>\
+         <h1>First Topic</h1><p>{}</p><h2>Second Topic</h2><p>{}</p></body></html>",
+        "alpha ".repeat(400),
+        "bravo ".repeat(400)
+    );
+    let (origin, shutdown) = spawn_static_site(vec![("/tokenized", body)]).await;
+    let urls = vec![format!("{origin}/tokenized")];
+
+    let splitter = |size, tokenizer: &Tokenizer| {
+        TextSplitter::new(
+            ChunkConfig::new(size)
+                .with_sizer(tokenizer.clone())
+                .with_overlap(0)
+                .expect("valid chunk config"),
+        )
+    };
+    let small = website::WebsiteChunkOptions {
+        chunk_size: 64,
+        chunk_overlap: 0,
+        ..Default::default()
+    };
+    let small_splitter = splitter(64, &tokenizer);
+    let with_small = website::process_website_with_progress(
+        &urls,
+        &Map::new(),
+        Some(&small_splitter),
+        &small,
+        None,
+        None,
+    )
+    .await
+    .expect("process website with small tokenizer chunks");
+    let default_splitter = splitter(448, &tokenizer);
+    let with_default = website::process_website_with_progress(
+        &urls,
+        &Map::new(),
+        Some(&default_splitter),
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    .expect("process website with default tokenizer chunks");
+    let _ = shutdown.send(());
+
+    let tokens = |chunk: &DocumentChunk| {
+        tokenizer
+            .encode(chunk.content.clone(), false)
+            .expect("tokenize chunk")
+            .get_ids()
+            .len()
+    };
+    for chunk in &with_small {
+        assert!(
+            tokens(chunk) <= 64,
+            "chunk over 64 tokens: {:?}",
+            chunk.content
+        );
+    }
+    for chunk in &with_default {
+        assert!(
+            tokens(chunk) <= 448,
+            "chunk over 448 tokens: {:?}",
+            chunk.content
+        );
+    }
+    assert!(
+        with_small.len() > with_default.len(),
+        "a smaller chunk size should produce more chunks: {} vs {}",
+        with_small.len(),
+        with_default.len()
+    );
+
+    for chunk in with_small.iter().chain(&with_default) {
+        let heading = heading_path(chunk);
+        assert!(
+            heading == "First Topic" || heading == "First Topic > Second Topic",
+            "chunk should carry a section heading, got {heading:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn process_website_attributes_chunks_to_section_headings() {
+    let body = format!(
+        "<html><head><title>Site Name</title></head><body>\
+         <h1>First Topic</h1><p>{}</p><h2>Second Topic</h2><p>{}</p></body></html>",
+        "alpha ".repeat(70),
+        "bravo ".repeat(70)
+    );
+    let (origin, shutdown) = spawn_static_site(vec![("/headings", body)]).await;
+    let urls = vec![format!("{origin}/headings")];
+    let options = website::WebsiteChunkOptions {
+        chunk_size: 64,
+        chunk_overlap: 0,
+        ..Default::default()
+    };
+    let chunks =
+        website::process_website_with_progress(&urls, &Map::new(), None, &options, None, None)
+            .await
+            .expect("process website");
+    let _ = shutdown.send(());
+
+    let mut headings: Vec<String> = chunks.iter().map(heading_path).collect();
+    headings.sort();
+    headings.dedup();
+    assert_eq!(
+        headings,
+        vec![
+            "First Topic".to_string(),
+            "First Topic > Second Topic".to_string()
+        ],
+        "chunks must carry section headings, never the page title"
+    );
+}
+
+#[tokio::test]
+async fn process_website_batches_small_sections_into_shared_chunks() {
+    let sample =
+        std::fs::read_to_string(website_dir().join("section_packing_sample.html")).unwrap();
+    let (origin, shutdown) = spawn_static_site(vec![("/packing", sample)]).await;
+    let urls = vec![format!("{origin}/packing")];
+    let chunks = website::process_website_with_progress(
+        &urls,
+        &Map::new(),
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    .expect("process website");
+    let _ = shutdown.send(());
+
+    assert_eq!(
+        chunks.len(),
+        1,
+        "short sections should be batched into one chunk: {:?}",
+        chunks.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    let heading = heading_path(&chunks[0]);
+    assert!(
+        heading.starts_with("Guide"),
+        "the chunk should be attributed to a section heading, got {heading:?}"
+    );
+    for name in [
+        "Intro",
+        "Install",
+        "Configure",
+        "Execute",
+        "Validate",
+        "Troubleshoot",
+    ] {
+        assert!(
+            chunks[0].content.contains(name),
+            "section {name} missing from the shared chunk"
+        );
+    }
+}
+
+/// Tests that set `WEBSITE_BROWSER_PATH` to a stand-in browser take turns.
+#[cfg(unix)]
+static BROWSER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Write an executable stand-in for Chromium into a fresh directory, using
+/// `script` to build it from that directory, and return the directory.
+#[cfg(unix)]
+fn write_fake_browser(script: impl FnOnce(&std::path::Path) -> String) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("fake browser dir");
+    let path = dir.path().join("browser.sh");
+    std::fs::write(&path, script(dir.path())).expect("write fake browser");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake browser executable");
+    dir
+}
+
+#[cfg(unix)]
+struct FakeBrowserEnv;
+
+#[cfg(unix)]
+impl Drop for FakeBrowserEnv {
+    fn drop(&mut self) {
+        std::env::remove_var("WEBSITE_BROWSER_PATH");
+    }
+}
+
+/// Point `WEBSITE_BROWSER_PATH` at the stand-in browser in `dir` until the
+/// returned guard is dropped.
+#[cfg(unix)]
+fn use_fake_browser(dir: &tempfile::TempDir) -> FakeBrowserEnv {
+    std::env::set_var("WEBSITE_BROWSER_PATH", dir.path().join("browser.sh"));
+    FakeBrowserEnv
+}
+
+#[cfg(unix)]
+fn rendered_page() -> String {
+    format!(
+        r#"<html><head><title>Rendered App</title></head><body><h1>Rendered Heading</h1><p>{}</p><a href="/static">Static page</a><a href="/fallback">Fallback page</a></body></html>"#,
+        "rendered body text ".repeat(30)
+    )
+}
+
+/// With JavaScript rendering on, only a JS shell reaches the browser; a page
+/// with enough server-rendered text skips it, and a failed render falls back
+/// to the HTTP body. Embedding then reuses the pages cached by the crawl, so
+/// nothing is fetched or rendered a second time.
+#[cfg(unix)]
+#[tokio::test]
+async fn js_crawl_renders_only_shells_and_embed_reuses_cached_pages() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let _cache_guard = CACHE_LOCK.lock().await;
+    let _browser_guard = BROWSER_LOCK.lock().await;
+    let browser_dir = write_fake_browser(|dir| {
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do url="$arg"; done
+printf '%s\n' "$url" >> '{log}'
+case "$url" in
+    *fallback*) echo "mock browser cannot render this page" >&2; exit 1 ;;
+esac
+printf '%s' '{rendered}'
+"#,
+            log = dir.join("renders.log").display(),
+            rendered = rendered_page(),
+        )
+    });
+    let render_log = browser_dir.path().join("renders.log");
+    let _env = use_fake_browser(&browser_dir);
+
+    let static_body = format!(
+        "<html><head><title>Static</title></head><body><h1>Static Heading</h1><p>{}</p><a href=\"#\">A</a><a href=\"#\">B</a><a href=\"#\">C</a></body></html>",
+        "static body text ".repeat(40)
+    );
+    let fallback = "<html><body><h1>Fallback Heading</h1><p>Fallback body text.</p></body></html>";
+    let fallback = fallback.to_string();
+    let fallback_route = get(move || {
+        let fallback = fallback.clone();
+        async move { Html(fallback) }
+    });
+    let shell_hits = Arc::new(AtomicUsize::new(0));
+    let static_hits = Arc::new(AtomicUsize::new(0));
+    let hits = shell_hits.clone();
+    let body = JS_SHELL.to_string();
+    let shell_route = get(move || {
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Html(body.clone())
+        }
+    });
+    let hits = static_hits.clone();
+    let static_route = get(move || {
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Html(static_body.clone())
+        }
+    });
+    let app = Router::new()
+        .route("/", shell_route)
+        .route("/static", static_route)
+        .route("/fallback", fallback_route);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let (shutdown, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .ok();
+    });
+
+    let crawled = website::crawl_website_with_options_and_cancellation(
+        &format!("{origin}/"),
+        1,
+        false,
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("js crawl");
+    let found: HashSet<String> = crawled.iter().cloned().collect();
+    assert!(
+        found.contains(&format!("{origin}/fallback")),
+        "the link written by the rendered page was not discovered: {crawled:?}"
+    );
+    assert!(
+        found.contains(&format!("{origin}/static")),
+        "missing static page: {crawled:?}"
+    );
+
+    let renders = std::fs::read_to_string(&render_log).expect("render log");
+    let rendered: Vec<&str> = renders.lines().collect();
+    assert_eq!(
+        rendered.len(),
+        2,
+        "only the shell and the failing page should reach the browser: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|url| url.ends_with('/')),
+        "the shell should be rendered: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|url| url.ends_with("/fallback")),
+        "the failing page should be attempted: {rendered:?}"
+    );
+    assert!(
+        !rendered.iter().any(|url| url.ends_with("/static")),
+        "a page with enough server-rendered text must not be rendered: {rendered:?}"
+    );
+
+    let options = website::WebsiteChunkOptions {
+        render_javascript: true,
+        ..Default::default()
+    };
+    let chunks =
+        website::process_website_with_progress(&crawled, &Map::new(), None, &options, None, None)
+            .await
+            .expect("embed js pages");
+    let _ = shutdown.send(());
+
+    assert_eq!(
+        std::fs::read_to_string(&render_log).unwrap(),
+        renders,
+        "embedding must reuse the pages cached by the crawl"
+    );
+    assert_eq!(shell_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(static_hits.load(Ordering::SeqCst), 1);
+    let text = chunks
+        .iter()
+        .map(|c| c.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in ["Rendered Heading", "Static Heading", "Fallback Heading"] {
+        assert!(text.contains(expected), "missing {expected:?} in chunks");
+    }
+}
+
+#[cfg(unix)]
+const JS_SHELL: &str = r#"<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>"#;
+
+/// When the browser refuses to start with its sandbox enabled, the page is
+/// rendered again without it.
+#[cfg(unix)]
+#[tokio::test]
+async fn render_retries_without_sandbox_when_the_browser_refuses_it() {
+    let _browser_guard = BROWSER_LOCK.lock().await;
+    let browser_dir = write_fake_browser(|_| {
+        format!(
+            r#"#!/bin/sh
+sandboxed=1
+for arg in "$@"; do
+    [ "$arg" = "--no-sandbox" ] && sandboxed=0
+    url="$arg"
+done
+if [ "$sandboxed" = 1 ]; then
+    echo "FATAL: No usable sandbox! See https://chromium.googlesource.com/chromium/src/+/HEAD/docs/linux/sandbox_development.md." >&2
+    exit 1
+fi
+printf '%s' '{rendered}'
+"#,
+            rendered = rendered_page(),
+        )
+    });
+    let _env = use_fake_browser(&browser_dir);
+
+    let (origin, shutdown) = spawn_static_site(vec![("/", JS_SHELL.to_string())]).await;
+    let crawled = website::crawl_website_with_options_and_cancellation(
+        &format!("{origin}/"),
+        1,
+        true,
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("js crawl");
+    let _ = shutdown.send(());
+
+    assert!(
+        crawled.iter().any(|url| url.ends_with("/static")),
+        "the page should still be rendered after the sandboxed start failed: {crawled:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a Chromium-family browser on PATH or in WEBSITE_BROWSER_PATH"]
+async fn js_shell_is_rendered_by_an_installed_browser() {
+    let browser_names = [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "chrome",
+        "msedge",
+    ];
+    let installed = std::env::var_os("WEBSITE_BROWSER_PATH").is_some()
+        || std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| browser_names.iter().any(|name| dir.join(name).is_file()))
+        });
+    if !installed {
+        eprintln!("skipping: no Chromium-family browser installed");
+        return;
+    }
+
+    let shell = r#"<html><head><title>SPA</title></head><body><div id="root"></div><script>
+document.getElementById("root").innerHTML = '<h1>Rendered Heading</h1><p>' + "rendered body text ".repeat(40) + '</p><a href="/static">Static page</a>';
+</script></body></html>"#;
+    let static_body = format!(
+        "<html><head><title>Static</title></head><body><h1>Static Heading</h1><p>{}</p></body></html>",
+        "static body text ".repeat(40)
+    );
+    let (origin, shutdown) =
+        spawn_static_site(vec![("/", shell.to_string()), ("/static", static_body)]).await;
+    let crawled = website::crawl_website_with_options_and_cancellation(
+        &format!("{origin}/"),
+        1,
+        true,
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("js crawl");
+    let _ = shutdown.send(());
+
+    assert!(
+        crawled.iter().any(|url| url.ends_with("/static")),
+        "the link written by JavaScript was not discovered: {crawled:?}"
+    );
+}
+
 #[tokio::test]
 async fn crawl_populates_html_cache_and_scrape_consumes_it_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    let _cache_guard = CACHE_LOCK.lock().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_handler = hits.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -443,15 +1016,23 @@ async fn crawl_populates_html_cache_and_scrape_consumes_it_once() {
     });
 
     let url = format!("http://{addr}/cached");
-    let crawled = website::crawl_website(&url, 0, true, None)
-        .await
-        .expect("crawl");
+    let crawled =
+        website::crawl_website_with_options_and_cancellation(&url, 0, true, false, None, None)
+            .await
+            .expect("crawl");
     assert_eq!(crawled, vec![url.clone()]);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    let chunks = website::process_website(&crawled, &Map::new())
-        .await
-        .expect("scrape from cache");
+    let chunks = website::process_website_with_progress(
+        &crawled,
+        &Map::new(),
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    .expect("scrape from cache");
     assert_eq!(chunks.len(), 1);
     assert!(chunks[0].content.contains("From crawl cache."));
     assert_eq!(
@@ -460,9 +1041,16 @@ async fn crawl_populates_html_cache_and_scrape_consumes_it_once() {
         "scrape should consume cached HTML without hitting server a second time"
     );
 
-    let second = website::process_website(&crawled, &Map::new())
-        .await
-        .expect("second scrape after cache entry was consumed");
+    let second = website::process_website_with_progress(
+        &crawled,
+        &Map::new(),
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    .expect("second scrape after cache entry was consumed");
     assert!(
         second.is_empty(),
         "cache entry must be evicted once consumed so second scrape hits the 500 response"
@@ -501,7 +1089,7 @@ async fn process_website_with_progress_aborts_on_cancellation() {
             &urls,
             &Map::new(),
             None,
-            false,
+            &website::WebsiteChunkOptions::default(),
             None,
             Some(&cancel_for_task),
         )
@@ -526,7 +1114,11 @@ async fn process_website_with_progress_aborts_on_cancellation() {
 #[ignore = "requires network access to gojs.net"]
 async fn crawl_website_gojs_api_discovers_symbol_pages() {
     let start = "https://gojs.net/latest/api/";
-    let urls = match website::crawl_website(start, 1, true, None).await {
+    let urls = match website::crawl_website_with_options_and_cancellation(
+        start, 1, true, false, None, None,
+    )
+    .await
+    {
         Ok(u) => u,
         Err(e) => {
             eprintln!("skipping live gojs crawl: {e:#}");
@@ -563,24 +1155,30 @@ async fn crawl_website_gojs_api_discovers_symbol_pages() {
 
 #[tokio::test]
 #[ignore = "requires network access to gojs.net"]
-async fn scrape_website_gojs_diagram_has_content() {
-    let url = "https://gojs.net/latest/api/symbols/Diagram.html";
-    let (title, sections) = match website::scrape_website(url).await {
+async fn process_website_gojs_diagram_has_content() {
+    let urls = vec!["https://gojs.net/latest/api/symbols/Diagram.html".to_string()];
+    let chunks = match website::process_website_with_progress(
+        &urls,
+        &Map::new(),
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => {
             eprintln!("skipping live gojs scrape: {e:#}");
             return;
         }
     };
+    assert!(!chunks.is_empty(), "expected chunks from Diagram page");
     assert!(
-        title.to_lowercase().contains("diagram"),
-        "unexpected title: {title:?}"
-    );
-    assert!(!sections.is_empty(), "expected sections from Diagram page");
-    let text: String = sections.iter().map(|s| s.content.as_str()).collect();
-    assert!(
-        text.to_lowercase().contains("diagram"),
-        "Diagram page body missing expected text; sections={sections:?}"
+        chunks
+            .iter()
+            .any(|c| c.content.to_lowercase().contains("diagram")),
+        "Diagram page body missing expected text; chunks={chunks:?}"
     );
 }
 
@@ -594,7 +1192,16 @@ async fn process_website_gojs_produces_chunks() {
     ];
     let mut md = Map::new();
     md.insert("group".into(), serde_json::json!("gojs-api-test"));
-    let chunks = match website::process_website(&urls, &md).await {
+    let chunks = match website::process_website_with_progress(
+        &urls,
+        &md,
+        None,
+        &default_options(),
+        None,
+        None,
+    )
+    .await
+    {
         Ok(c) => c,
         Err(e) => {
             eprintln!("skipping live gojs process_website: {e:#}");
@@ -641,9 +1248,16 @@ async fn gojs_api_crawl_and_embed_e2e() {
         .await
         .ok();
 
-    let urls = website::crawl_website("https://gojs.net/latest/api/", 1, true, None)
-        .await
-        .expect("crawl gojs api");
+    let urls = website::crawl_website_with_options_and_cancellation(
+        "https://gojs.net/latest/api/",
+        1,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("crawl gojs api");
     let symbol_count = urls
         .iter()
         .filter(|u| u.contains("/api/symbols/") && u.ends_with(".html"))

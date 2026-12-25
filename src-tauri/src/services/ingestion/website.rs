@@ -1,23 +1,21 @@
 //! Website crawler + section-aware scraper. Direct port of
 //! `embedding/website_embedder/website_embedder.py`.
 //!
-//! Exposed entry points:
-//! - [`crawl_website`]: BFS crawl, returns the list of visited URLs.
-//! - [`scrape_website`]: fetch one page, returns `(title, sections)`.
-//! - [`process_website`]: combine the two → produce `DocumentChunk`s ready
-//!   for embedding.
+//! Entry point: [`crawl_website_with_options_and_cancellation`] for crawling
+//! and [`process_website_with_progress`] for scrape + chunk.
 //!
-//! Default limits match the Python constants:
-//! - `HEADERS`: a desktop UA
-//! - `REQUEST_TIMEOUT = 3s`
-//! - `CRAWL_DELAY = 100ms`
-//! - `MERGE_MIN_TOKENS = 512`
-//! - `MAX_PAGES = 1000` (env-configurable via `WEBSITE_CRAWL_MAX_PAGES`)
+//! Limits: desktop UA, 3s request timeout, `MERGE_MIN_TOKENS = 384`,
+//! `MAX_PAGES = 1000` (hardcoded).
+//!
+//! Requests are refused for private and link-local hosts, whether the target
+//! is a literal IP, a redirect target, or a hostname that resolves to one.
+//! Loopback stays reachable so local development servers can be crawled.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,7 +32,7 @@ use url::Url;
 use super::types::DocumentChunk;
 use crate::worker::ProgressCallback;
 
-/// Live crawl progress pushed to the UI while `crawl_website` runs.
+/// Live crawl progress pushed to the UI while a crawl runs.
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlProgressEvent {
     /// URL currently being fetched, or the URL just found / finished.
@@ -55,6 +53,10 @@ const MAX_SITEMAP_BYTES: usize = 52_428_800;
 const MAX_DECODED_SITEMAP_BYTES: usize = 104_857_600;
 const MAX_CACHED_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const HTML_CACHE_TTL_SECS: u64 = 300;
+/// Size below which a splitter chunk counts as small. Small chunks are batched
+/// with their neighbours by [`merge_small_chunks`]. That batching is
+/// deliberate: a page made of many short sections should not become a swarm
+/// of tiny, context-poor chunks.
 const MERGE_MIN_TOKENS: usize = 384;
 const MIN_ANCHOR_LEN: usize = 4;
 
@@ -144,6 +146,9 @@ const MAX_SITEMAP_URLS: usize = 250_000;
 /// Headless browser virtual time budget and hard per-page timeout.
 const RENDER_VIRTUAL_TIME_MS: u64 = 3000;
 const RENDER_TIMEOUT_MS: u64 = 15_000;
+/// Set once the browser has refused to start with its sandbox enabled, so the
+/// sandboxed attempt is not repeated for every later page.
+static SANDBOX_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// In-memory HTML cache shared from crawl to embed so crawled pages are not
 /// fetched/rendered a second time.
 const HTML_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -226,6 +231,10 @@ fn schedule_html_cache_ttl(expected_generation: u64) {
     }
 }
 
+fn remove_order_key(cache: &mut HtmlCache, key: &str) {
+    cache.order.retain(|k| k != key);
+}
+
 fn store_cached_page(url_str: &str, content_type: &str, response_url: &Url, body: &str) {
     if body.is_empty() || body.len() > MAX_CACHED_PAGE_BYTES {
         if body.len() > MAX_CACHED_PAGE_BYTES {
@@ -242,14 +251,35 @@ fn store_cached_page(url_str: &str, content_type: &str, response_url: &Url, body
     let Ok(mut cache) = html_cache().lock() else {
         return;
     };
+    insert_cached_page(
+        &mut cache,
+        key,
+        content_type,
+        response_url,
+        body,
+        HTML_CACHE_MAX_BYTES,
+    );
+}
+
+/// Add one page to `cache`, evicting oldest entries while the total would
+/// exceed `max_bytes`. `order` always lists exactly the keys in `entries`.
+fn insert_cached_page(
+    cache: &mut HtmlCache,
+    key: String,
+    content_type: &str,
+    response_url: &Url,
+    body: &str,
+    max_bytes: usize,
+) {
     let entry_bytes = body.len() + key.len();
-    if entry_bytes > HTML_CACHE_MAX_BYTES {
+    if entry_bytes > max_bytes {
         return;
     }
     if let Some(old) = cache.entries.remove(&key) {
         cache.total_bytes = cache.total_bytes.saturating_sub(old.body.len() + key.len());
+        remove_order_key(cache, &key);
     }
-    while cache.total_bytes + entry_bytes > HTML_CACHE_MAX_BYTES {
+    while cache.total_bytes + entry_bytes > max_bytes {
         let Some(oldest_key) = cache.order.pop_front() else {
             break;
         };
@@ -289,6 +319,7 @@ fn take_cached_page(url_str: &str) -> Option<(String, Url, String)> {
     cache.total_bytes = cache
         .total_bytes
         .saturating_sub(page.body.len() + key.len());
+    remove_order_key(&mut cache, &key);
     if cache.entries.is_empty() {
         cache.entries.shrink_to_fit();
         cache.order.clear();
@@ -308,10 +339,40 @@ fn headers() -> reqwest::header::HeaderMap {
     map
 }
 
+/// Follows redirects like the default policy (at most 10), but refuses a hop
+/// to a blocked host before that hop is requested.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else if url_is_blocked(attempt.url()) {
+            attempt.error("blocked redirect host")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// DNS resolver that discards blocked addresses before a connection is opened.
+struct GuardedResolver;
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            Ok(filter_blocked_addrs(Box::new(addrs.into_iter()))?)
+        })
+    }
+}
+
 fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .default_headers(headers())
+        .redirect(redirect_policy())
+        .dns_resolver(GuardedResolver)
         .build()?)
 }
 
@@ -413,34 +474,62 @@ fn windows_browser_candidates(
 }
 
 async fn render_page(url: &str, browser: &PathBuf) -> anyhow::Result<String> {
-    let profile = tempfile::tempdir().context("creating browser profile")?;
-    let output = tokio::time::timeout(
-        Duration::from_millis(RENDER_TIMEOUT_MS),
-        tokio::process::Command::new(browser)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--no-sandbox",
-                "--no-first-run",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-default-apps",
-                "--mute-audio",
-                "--blink-settings=imagesEnabled=false",
-                "--dump-dom",
-            ])
-            .arg(format!("--virtual-time-budget={RENDER_VIRTUAL_TIME_MS}"))
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .arg(url)
-            .kill_on_drop(true)
-            .output(),
-    )
+    let parsed = Url::parse(url)?;
+    if url_is_blocked(&parsed) || !browser_host_allowed(&parsed).await {
+        anyhow::bail!("blocked host for {url}");
+    }
+    tokio::time::timeout(Duration::from_millis(RENDER_TIMEOUT_MS), async {
+        let mut no_sandbox = SANDBOX_UNAVAILABLE.load(Ordering::Relaxed);
+        loop {
+            match render_once(url, browser, no_sandbox).await {
+                Err(error)
+                    if !no_sandbox
+                        && error.to_string().to_ascii_lowercase().contains("sandbox") =>
+                {
+                    SANDBOX_UNAVAILABLE.store(true, Ordering::Relaxed);
+                    no_sandbox = true;
+                }
+                result => break result,
+            }
+        }
+    })
     .await
-    .map_err(|_| anyhow::anyhow!("browser timed out after {RENDER_TIMEOUT_MS}ms"))??;
+    .map_err(|_| anyhow::anyhow!("browser timed out after {RENDER_TIMEOUT_MS}ms"))?
+}
+
+/// Run one headless `--dump-dom` pass. The browser sandbox is left enabled
+/// unless `no_sandbox` is set.
+async fn render_once(url: &str, browser: &PathBuf, no_sandbox: bool) -> anyhow::Result<String> {
+    let profile = tempfile::tempdir().context("creating browser profile")?;
+    let mut command = tokio::process::Command::new(browser);
+    command.args([
+        "--headless=new",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--mute-audio",
+        "--blink-settings=imagesEnabled=false",
+        "--dump-dom",
+    ]);
+    if no_sandbox {
+        command.arg("--no-sandbox");
+    }
+    command
+        .arg(format!("--virtual-time-budget={RENDER_VIRTUAL_TIME_MS}"))
+        .arg(format!("--user-data-dir={}", profile.path().display()))
+        .arg(url)
+        .kill_on_drop(true);
+    let output = command.output().await?;
     if !output.status.success() {
-        anyhow::bail!("browser exited with status {}", output.status);
+        anyhow::bail!(
+            "browser exited with status {}: {}",
+            output.status,
+            stderr_summary(&output.stderr)
+        );
     }
     if output.stdout.len() > MAX_PAGE_BYTES {
         anyhow::bail!(
@@ -449,6 +538,17 @@ async fn render_page(url: &str, browser: &PathBuf) -> anyhow::Result<String> {
         );
     }
     String::from_utf8(output.stdout).context("browser returned non-UTF-8 HTML")
+}
+
+fn stderr_summary(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect()
 }
 
 fn same_scope(url: &Url, start: &Url) -> bool {
@@ -471,6 +571,70 @@ fn is_ignored_domain(host: &str) -> bool {
     IGNORED_DOMAINS
         .iter()
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => ip_is_blocked(IpAddr::V4(v4)),
+            None => v6.is_unicast_link_local() || v6.is_unique_local() || v6.is_unspecified(),
+        },
+    }
+}
+
+/// Only literal IPs are decided here; a hostname is checked when it is
+/// resolved (see [`GuardedResolver`]).
+fn url_is_blocked(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip_is_blocked(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => ip_is_blocked(IpAddr::V6(ip)),
+        _ => false,
+    }
+}
+
+/// Drop blocked addresses from a resolution result. Fails only when every
+/// address was blocked; a name with at least one permitted address resolves
+/// to the permitted ones alone.
+fn filter_blocked_addrs(addrs: reqwest::dns::Addrs) -> Result<reqwest::dns::Addrs, String> {
+    let mut allowed = Vec::new();
+    let mut saw_blocked = false;
+    for addr in addrs {
+        if ip_is_blocked(addr.ip()) {
+            saw_blocked = true;
+        } else {
+            allowed.push(addr);
+        }
+    }
+    match (allowed.is_empty(), saw_blocked) {
+        (true, true) => Err("host resolves only to blocked addresses".to_string()),
+        _ => Ok(Box::new(allowed.into_iter())),
+    }
+}
+
+/// The browser does its own DNS and redirect handling, so a non-literal host
+/// is resolved here first and refused when it only resolves to blocked
+/// addresses. A name that fails to resolve is left for the browser to report.
+async fn browser_host_allowed(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if matches!(
+        url.host(),
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_))
+    ) {
+        return true;
+    }
+    let host = host.to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let allowed = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(addrs) => {
+            let addrs: Vec<SocketAddr> = addrs.collect();
+            filter_blocked_addrs(Box::new(addrs.into_iter())).is_ok()
+        }
+        Err(_) => true,
+    };
+    allowed
 }
 
 /// Canonical form used for visited/seen/results identity.
@@ -642,6 +806,10 @@ async fn request_response(
     cancellation: Option<&CancellationToken>,
 ) -> Option<reqwest::Response> {
     let url_str = url.to_string();
+    if url_is_blocked(&url) {
+        tracing::warn!("crawl: blocked host url={url_str}");
+        return None;
+    }
     let Some(result) = cancel_aware(client.get(url).send(), cancellation).await else {
         tracing::warn!("crawl: request cancelled url={url_str}");
         return None;
@@ -738,34 +906,50 @@ async fn fetch_body(
     Some((body, response_url))
 }
 
-/// Fetch a page over HTTP, optionally rendering it with a headless browser.
-///
-/// With `browser` set, renders directly with the headless browser first and
-/// falls back to plain HTTP if rendering fails.
-async fn fetch_page(
+/// Minimum visible text and links for a server-rendered page to be used as
+/// is, without the browser.
+const SUFFICIENT_TEXT_CHARS: usize = 500;
+const SUFFICIENT_LINK_COUNT: usize = 3;
+
+/// Whether a raw HTML response already carries a rendered page. Only text a
+/// visitor could read counts: whitespace and `script`, `style`, `noscript`
+/// and `template` content are ignored, so an inline bundle or a padded shell
+/// does not make a page look complete.
+fn http_body_is_sufficient(body: &str) -> bool {
+    let document = scraper::Html::parse_document(body);
+    let text_len = document
+        .select(&scraper::Selector::parse("body").unwrap())
+        .next()
+        .map(|body| {
+            let hidden: usize = document
+                .select(&scraper::Selector::parse("script, style, noscript, template").unwrap())
+                .map(visible_text_chars)
+                .sum();
+            visible_text_chars(body).saturating_sub(hidden)
+        })
+        .unwrap_or(0);
+    let link_count = document
+        .select(&scraper::Selector::parse("a[href]").unwrap())
+        .count();
+    text_len >= SUFFICIENT_TEXT_CHARS && link_count >= SUFFICIENT_LINK_COUNT
+}
+
+fn visible_text_chars(element: scraper::ElementRef<'_>) -> usize {
+    element
+        .text()
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .count()
+}
+
+async fn fetch_http_page(
     client: &reqwest::Client,
     url_str: &str,
-    browser: Option<&PathBuf>,
     cancellation: Option<&CancellationToken>,
 ) -> Option<(String, Url, String)> {
-    if browser.is_none() {
-        if let Some(cached) = peek_cached_page(url_str) {
-            tracing::debug!("crawl: cache hit url={url_str} bytes={}", cached.2.len());
-            return Some(cached);
-        }
-    }
-    if let Some(browser) = browser {
-        match cancel_aware(render_page(url_str, browser), cancellation).await? {
-            Ok(rendered) if !rendered.trim().is_empty() => {
-                tracing::info!("crawl: rendered url={url_str} bytes={}", rendered.len());
-                let parsed = Url::parse(url_str).ok()?;
-                return Some(("text/html".to_string(), parsed, rendered));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!("crawl: render failed url={url_str}: {error:#}");
-            }
-        }
+    if Url::parse(url_str).is_ok_and(|u| url_is_blocked(&u)) {
+        tracing::warn!("crawl: blocked host url={url_str}");
+        return None;
     }
     let Some(response) = cancel_aware(client.get(url_str).send(), cancellation).await else {
         tracing::warn!("crawl: fetch cancelled url={url_str}");
@@ -812,17 +996,55 @@ async fn fetch_page(
     Some((content_type, response_url, body))
 }
 
+/// Fetch a page, optionally rendering it with a headless browser. With a
+/// browser, HTTP is tried first: server-rendered pages and non-HTML responses
+/// skip rendering, and only JS shells (little text / few links) are rendered.
+/// Render failure falls back to the HTTP body already fetched.
+async fn fetch_page(
+    client: &reqwest::Client,
+    url_str: &str,
+    browser: Option<&PathBuf>,
+    cancellation: Option<&CancellationToken>,
+) -> Option<(String, Url, String)> {
+    if let Some(cached) = peek_cached_page(url_str) {
+        tracing::debug!("crawl: cache hit url={url_str} bytes={}", cached.2.len());
+        return Some(cached);
+    }
+    let http_result = fetch_http_page(client, url_str, cancellation).await;
+    let Some(browser) = browser else {
+        return http_result;
+    };
+    if let Some((content_type, _, body)) = &http_result {
+        if !is_html_response(content_type, body) || http_body_is_sufficient(body) {
+            return http_result;
+        }
+    }
+    match cancel_aware(render_page(url_str, browser), cancellation).await? {
+        Ok(rendered) if !rendered.trim().is_empty() => {
+            tracing::info!("crawl: rendered url={url_str} bytes={}", rendered.len());
+            let parsed = Url::parse(url_str).ok()?;
+            return Some(("text/html".to_string(), parsed, rendered));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!("crawl: render failed url={url_str}: {error:#}");
+        }
+    }
+    http_result
+}
+
 async fn discover_sitemap_urls(
     client: &reqwest::Client,
     start: &Url,
-    render_javascript: bool,
+    browser: Option<&PathBuf>,
     cancellation: Option<CancellationToken>,
     on_progress: Option<&CrawlProgressCallback>,
 ) -> Vec<String> {
     let origin = origin_url(start);
     let mut pending: VecDeque<Url> = sitemap_seed_urls(start).into();
     tracing::debug!(
-        "sitemap: discover origin={origin} render_javascript={render_javascript} seeds={}",
+        "sitemap: discover origin={origin} browser={:?} seeds={}",
+        browser.map(|p| p.display().to_string()),
         pending.len()
     );
 
@@ -837,7 +1059,7 @@ async fn discover_sitemap_urls(
     }
     let (robots_res, start_res) = tokio::join!(
         fetch_body(client, robots_url, cancellation.as_ref()),
-        fetch_page(client, &start_str, None, cancellation.as_ref()),
+        fetch_page(client, &start_str, browser, cancellation.as_ref()),
     );
     tracing::debug!(
         "sitemap: probes origin={origin} robots={} start_page={} pending={}",
@@ -858,7 +1080,7 @@ async fn discover_sitemap_urls(
         for sitemap in sitemap_urls_from_html(&html, &response_url) {
             pending.push_back(sitemap);
         }
-        if !render_javascript && is_html_response(&content_type, &html) {
+        if is_html_response(&content_type, &html) {
             let document_base = resolve_document_base(&start_str, response_url);
             let result_key = canonical_url(&document_base);
             store_cached_page(&result_key, &content_type, &document_base, &html);
@@ -1073,32 +1295,6 @@ fn is_html_response(content_type: &str, body: &str) -> bool {
                 .unwrap_or(false))
 }
 
-/// BFS-crawl a website starting from `start_url`, returning the list of
-/// discovered page URLs.
-///
-/// Uses a tokio task set capped at `CRAWL_CONCURRENCY` concurrent fetches,
-/// with a 100ms inter-fetch delay. Sitemap URLs are returned as soon as they
-/// are discovered; `WEBSITE_CRAWL_MAX_PAGES` limits validation fetches only.
-///
-/// When `on_progress` is set, emits `fetching` / `found` / `done` events so
-/// the UI can show the live URL list (same idea as zip file embedding status).
-pub async fn crawl_website(
-    start_url: &str,
-    depth: usize,
-    same_domain_only: bool,
-    on_progress: Option<CrawlProgressCallback>,
-) -> anyhow::Result<Vec<String>> {
-    crawl_website_with_options_and_cancellation(
-        start_url,
-        depth,
-        same_domain_only,
-        false,
-        None,
-        on_progress,
-    )
-    .await
-}
-
 /// Shared state for one crawl run: options plus the synchronized queues and
 /// sets the worker tasks mutate.
 struct CrawlRun {
@@ -1121,6 +1317,10 @@ struct CrawlRun {
     sitemap_queue: Arc<tokio::sync::Mutex<VecDeque<(String, usize)>>>,
 }
 
+/// BFS-crawl a website starting from `start_url`, returning the list of
+/// discovered page URLs. Concurrency is capped by a semaphore; sitemap URLs
+/// are validated only after link-based BFS drains. `MAX_PAGES` caps fetches.
+/// When `on_progress` is set, emits `fetching` / `found` / `done` events.
 pub async fn crawl_website_with_options_and_cancellation(
     start_url: &str,
     depth: usize,
@@ -1147,7 +1347,7 @@ pub async fn crawl_website_with_options_and_cancellation(
     let sitemap_urls = discover_sitemap_urls(
         &client,
         &start,
-        render_javascript,
+        browser.as_ref(),
         cancellation.clone(),
         on_progress.as_ref(),
     )
@@ -1518,15 +1718,9 @@ pub struct Link {
 /// One scraped page: title, sections, and navigation links.
 type ScrapedPage = (String, Vec<WebSection>, Vec<Link>);
 
-/// Fetch + sectionize a single page. Direct port of `scrape_website`.
-pub async fn scrape_website(url: &str) -> anyhow::Result<(String, Vec<WebSection>)> {
-    let (title, sections, _) = scrape_page(&http_client()?, None, url, None).await?;
-    Ok((title, sections))
-}
-
-/// Fetch one page and return `(title, sections, navigation links)`. With
-/// `browser` set the page is rendered with it first; render errors propagate
-/// (the crawl path uses [`fetch_page`] to fall back to the HTTP body).
+/// Fetch one page and return `(title, sections, navigation links)`. Uses
+/// [`fetch_page`], so a render failure falls back to HTTP, and a cached
+/// page (from crawl) is consumed instead of re-fetched.
 async fn scrape_page(
     client: &reqwest::Client,
     browser: Option<&PathBuf>,
@@ -1536,38 +1730,16 @@ async fn scrape_page(
     let url = normalize_website_url(url)?;
     let (content_type, response_url, body) = if let Some(cached) = take_cached_page(&url) {
         cached
-    } else if let Some(browser) = browser {
-        let rendered = cancel_aware(render_page(&url, browser), cancellation)
-            .await
-            .ok_or(crate::worker::JobCancelled)??;
-        ("text/html".to_string(), Url::parse(&url)?, rendered)
     } else {
-        let response = cancel_aware(client.get(&url).send(), cancellation)
+        fetch_page(client, &url, browser, cancellation)
             .await
-            .ok_or(crate::worker::JobCancelled)?;
-        match response {
-            Ok(resp) if resp.status().is_success() => {
-                let content_type = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                let response_url = resp.url().clone();
-                let body = match read_body_capped(resp, MAX_PAGE_BYTES, cancellation, &url).await {
-                    Some(bytes) => decode_body(&bytes, &content_type),
-                    None if cancellation.is_some_and(CancellationToken::is_cancelled) => {
-                        return Err(crate::worker::JobCancelled.into());
-                    }
-                    None => {
-                        anyhow::bail!("page body exceeds {MAX_PAGE_BYTES} bytes or is unreadable")
-                    }
-                };
-                (content_type, response_url, body)
-            }
-            Ok(resp) => anyhow::bail!("failed to load page: HTTP {}", resp.status()),
-            Err(error) => return Err(anyhow::anyhow!("fetching {url}: {error}")),
-        }
+            .ok_or_else(|| {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    crate::worker::JobCancelled.into()
+                } else {
+                    anyhow::anyhow!("failed to load page {url}")
+                }
+            })?
     };
     if !is_html_response(&content_type, &body) {
         anyhow::bail!("page is not HTML (Content-Type: {content_type})");
@@ -1800,61 +1972,190 @@ pub fn make_website_key(url: &str, group: &str, embedded_at: &str) -> String {
     serde_json::json!([url, group, embedded_at]).to_string()
 }
 
-/// Merge small chunks below `min_tokens` into bigger ones. Direct port of
-/// `_merge_small_chunks`.
+/// Batch consecutive small chunks together. This is intentional batching: a
+/// chunk is appended to the buffer of its predecessors for as long as the
+/// buffer stays within `max_tokens` (estimated at four characters per token),
+/// so short pieces of a page are embedded together with some context rather
+/// than on their own. A chunk that would push the buffer past the budget
+/// starts a new buffer, so no batch grows beyond the budget.
 pub fn merge_small_chunks(chunks: Vec<String>, max_tokens: usize) -> Vec<String> {
-    if chunks.is_empty() {
-        return Vec::new();
-    }
+    pack_small_chunks(
+        chunks.into_iter().map(|chunk| (0, 0, chunk)).collect(),
+        max_tokens,
+    )
+    .into_iter()
+    .map(|(_, _, chunk)| chunk)
+    .collect()
+}
+
+/// [`merge_small_chunks`] over chunks that remember where they sit in the page
+/// text (`start..end` byte offsets). Each batched chunk reports the span from
+/// the start of its first member to the end of its last.
+fn pack_small_chunks(
+    chunks: Vec<(usize, usize, String)>,
+    max_tokens: usize,
+) -> Vec<(usize, usize, String)> {
     let max_chars = max_tokens.saturating_mul(4);
+    let mut chunks = chunks.into_iter();
     let mut merged = Vec::new();
-    let mut buffer = String::new();
-    for chunk in chunks {
-        if buffer.is_empty() {
-            buffer = chunk;
-            continue;
-        }
+    let Some((mut span_start, mut span_end, mut buffer)) = chunks.next() else {
+        return merged;
+    };
+    for (start, end, chunk) in chunks {
         let candidate_len = buffer.len() + 1 + chunk.len();
         if max_chars > 0 && candidate_len > max_chars {
-            merged.push(std::mem::take(&mut buffer));
+            merged.push((span_start, span_end, std::mem::take(&mut buffer)));
             buffer = chunk;
+            span_start = start;
         } else {
             buffer.push('\n');
             buffer.push_str(&chunk);
         }
+        span_end = end;
     }
     if !buffer.is_empty() {
-        merged.push(buffer);
+        merged.push((span_start, span_end, buffer));
     }
     merged
 }
 
-/// Build `DocumentChunk`s from a list of URLs. Fetches each, scrapes, and
-/// produces prose + code chunks with prev/next id linkage.
-/// Direct port of `process_website`.
-pub async fn process_website(
-    urls: &[String],
-    metadata: &Map<String, Value>,
-) -> anyhow::Result<Vec<DocumentChunk>> {
-    process_website_with_splitter(urls, metadata, None, false).await
+/// Levers the embed stage can turn for one website job.
+#[derive(Debug, Clone)]
+pub struct WebsiteChunkOptions {
+    pub render_javascript: bool,
+    pub chunk_size: usize,
+    pub chunk_overlap: usize,
 }
 
-/// Production website path. Uses the same tokenizer-backed splitter as local
-/// documents, matching the Python TokenTextSplitter behavior.
-pub async fn process_website_with_splitter(
-    urls: &[String],
-    metadata: &Map<String, Value>,
+impl Default for WebsiteChunkOptions {
+    fn default() -> Self {
+        Self {
+            render_javascript: false,
+            chunk_size: super::DOC_CHUNK_SIZE,
+            chunk_overlap: super::DOC_CHUNK_OVERLAP,
+        }
+    }
+}
+
+/// Accepted chunk size range, in tokens. The upper bound is the embedding
+/// model's sequence length: a longer chunk would have its tail cut off before
+/// it is embedded.
+pub const MIN_CHUNK_SIZE: usize = 64;
+pub const MAX_CHUNK_SIZE: usize = crate::services::embedders::dense::MAX_SEQ_LEN;
+
+/// Range check for the chunk size and overlap an embed job may use.
+pub fn validate_chunk_options(chunk_size: i64, chunk_overlap: i64) -> Result<(), String> {
+    if !(MIN_CHUNK_SIZE as i64..=MAX_CHUNK_SIZE as i64).contains(&chunk_size) {
+        return Err(format!(
+            "chunk_size must be {MIN_CHUNK_SIZE}..={MAX_CHUNK_SIZE} tokens"
+        ));
+    }
+    if chunk_overlap < 0 || chunk_overlap >= chunk_size {
+        return Err("chunk_overlap must be at least 0 and less than chunk_size".to_string());
+    }
+    Ok(())
+}
+
+/// Append every section of a page to one page text and return it together with
+/// the byte range and heading of each section.
+///
+/// Intentional batching: the sections are combined before splitting, so short
+/// sections share a chunk instead of each becoming a tiny chunk of its own.
+/// The byte ranges let a chunk be attributed to the section it overlaps most
+/// ([`heading_for_span`]).
+fn page_text_and_spans(
+    sections: &[WebSection],
+    page_title: &str,
+) -> (String, Vec<(usize, usize, String)>) {
+    let mut page_text = String::new();
+    let mut section_spans: Vec<(usize, usize, String)> = Vec::new();
+    for section in sections {
+        let heading_path = section.heading_path.join(" > ");
+        let text = if section.heading_path.is_empty() {
+            section.content.clone()
+        } else {
+            format!("{heading_path}\n{}", section.content)
+        };
+        if !section_spans.is_empty() {
+            page_text.push('\n');
+        }
+        let start = page_text.len();
+        page_text.push_str(&text);
+        let heading = if heading_path.is_empty() {
+            page_title.to_string()
+        } else {
+            heading_path
+        };
+        section_spans.push((start, page_text.len(), heading));
+    }
+    (page_text, section_spans)
+}
+
+/// Split the page text and batch the small chunks ([`pack_small_chunks`]). The
+/// batching budget never exceeds the requested chunk size, so a chunk size
+/// below `MERGE_MIN_TOKENS` is not undone by batching.
+fn prose_chunks(
+    text: &str,
     splitter: Option<&TextSplitter<Tokenizer>>,
-    render_javascript: bool,
-) -> anyhow::Result<Vec<DocumentChunk>> {
-    process_website_with_progress(urls, metadata, splitter, render_javascript, None, None).await
+    options: &WebsiteChunkOptions,
+) -> Vec<(usize, usize, String)> {
+    pack_small_chunks(
+        chunk_page_text(text, splitter, options),
+        options.chunk_size.min(MERGE_MIN_TOKENS),
+    )
 }
 
+/// Byte offset of `chunk` inside `text`. Splitter chunks are slices of the
+/// text they were split from, so the offset is the pointer distance; a chunk
+/// that is not a slice falls back to a search.
+fn chunk_offset(text: &str, chunk: &str) -> usize {
+    let offset = (chunk.as_ptr() as usize).wrapping_sub(text.as_ptr() as usize);
+    if text.get(offset..offset.saturating_add(chunk.len())) == Some(chunk) {
+        offset
+    } else {
+        text.find(chunk).unwrap_or(0)
+    }
+}
+
+/// Split `text` into chunks that remember their `start..end` byte offsets.
+fn chunk_page_text(
+    text: &str,
+    splitter: Option<&TextSplitter<Tokenizer>>,
+    options: &WebsiteChunkOptions,
+) -> Vec<(usize, usize, String)> {
+    match splitter {
+        Some(splitter) => splitter
+            .chunks(text)
+            .map(|chunk| {
+                let start = chunk_offset(text, chunk);
+                (start, start + chunk.len(), chunk.to_string())
+            })
+            .collect(),
+        None => simple_chunk_ranges(text, options.chunk_size, options.chunk_overlap),
+    }
+}
+
+/// Heading of the section a `start..end` span overlaps most, preferring the
+/// earliest section when two overlap equally.
+fn heading_for_span(spans: &[(usize, usize, String)], start: usize, end: usize) -> Option<&str> {
+    let mut best: Option<(usize, &str)> = None;
+    for (span_start, span_end, heading) in spans {
+        let overlap = end.min(*span_end).saturating_sub(start.max(*span_start));
+        if overlap > 0 && best.is_none_or(|(best_overlap, _)| overlap > best_overlap) {
+            best = Some((overlap, heading));
+        }
+    }
+    best.map(|(_, heading)| heading)
+}
+
+/// Build `DocumentChunk`s from a list of URLs. Fetches each, scrapes, and
+/// produces prose + code chunks with prev/next id linkage. Uses the same
+/// tokenizer-backed splitter as local documents.
 pub async fn process_website_with_progress(
     urls: &[String],
     metadata: &Map<String, Value>,
     splitter: Option<&TextSplitter<Tokenizer>>,
-    render_javascript: bool,
+    options: &WebsiteChunkOptions,
     progress: Option<&ProgressCallback>,
     cancellation: Option<&CancellationToken>,
 ) -> anyhow::Result<Vec<DocumentChunk>> {
@@ -1865,7 +2166,7 @@ pub async fn process_website_with_progress(
     let embedded_at = super::types::now_iso();
 
     let client = http_client()?;
-    let browser = resolve_browser(render_javascript);
+    let browser = resolve_browser(options.render_javascript);
 
     let total_urls = urls.len().max(1);
     let completed = AtomicUsize::new(0);
@@ -1909,7 +2210,7 @@ pub async fn process_website_with_progress(
                 result
             }
         })
-        .buffered(scrape_concurrency(render_javascript))
+        .buffered(scrape_concurrency(options.render_javascript))
         .collect()
         .await;
 
@@ -1928,15 +2229,16 @@ pub async fn process_website_with_progress(
             let page_id =
                 uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, url.as_bytes()).to_string();
 
-            let mut link_map: HashMap<String, String> = HashMap::new();
+            let mut link_pairs: Vec<(String, String)> = Vec::new();
+            let mut seen_anchors: HashSet<String> = HashSet::new();
             for link in sections
                 .iter()
                 .flat_map(|s| &s.links)
                 .chain(&navigation_links)
             {
-                link_map
-                    .entry(link.anchor_text.clone())
-                    .or_insert_with(|| link.href.clone());
+                if seen_anchors.insert(link.anchor_text.clone()) {
+                    link_pairs.push((link.anchor_text.clone(), link.href.clone()));
+                }
             }
 
             let mut base_md: Map<String, Value> = metadata.clone();
@@ -1971,43 +2273,16 @@ pub async fn process_website_with_progress(
                 )),
             );
 
-            let full_page_text: String = sections
-                .iter()
-                .map(|s| {
-                    if s.heading_path.is_empty() {
-                        s.content.clone()
-                    } else {
-                        format!("{}\n{}", s.heading_path.join(" > "), s.content)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            let prose_docs = splitter
-                .map(|splitter| {
-                    splitter
-                        .chunks(&full_page_text)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    simple_chunk(
-                        &full_page_text,
-                        super::DOC_CHUNK_SIZE,
-                        super::DOC_CHUNK_OVERLAP,
-                    )
-                });
-            let prose_docs = if prose_docs.len() > 1 {
-                merge_small_chunks(prose_docs, MERGE_MIN_TOKENS)
-            } else {
-                prose_docs
-            };
+            let (page_text, section_spans) = page_text_and_spans(&sections, &page_title);
+            let prose_docs = prose_chunks(&page_text, splitter, options);
 
             let created_at = super::types::now_iso();
             let mut page_chunks: Vec<DocumentChunk> = Vec::new();
-            for (idx, c) in prose_docs.iter().enumerate() {
+            for (idx, (start, end, c)) in prose_docs.iter().enumerate() {
+                let heading =
+                    heading_for_span(&section_spans, *start, *end).unwrap_or(page_title.as_str());
                 let mut md = base_md.clone();
-                md.insert("heading_path".into(), Value::String(page_title.clone()));
+                md.insert("heading_path".into(), Value::String(heading.to_string()));
                 md.insert("content_type".into(), Value::String("prose".into()));
                 page_chunks.push(DocumentChunk {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -2100,7 +2375,7 @@ pub async fn process_website_with_progress(
                         Value::Null
                     },
                 );
-                let matches: Vec<Value> = link_map
+                let matches: Vec<Value> = link_pairs
                     .iter()
                     .filter(|(anchor, _)| c.content.contains(anchor.as_str()))
                     .map(|(anchor, href)| serde_json::json!({"href": href, "anchor_text": anchor}))
@@ -2122,16 +2397,28 @@ pub async fn process_website_with_progress(
 /// crawler decoupled from `Tokenizer` so it can run in tests without model
 /// files.
 fn simple_chunk(text: &str, chunk_size: usize, chunk_overlap: usize) -> Vec<String> {
+    simple_chunk_ranges(text, chunk_size, chunk_overlap)
+        .into_iter()
+        .map(|(_, _, chunk)| chunk)
+        .collect()
+}
+
+/// [`simple_chunk`] with each chunk's `start..end` byte offsets in `text`.
+fn simple_chunk_ranges(
+    text: &str,
+    chunk_size: usize,
+    chunk_overlap: usize,
+) -> Vec<(usize, usize, String)> {
     if chunk_size == 0 {
-        return vec![text.to_string()];
+        return vec![(0, text.len(), text.to_string())];
     }
     let target_chars = chunk_size * 4;
     let overlap_chars = (chunk_overlap * 4).min(target_chars.saturating_sub(1));
     let char_indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     if char_indices.len() <= target_chars {
-        return vec![text.to_string()];
+        return vec![(0, text.len(), text.to_string())];
     }
-    let mut chunks: Vec<String> = Vec::new();
+    let mut chunks = Vec::new();
     let mut start_ci = 0usize;
     while start_ci < char_indices.len() {
         let end_ci = (start_ci + target_chars).min(char_indices.len());
@@ -2153,7 +2440,7 @@ fn simple_chunk(text: &str, chunk_size: usize, chunk_overlap: usize) -> Vec<Stri
                 end_byte = e;
             }
         }
-        chunks.push(text[start_byte..end_byte].to_string());
+        chunks.push((start_byte, end_byte, text[start_byte..end_byte].to_string()));
         if end_byte >= text.len() {
             break;
         }
@@ -2371,6 +2658,275 @@ mod tests {
     fn simple_chunk_short_text_passthrough() {
         assert_eq!(simple_chunk("hello world", 768, 50), vec!["hello world"]);
         assert_eq!(simple_chunk("anything", 0, 0), vec!["anything"]);
+    }
+
+    #[test]
+    fn merge_small_chunks_batches_neighbours_within_budget() {
+        let small = "word ".repeat(20);
+        let many = vec![small.clone(); 10];
+        let packed = merge_small_chunks(many.clone(), 384);
+        assert_eq!(
+            packed.len(),
+            1,
+            "ten 100-char chunks fit the 384-token budget"
+        );
+        assert_eq!(packed[0].len(), 10 * 100 + 9);
+
+        let kept = merge_small_chunks(many, 25);
+        assert_eq!(
+            kept.len(),
+            10,
+            "a 25-token budget cannot hold two 100-char chunks"
+        );
+
+        let medium = "word ".repeat(200);
+        let unpacked = merge_small_chunks(vec![medium.clone(), medium.clone(), medium], 384);
+        assert_eq!(
+            unpacked.len(),
+            3,
+            "two ~250-token chunks would exceed the 384-token budget"
+        );
+    }
+
+    #[test]
+    fn pack_small_chunks_reports_the_span_of_each_batch() {
+        let chunks = vec![
+            (0, 10, "a".repeat(10)),
+            (20, 30, "b".repeat(10)),
+            (40, 85, "c".repeat(45)),
+        ];
+        let packed = pack_small_chunks(chunks, 10);
+        assert_eq!(
+            packed,
+            vec![
+                (0, 30, format!("{}\n{}", "a".repeat(10), "b".repeat(10))),
+                (40, 85, "c".repeat(45)),
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_for_span_prefers_the_most_overlapping_section() {
+        let spans = vec![
+            (0, 100, "First".to_string()),
+            (100, 300, "Second".to_string()),
+            (300, 400, "Third".to_string()),
+        ];
+        assert_eq!(heading_for_span(&spans, 90, 250), Some("Second"));
+        assert_eq!(heading_for_span(&spans, 90, 110), Some("First"));
+        assert_eq!(heading_for_span(&spans, 200, 350), Some("Second"));
+        assert_eq!(heading_for_span(&spans, 400, 500), None);
+    }
+
+    #[test]
+    fn validate_chunk_options_bounds_size_and_overlap() {
+        assert!(validate_chunk_options(MIN_CHUNK_SIZE as i64, 0).is_ok());
+        assert!(validate_chunk_options(MAX_CHUNK_SIZE as i64, 1).is_ok());
+        assert!(validate_chunk_options(MAX_CHUNK_SIZE as i64 + 1, 1).is_err());
+        assert!(validate_chunk_options(MIN_CHUNK_SIZE as i64 - 1, 0).is_err());
+        assert!(validate_chunk_options(256, -1).is_err());
+        assert!(validate_chunk_options(256, 256).is_err());
+    }
+
+    #[test]
+    fn page_text_and_prose_chunks_match_the_previous_page_level_split() {
+        let section = |heading: &str, fill: &str| {
+            let text = std::iter::repeat_n(fill, 400).collect::<String>();
+            format!("<h2>{heading}</h2><p>{text}</p>")
+        };
+        let html = format!(
+            "<html><head><title>Site</title></head><body><h1>Guide</h1><p>Intro text.</p>{}{}</body></html>",
+            section("Alpha", "alpha "),
+            section("Beta", "bravo ")
+        );
+        let (title, sections) = scrape_html(&html);
+
+        // The page-level split that shipped before this change.
+        let previous_text = sections
+            .iter()
+            .map(|s| {
+                if s.heading_path.is_empty() {
+                    s.content.clone()
+                } else {
+                    format!("{}\n{}", s.heading_path.join(" > "), s.content)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let previous_chunks = merge_small_chunks(simple_chunk(&previous_text, 448, 50), 384);
+        assert!(
+            previous_chunks.len() > 1,
+            "sample should split into several chunks"
+        );
+
+        let options = WebsiteChunkOptions::default();
+        let (page_text, section_spans) = page_text_and_spans(&sections, &title);
+        assert_eq!(page_text, previous_text);
+        let chunks: Vec<String> = prose_chunks(&page_text, None, &options)
+            .into_iter()
+            .map(|(_, _, chunk)| chunk)
+            .collect();
+        assert_eq!(chunks, previous_chunks);
+        assert_eq!(section_spans.len(), sections.len());
+    }
+
+    #[test]
+    fn blocked_urls_cover_private_link_local_and_their_ipv6_forms() {
+        let blocked = |raw: &str| url_is_blocked(&Url::parse(raw).unwrap());
+        for url in [
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://169.254.1.1/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:192.168.1.1]/",
+        ] {
+            assert!(blocked(url), "{url} should be blocked");
+        }
+        for url in [
+            "http://localhost/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://[2606:4700::1111]/",
+        ] {
+            assert!(!blocked(url), "{url} should be allowed");
+        }
+    }
+
+    #[test]
+    fn filter_blocked_addrs_keeps_only_permitted_addresses() {
+        let addrs = |ips: &[&str]| -> reqwest::dns::Addrs {
+            let addrs: Vec<SocketAddr> = ips
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), 0))
+                .collect();
+            Box::new(addrs.into_iter())
+        };
+
+        let mixed = filter_blocked_addrs(addrs(&["192.168.1.5", "93.184.216.34"])).unwrap();
+        let kept: Vec<IpAddr> = mixed.map(|addr| addr.ip()).collect();
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        assert_eq!(kept, vec![public]);
+
+        assert!(filter_blocked_addrs(addrs(&["10.0.0.1", "169.254.1.1"])).is_err());
+        assert!(filter_blocked_addrs(addrs(&[])).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn guarded_resolver_still_resolves_loopback_names() {
+        use reqwest::dns::Resolve;
+
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let addrs = GuardedResolver.resolve(name).await.unwrap();
+        let ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
+        assert!(!ips.is_empty());
+        assert!(ips.iter().all(|ip| ip.is_loopback()), "{ips:?}");
+    }
+
+    #[tokio::test]
+    async fn redirect_policy_refuses_blocked_targets_before_following() {
+        let app = axum::Router::new()
+            .route("/ok", axum::routing::get(|| async { "followed" }))
+            .route(
+                "/to-local",
+                axum::routing::get(|| async { axum::response::Redirect::to("/ok") }),
+            )
+            .route(
+                "/to-private",
+                axum::routing::get(|| async {
+                    axum::response::Redirect::to("http://192.168.1.1/secret")
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .ok();
+        });
+
+        let client = http_client().unwrap();
+        let followed = client.get(format!("{origin}/to-local")).send().await;
+        assert_eq!(followed.unwrap().text().await.unwrap(), "followed");
+
+        let refused = client
+            .get(format!("{origin}/to-private"))
+            .send()
+            .await
+            .unwrap_err();
+        let mut message = refused.to_string();
+        let mut source = std::error::Error::source(&refused);
+        while let Some(error) = source {
+            message.push_str(&format!(": {error}"));
+            source = error.source();
+        }
+        let _ = shutdown.send(());
+        assert!(message.contains("blocked redirect host"), "{message}");
+    }
+
+    #[test]
+    fn http_body_is_sufficient_separates_static_pages_from_js_shells() {
+        let static_page = format!(
+            "<html><body><h1>Docs</h1><p>{}</p><a href=\"/a\">A</a><a href=\"/b\">B</a><a href=\"/c\">C</a></body></html>",
+            "word ".repeat(200)
+        );
+        assert!(http_body_is_sufficient(&static_page));
+
+        let shell = "<html><head><script src=\"/app.js\"></script></head><body><div id=\"root\"></div></body></html>";
+        assert!(!http_body_is_sufficient(shell));
+
+        let padded_shell = format!(
+            "<html><head><script>{}</script></head>\n<body>\n<nav><a href=\"/a\">AAAA</a><a href=\"/b\">BBBB</a><a href=\"/c\">CCCC</a></nav>\n<div id=\"root\"></div>\n<noscript>{}</noscript>\n</body></html>",
+            "var x = 1; ".repeat(60),
+            "enable javascript ".repeat(40),
+        );
+        assert!(
+            !http_body_is_sufficient(&padded_shell),
+            "script and noscript text must not count as page text"
+        );
+    }
+
+    #[test]
+    fn cache_eviction_keeps_order_in_sync() {
+        let mut cache = HtmlCache::default();
+        let url = Url::parse("https://example.com/").unwrap();
+        let body_len = 77;
+        let key_len = "https://example.com/a".len();
+        for (name, fill) in [("a", 'x'), ("b", 'y'), ("c", 'z')] {
+            insert_cached_page(
+                &mut cache,
+                format!("https://example.com/{name}"),
+                "text/html",
+                &url,
+                &fill.to_string().repeat(body_len),
+                // Room for two of the three pages, never all three.
+                2 * (body_len + key_len) + 1,
+            );
+        }
+
+        let keys: Vec<&str> = cache.order.iter().map(String::as_str).collect();
+        assert_eq!(keys, vec!["https://example.com/b", "https://example.com/c"]);
+        assert_eq!(cache.total_bytes, 2 * (body_len + key_len));
+        assert!(!cache.entries.contains_key("https://example.com/a"));
+        assert_eq!(cache.entries.len(), cache.order.len());
+    }
+
+    #[test]
+    fn cache_take_removes_order_key() {
+        clear_html_cache();
+        let url = Url::parse("https://example.com/page").unwrap();
+        store_cached_page("https://example.com/page", "text/html", &url, "hello");
+        assert!(take_cached_page("https://example.com/page").is_some());
+        let cache = html_cache().lock().unwrap();
+        assert!(cache.order.is_empty());
+        assert_eq!(cache.total_bytes, 0);
     }
 
     #[test]
