@@ -107,6 +107,14 @@ jobs:
           path: src-tauri/binaries
           key: qdrant-${{ runner.os }}-${{ hashFiles('src-tauri/scripts/download-qdrant.sh') }}
 
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        if: runner.os == 'Linux'
+        with:
+          path: ~/.cache/tauri
+          key: tauri-bundler-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            tauri-bundler-${{ runner.os }}-
+
       - run: npm ci
 
       - name: Download models
@@ -136,10 +144,19 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.variant }}" == linux-cpu ]]; then
-            npm run tauri -- build --verbose
+            cmd=(npm run tauri -- build --verbose)
           else
-            npm run tauri:build:gpu -- --verbose
+            cmd=(npm run tauri:build:gpu -- --verbose)
           fi
+          for attempt in 1 2 3; do
+            if "${cmd[@]}"; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
 
       - name: Verify and stage installers
         if: needs.version.outputs.publish == 'true'
