@@ -7,16 +7,19 @@ use serde_json::{Map, Value};
 
 use crate::models::entities::ToolDefinition;
 use crate::services::graph::{
-    EdgeKind, EdgeProvenance, GraphEdge, GraphNode, GraphService, RelatedNode, TraversalDirection,
+    EdgeKind, EdgeProvenance, GraphEdge, GraphNode, GraphService, NodeKind, NodeSortBy,
+    RelatedNode, TraversalDirection,
 };
 use crate::services::rag::RagService;
 
 pub const GRAPH_TRAVERSE_TOOL: &str = "code_graph_traverse";
 pub const GRAPH_PATH_TOOL: &str = "code_graph_path";
+pub const GRAPH_HOTSPOTS_TOOL: &str = "code_graph_hotspots";
 
 const MAX_TRAVERSE_DEPTH: usize = 5;
 const MAX_PATH_DEPTH: usize = 8;
 const MAX_INCLUDE_CODE_NODES: usize = 10;
+const MAX_HOTSPOTS_LIMIT: usize = 50;
 
 pub fn allowed_code_repos(tools: &[ToolDefinition]) -> Option<Vec<String>> {
     let mut has_code_scope = false;
@@ -146,6 +149,218 @@ pub fn path_tool_definition() -> Tool {
         "Find the shortest call, JSX render, or dependency path between two symbols or Node IDs in the code knowledge graph.",
         Arc::new(schema.as_object().cloned().unwrap_or_default()),
     )
+}
+
+pub fn hotspots_tool_definition() -> Tool {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "repo": {
+                "type": "string",
+                "description": "Optional repository name to analyze. Omit to scan across all allowed repositories."
+            },
+            "sort_by": {
+                "type": "string",
+                "enum": ["hotspot", "cognitive", "cyclomatic", "nesting", "impact", "fan_in", "pagerank", "cycles"],
+                "default": "hotspot",
+                "description": "Ranking metric: 'hotspot' (complexity x blast radius x cycle penalty), 'cognitive', 'cyclomatic', 'nesting' (max depth), 'impact' (transitive blast radius), 'fan_in' (direct callers/importers), 'pagerank', or 'cycles' (circular dependencies)."
+            },
+            "kinds": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["file", "class", "struct", "interface", "trait", "enum", "module", "namespace", "function", "method", "component", "all"]
+                },
+                "description": "Optional node kinds to rank. Defaults to callable symbols (['function', 'method', 'component']). Pass ['file'] for file-level hotspots or ['all'] for everything."
+            },
+            "min_cognitive": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional minimum cognitive complexity filter."
+            },
+            "min_cyclomatic": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional minimum cyclomatic complexity filter."
+            },
+            "min_fan_in": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional minimum direct caller/importer (fan-in) filter."
+            },
+            "cycles_only": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, return only nodes participating in circular dependency cycles (SCC size >= 2)."
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "default": 15,
+                "description": "Maximum number of hotspot items to return (1-50, default 15)."
+            }
+        }
+    });
+    Tool::new(
+        GRAPH_HOTSPOTS_TOOL,
+        "Find high-risk hotspots, complex functions/files, most-hit architectural hubs, and circular dependencies in the code knowledge graph. Returns ranked Node IDs with Cyclomatic/Cognitive complexity, max nesting, SLOC, fan-in/out, blast radius, PageRank, and cycle status for follow-up traversal.",
+        Arc::new(schema.as_object().cloned().unwrap_or_default()),
+    )
+}
+
+pub async fn execute_hotspots(
+    graph: &GraphService,
+    allowed_repos: &[String],
+    args: &Map<String, Value>,
+) -> Result<String, String> {
+    let sort_by = match args.get("sort_by").and_then(Value::as_str) {
+        Some(raw) => NodeSortBy::from_str(raw).map_err(|_| {
+            format!(
+                "Invalid 'sort_by' value '{raw}'. Use one of: hotspot, cognitive, cyclomatic, nesting, impact, fan_in, pagerank, cycles."
+            )
+        })?,
+        None => NodeSortBy::Hotspot,
+    };
+
+    let kinds = parse_hotspot_kinds(args.get("kinds"))?;
+    let min_cognitive = args.get("min_cognitive").and_then(Value::as_i64);
+    let min_cyclomatic = args.get("min_cyclomatic").and_then(Value::as_i64);
+    let min_fan_in = args.get("min_fan_in").and_then(Value::as_i64);
+    let cycles_only = args
+        .get("cycles_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| (l as usize).clamp(1, MAX_HOTSPOTS_LIMIT))
+        .unwrap_or(15);
+
+    let repo_arg = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effective_repos = resolve_effective_repos(allowed_repos, repo_arg)?;
+    let repo_filter = if effective_repos.len() == 1 {
+        Some(effective_repos[0].as_str())
+    } else {
+        None
+    };
+
+    let (nodes, total_scanned, total_in_cycles) = graph
+        .get_repo_hotspots(
+            &effective_repos,
+            repo_filter,
+            &kinds,
+            sort_by,
+            min_cognitive,
+            min_cyclomatic,
+            min_fan_in,
+            cycles_only,
+            limit,
+        )
+        .await
+        .map_err(|e| format!("hotspot query failed: {e:#}"))?;
+
+    if nodes.is_empty() {
+        return Ok(format!(
+            "No matching nodes found (scanned {total_scanned} nodes, {total_in_cycles} in cycles). If this repository was indexed before complexity metrics were added, re-upload/re-embed it to populate AST complexity and hotspot scores."
+        ));
+    }
+
+    let scope_label = repo_filter.unwrap_or("all allowed repos");
+    let mut out = format!(
+        "Code Graph Hotspots ({scope_label} · sort={sort_by:?} · scanned {total_scanned} nodes, {total_in_cycles} in cycles):\n"
+    );
+    for (idx, node) in nodes.iter().enumerate() {
+        let m = &node.metrics;
+        let cycle_tag = if m.in_cycle {
+            format!(" · IN CYCLE ({})", m.cycle_size)
+        } else {
+            String::new()
+        };
+        let detail = if node.kind.is_container() && m.symbol_count > 0 {
+            format!(
+                "Hotspot {:.1} | MaxCog {} (Sum {}) | MaxCyc {} (Sum {}) | Nest {} | SLOC {} | {} syms | In {} / Out {} | Blast {} | PR {:.1}{}",
+                m.hotspot_score,
+                m.cognitive,
+                m.total_cognitive,
+                m.cyclomatic,
+                m.total_cyclomatic,
+                m.max_nesting,
+                m.sloc,
+                m.symbol_count,
+                m.fan_in,
+                m.fan_out,
+                m.impact_count,
+                m.pagerank,
+                cycle_tag
+            )
+        } else {
+            format!(
+                "Hotspot {:.1} | Cog {} | Cyc {} | Nest {} | SLOC {} | Params {} | In {} / Out {} | Blast {} | PR {:.1}{}",
+                m.hotspot_score,
+                m.cognitive,
+                m.cyclomatic,
+                m.max_nesting,
+                m.sloc,
+                m.param_count,
+                m.fan_in,
+                m.fan_out,
+                m.impact_count,
+                m.pagerank,
+                cycle_tag
+            )
+        };
+        out.push_str(&format!(
+            "{}. [{}] {} — {}:{}-{} [{}]\n   {} (Node ID: {})\n",
+            idx + 1,
+            node.kind.as_str(),
+            node.qualified_name,
+            node.file_path,
+            node.start_line,
+            node.end_line,
+            node.repo_name,
+            detail,
+            node.id
+        ));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+fn parse_hotspot_kinds(value: Option<&Value>) -> Result<Vec<NodeKind>, String> {
+    let Some(val) = value else {
+        return Ok(vec![
+            NodeKind::Function,
+            NodeKind::Method,
+            NodeKind::Component,
+        ]);
+    };
+    let Some(arr) = val.as_array() else {
+        return Err("'kinds' must be an array of node kind strings.".into());
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err("'kinds' entries must be strings.".into());
+        };
+        if s == "all" {
+            return Ok(Vec::new());
+        }
+        let kind = NodeKind::from_str(s)
+            .map_err(|_| format!("Unknown node kind '{s}' in 'kinds'."))?;
+        out.push(kind);
+    }
+    if out.is_empty() {
+        return Ok(vec![
+            NodeKind::Function,
+            NodeKind::Method,
+            NodeKind::Component,
+        ]);
+    }
+    Ok(out)
 }
 
 pub async fn execute_traverse(
@@ -900,5 +1115,84 @@ mod tests {
         assert!(ambiguous.contains("Multiple graph nodes match 'helper'"));
         assert!(ambiguous.contains(repo_a));
         assert!(ambiguous.contains(repo_b));
+    }
+
+    #[tokio::test]
+    async fn execute_hotspots_ranks_complex_hubs_filters_cycles_and_enforces_scope() {
+        let (_dir, graph) = test_graph().await;
+        let repo = "hotspot-repo";
+        let exts = vec![
+            extract_file(
+                repo,
+                "src/engine.ts",
+                Language::TypeScript,
+                r#"
+import { loopBack } from "./loop";
+export function hotEngine(a: number, b: number, c: boolean) {
+    if (a > 0 && b > 0 || c) {
+        for (let i = 0; i < a; i++) {
+            if (i % 2 === 0) {
+                return loopBack(i);
+            }
+        }
+    }
+    return 0;
+}
+export function tinyUtil(x: number) { return x; }
+"#,
+            ),
+            extract_file(
+                repo,
+                "src/loop.ts",
+                Language::TypeScript,
+                r#"
+import { hotEngine } from "./engine";
+export function loopBack(n: number) {
+    if (n > 1) return hotEngine(n - 1, 1, false);
+    return 0;
+}
+"#,
+            ),
+            extract_file(
+                repo,
+                "src/app.ts",
+                Language::TypeScript,
+                r#"
+import { hotEngine, tinyUtil } from "./engine";
+export function runApp() { return hotEngine(3, 2, true) + tinyUtil(1); }
+"#,
+            ),
+        ];
+        graph.index_repo_extractions(repo, &exts).await.unwrap();
+        let obj = |v: serde_json::Value| v.as_object().cloned().unwrap();
+
+        let top = execute_hotspots(
+            &graph,
+            &[repo.to_string()],
+            &obj(serde_json::json!({ "sort_by": "hotspot", "limit": 5 })),
+        )
+        .await
+        .unwrap();
+        assert!(top.contains("1. [function] hotEngine"));
+        assert!(top.contains("IN CYCLE (2)"));
+
+        let file_hot = execute_hotspots(
+            &graph,
+            &[repo.to_string()],
+            &obj(serde_json::json!({ "kinds": ["file"], "cycles_only": true })),
+        )
+        .await
+        .unwrap();
+        assert!(file_hot.contains("src/engine.ts"));
+        assert!(file_hot.contains("src/loop.ts"));
+        assert!(!file_hot.contains("src/app.ts"));
+
+        let denied = execute_hotspots(
+            &graph,
+            &[repo.to_string()],
+            &obj(serde_json::json!({ "repo": "other-repo" })),
+        )
+        .await;
+        assert!(denied.is_err());
     }
 }

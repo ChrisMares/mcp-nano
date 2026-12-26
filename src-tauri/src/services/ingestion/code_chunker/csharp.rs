@@ -1,11 +1,14 @@
 //! C# chunker. Direct port of `chunk_code_csharp.py`.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::helpers::{
     assemble_class_outline, byte_slice_text, chunks_with_remainder, collect_dependencies,
-    compact_signature, field_text, find_child_of_kind, new_chunk, node_text,
-    signature_before_body, truncate_outline_text,
+    compact_signature, field_text, find_child_of_kind, is_small_class_verbatim,
+    is_trivial_member_text, new_chunk, node_text, prepend_namespace_line, signature_before_body,
+    truncate_outline_text, MAX_INLINE_CTOR_CHARS,
 };
 use crate::services::ingestion::types::{CSharpFields, CodeChunk, CodeChunkKind, Parameter};
 
@@ -23,6 +26,21 @@ const NAMED_DECLARATION_TYPES: &[&str] = &[
     "struct_declaration",
     "record_declaration",
     "enum_declaration",
+    "delegate_declaration",
+];
+
+const TYPE_CONTAINER_TYPES: &[&str] = &[
+    "class_declaration",
+    "struct_declaration",
+    "record_declaration",
+];
+
+const NESTED_TYPE_TYPES: &[&str] = &[
+    "class_declaration",
+    "struct_declaration",
+    "record_declaration",
+    "enum_declaration",
+    "interface_declaration",
     "delegate_declaration",
 ];
 
@@ -86,8 +104,58 @@ pub fn extract_chunks<'a>(
     deps: &[String],
 ) -> Vec<CodeChunk> {
     chunks_with_remainder(source, file_path, deps, |chunks, spans| {
-        extract_impl(&node, source, file_path, deps, chunks, spans);
+        let mut inlined_ids = HashSet::new();
+        extract_impl(&node, source, file_path, deps, chunks, spans, &mut inlined_ids);
     })
+}
+
+fn enclosing_namespace<'a>(node: &Node<'a>, source: &[u8]) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut current = Some(*node);
+    while let Some(cur) = current {
+        if let Some(parent) = cur.parent() {
+            if matches!(
+                parent.kind(),
+                "namespace_declaration" | "file_scoped_namespace_declaration"
+            ) {
+                if let Some(name) = field_text(&parent, "name", source) {
+                    let trimmed = name.trim().to_string();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed);
+                    }
+                }
+            } else if parent.kind() == "compilation_unit" {
+                let mut sib = cur.prev_named_sibling();
+                while let Some(s) = sib {
+                    if s.kind() == "file_scoped_namespace_declaration" {
+                        if let Some(name) = field_text(&s, "name", source) {
+                            let trimmed = name.trim().to_string();
+                            if !trimmed.is_empty() {
+                                parts.push(trimmed);
+                                break;
+                            }
+                        }
+                    }
+                    sib = s.prev_named_sibling();
+                }
+            }
+            current = Some(parent);
+        } else {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+fn namespace_prefix_line(namespace: Option<&str>) -> Option<String> {
+    namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ns| format!("namespace {ns};"))
 }
 
 fn extract_impl<'a>(
@@ -97,16 +165,43 @@ fn extract_impl<'a>(
     deps: &[String],
     chunks: &mut Vec<CodeChunk>,
     spans: &mut Vec<(usize, usize)>,
+    inlined_ids: &mut HashSet<usize>,
 ) {
-    if NAMED_DECLARATION_TYPES.contains(&node.kind()) {
-        if let Some(chunk) = declaration_chunk(node, source, file_path, deps) {
+    let kind = node.kind();
+    if inlined_ids.contains(&node.id()) {
+        spans.push((node.start_byte(), node.end_byte()));
+        return;
+    }
+
+    if kind == "interface_declaration" {
+        if let Some(mut chunk) = declaration_chunk(node, source, file_path, deps, inlined_ids) {
+            chunk.keep_whole = true;
+            chunks.push(chunk);
+            spans.push((node.start_byte(), node.end_byte()));
+        }
+        return;
+    }
+
+    if TYPE_CONTAINER_TYPES.contains(&kind) {
+        let full_text = node_text(node, source);
+        let small = is_small_class_verbatim(&full_text);
+        if let Some(chunk) = declaration_chunk(node, source, file_path, deps, inlined_ids) {
+            chunks.push(chunk);
+            spans.push((node.start_byte(), node.end_byte()));
+        }
+        if small {
+            return;
+        }
+    } else if NAMED_DECLARATION_TYPES.contains(&kind) {
+        if let Some(chunk) = declaration_chunk(node, source, file_path, deps, inlined_ids) {
             chunks.push(chunk);
             spans.push((node.start_byte(), node.end_byte()));
         }
     }
+
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_impl(&child, source, file_path, deps, chunks, spans);
+        extract_impl(&child, source, file_path, deps, chunks, spans, inlined_ids);
     }
 }
 
@@ -134,16 +229,19 @@ fn declaration_chunk<'a>(
     source: &[u8],
     file_path: &str,
     deps: &[String],
+    inlined_ids: &mut HashSet<usize>,
 ) -> Option<CodeChunk> {
     let mut fields = CSharpFields::default();
+    let namespace = enclosing_namespace(node, source);
+    let ns_line = namespace_prefix_line(namespace.as_deref());
+    fields.namespace = namespace;
     let mut chunk_code = node_text(node, source);
     let name = field_text(node, "name", source);
+    let mut is_top_level_type = false;
 
     match node.kind() {
         "method_declaration" => {
             fields.function_name = name;
-            // Return type is the `returns` field (e.g. `generic_name` Task<T>),
-            // not `type` (which is a parameter field).
             fields.return_type =
                 field_text(node, "returns", source).or_else(|| field_text(node, "type", source));
             fields.parameters = parameter_list(node.child_by_field_name("parameters"), source);
@@ -202,29 +300,54 @@ fn declaration_chunk<'a>(
             fields.class_name = cls;
             fields.interface_name = iface;
         }
-        "interface_declaration" => fields.interface_name = name,
+        "interface_declaration" => {
+            fields.interface_name = name;
+            is_top_level_type = true;
+        }
         "class_declaration" => {
             fields.class_name = name;
+            is_top_level_type = true;
+            if let Some(pl) = node
+                .child_by_field_name("parameters")
+                .or_else(|| find_child_of_kind(node, "parameter_list"))
+            {
+                fields.parameters = parameter_list(Some(pl), source);
+            }
             let body = find_child_of_kind(node, "declaration_list");
             let declarations = property_declarations(body.as_ref().unwrap_or(node));
             fields.properties = typed_properties(&declarations, source);
-            chunk_code = csharp_type_outline(node, body.as_ref(), source);
+            if !is_small_class_verbatim(&chunk_code) {
+                chunk_code = csharp_type_outline(node, body.as_ref(), source, inlined_ids);
+            }
         }
         "struct_declaration" => {
             fields.class_name = name;
+            is_top_level_type = true;
+            if let Some(pl) = node
+                .child_by_field_name("parameters")
+                .or_else(|| find_child_of_kind(node, "parameter_list"))
+            {
+                fields.parameters = parameter_list(Some(pl), source);
+            }
             let body = find_child_of_kind(node, "declaration_list");
             if let Some(ref b) = body {
                 let declarations = property_declarations(b);
                 fields.properties = typed_properties(&declarations, source);
-                if has_csharp_methods(b) {
-                    chunk_code = csharp_type_outline(node, Some(b), source);
+                if !is_small_class_verbatim(&chunk_code) && has_csharp_methods(b) {
+                    chunk_code = csharp_type_outline(node, Some(b), source, inlined_ids);
                 }
             }
         }
         "record_declaration" => {
             fields.class_name = name;
-            if let Some(pl) = find_child_of_kind(node, "parameter_list") {
-                fields.properties = parameter_list(Some(pl), source);
+            is_top_level_type = true;
+            if let Some(pl) = node
+                .child_by_field_name("parameters")
+                .or_else(|| find_child_of_kind(node, "parameter_list"))
+            {
+                let params = parameter_list(Some(pl), source);
+                fields.parameters = params.clone();
+                fields.properties = params;
             }
             if let Some(body) = find_child_of_kind(node, "declaration_list") {
                 let body_props = typed_properties(&property_declarations(&body), source);
@@ -233,22 +356,29 @@ fn declaration_chunk<'a>(
                         fields.properties.push(bp);
                     }
                 }
-                if has_csharp_methods(&body) {
-                    chunk_code = csharp_type_outline(node, Some(&body), source);
+                if !is_small_class_verbatim(&chunk_code) && has_csharp_methods(&body) {
+                    chunk_code = csharp_type_outline(node, Some(&body), source, inlined_ids);
                 }
             }
         }
         "delegate_declaration" => {
             fields.class_name = name;
+            is_top_level_type = true;
             fields.return_type =
                 field_text(node, "returns", source).or_else(|| field_text(node, "type", source));
             fields.parameters = parameter_list(node.child_by_field_name("parameters"), source);
         }
-        _ => fields.class_name = name,
+        _ => {
+            fields.class_name = name;
+            is_top_level_type = true;
+        }
     }
 
     if fields.interface_name.is_some() && fields.function_name.is_some() {
         return None;
+    }
+    if is_top_level_type {
+        chunk_code = prepend_namespace_line(chunk_code, ns_line.as_deref());
     }
     let identifier = fields
         .class_name
@@ -301,7 +431,12 @@ fn has_csharp_methods<'a>(body: &Node<'a>) -> bool {
     found
 }
 
-fn csharp_type_outline<'a>(node: &Node<'a>, body: Option<&Node<'a>>, source: &[u8]) -> String {
+fn csharp_type_outline<'a>(
+    node: &Node<'a>,
+    body: Option<&Node<'a>>,
+    source: &[u8],
+    inlined_ids: &mut HashSet<usize>,
+) -> String {
     let header = match body {
         Some(b) if b.start_byte() > node.start_byte() => {
             compact_signature(&byte_slice_text(source, node.start_byte(), b.start_byte()))
@@ -321,6 +456,7 @@ fn csharp_type_outline<'a>(node: &Node<'a>, body: Option<&Node<'a>>, source: &[u
 
     let mut always_lines: Vec<String> = Vec::new();
     let mut member_lines: Vec<String> = Vec::new();
+    let mut budget_used = header.chars().count() + 4;
 
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
@@ -328,29 +464,97 @@ fn csharp_type_outline<'a>(node: &Node<'a>, body: Option<&Node<'a>>, source: &[u
             "field_declaration" => {
                 let text = compact_signature(&node_text(&child, source));
                 if !text.is_empty() {
+                    budget_used += text.chars().count() + 5;
                     always_lines.push(text);
                 }
             }
-            "property_declaration" | "event_declaration" | "event_field_declaration" => {
+            "event_field_declaration" => {
                 let text = compact_signature(&node_text(&child, source));
                 if !text.is_empty() {
-                    always_lines.push(truncate_outline_text(&text, 240));
+                    let cost = text.chars().count() + 5;
+                    if budget_used + cost <= super::helpers::MAX_CLASS_OUTLINE_CHARS {
+                        budget_used += cost;
+                        inlined_ids.insert(child.id());
+                    }
+                    always_lines.push(text);
                 }
             }
-            "constructor_declaration"
-            | "destructor_declaration"
+            "property_declaration" | "event_declaration" => {
+                let text = node_text(&child, source);
+                if !text.trim().is_empty() {
+                    let compacted = truncate_outline_text(&compact_signature(&text), 240);
+                    let cost = compacted.chars().count() + 5;
+                    if child.kind() == "event_declaration"
+                        && is_trivial_member_text(&text)
+                        && budget_used + cost <= super::helpers::MAX_CLASS_OUTLINE_CHARS
+                    {
+                        inlined_ids.insert(child.id());
+                    }
+                    budget_used += cost;
+                    always_lines.push(compacted);
+                }
+            }
+            "constructor_declaration" => {
+                let text = node_text(&child, source);
+                let cost = text.chars().count() + 5;
+                if text.chars().count() <= MAX_INLINE_CTOR_CHARS
+                    && (always_lines.is_empty()
+                        || budget_used + cost <= super::helpers::MAX_CLASS_OUTLINE_CHARS)
+                {
+                    budget_used += cost;
+                    always_lines.push(text);
+                    inlined_ids.insert(child.id());
+                } else {
+                    let body_node = child
+                        .child_by_field_name("body")
+                        .or_else(|| find_child_of_kind(&child, "arrow_expression_clause"));
+                    let sig = signature_before_body(&child, body_node, source);
+                    if !sig.is_empty() {
+                        let line = if sig.ends_with(';') {
+                            sig
+                        } else {
+                            format!("{sig};")
+                        };
+                        member_lines.push(line);
+                    }
+                }
+            }
+            "destructor_declaration"
             | "method_declaration"
             | "operator_declaration"
+            | "conversion_operator_declaration"
             | "indexer_declaration" => {
-                let body_node = child
-                    .child_by_field_name("body")
-                    .or_else(|| find_child_of_kind(&child, "arrow_expression_clause"));
+                let text = node_text(&child, source);
+                let cost = text.chars().count() + 5;
+                if is_trivial_member_text(&text)
+                    && budget_used + cost <= super::helpers::MAX_CLASS_OUTLINE_CHARS
+                {
+                    budget_used += cost;
+                    always_lines.push(text);
+                    inlined_ids.insert(child.id());
+                } else {
+                    let body_node = child
+                        .child_by_field_name("body")
+                        .or_else(|| find_child_of_kind(&child, "arrow_expression_clause"));
+                    let sig = signature_before_body(&child, body_node, source);
+                    if !sig.is_empty() {
+                        let line = if sig.ends_with(';') {
+                            sig
+                        } else {
+                            format!("{sig};")
+                        };
+                        member_lines.push(line);
+                    }
+                }
+            }
+            kind if NESTED_TYPE_TYPES.contains(&kind) => {
+                let body_node = find_child_of_kind(&child, "declaration_list");
                 let sig = signature_before_body(&child, body_node, source);
                 if !sig.is_empty() {
-                    let line = if sig.ends_with(';') {
+                    let line = if kind == "delegate_declaration" || sig.ends_with(';') {
                         sig
                     } else {
-                        format!("{sig};")
+                        format!("{sig} {{ ... }}")
                     };
                     member_lines.push(line);
                 }

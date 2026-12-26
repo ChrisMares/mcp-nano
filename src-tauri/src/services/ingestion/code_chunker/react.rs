@@ -1,12 +1,16 @@
 //! React/TSX chunker. Direct port of `chunk_code_react.py`.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::helpers::{
-    chunks_with_remainder, field_text, get_declarator_removal_span, new_chunk, node_text,
-    span_with_export,
+    chunks_with_remainder, field_text, get_declarator_removal_span, is_small_class_verbatim,
+    new_chunk, node_text, span_with_export,
 };
-use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, Parameter, ReactFields};
+use crate::services::ingestion::types::{
+    CodeChunk, CodeChunkKind, JavaScriptFields, Parameter, ReactFields,
+};
 
 const JSX_TYPES: &[&str] = &["jsx_element", "jsx_self_closing_element"];
 
@@ -495,11 +499,56 @@ fn extract_react<'a>(
                 return;
             }
         }
+    } else if node.kind() == "interface_declaration" {
+        if let Some(name) = field_text(node, "name", source) {
+            let fields = JavaScriptFields {
+                class_name: Some(name.clone()),
+                ..Default::default()
+            };
+            let mut chunk = new_chunk(
+                file_path,
+                &name,
+                node_text(node, source),
+                "interface_declaration",
+                deps,
+                CodeChunkKind::TypeScript(fields),
+            );
+            chunk.keep_whole = true;
+            chunks.push(chunk);
+            spans.push(span_with_export(node));
+            return;
+        }
     } else if matches!(node.kind(), "class_declaration" | "abstract_class_declaration") {
         if has_component_superclass(node, source) {
             spans.push(span_with_export(node));
             extract_class_component(node, source, file_path, deps, chunks);
             return;
+        }
+        if let Some(name) = field_text(node, "name", source) {
+            let full_text = node_text(node, source);
+            let small = is_small_class_verbatim(&full_text);
+            let mut inlined_ids = HashSet::new();
+            let code = if small {
+                full_text
+            } else {
+                super::js::js_class_outline(node, source, &mut inlined_ids)
+            };
+            let fields = JavaScriptFields {
+                class_name: Some(name.clone()),
+                ..Default::default()
+            };
+            chunks.push(new_chunk(
+                file_path,
+                &name,
+                code,
+                node.kind(),
+                deps,
+                CodeChunkKind::TypeScript(fields),
+            ));
+            spans.push(span_with_export(node));
+            if small {
+                return;
+            }
         }
     } else if node.kind() == "lexical_declaration" {
         let mut cursor = node.walk();

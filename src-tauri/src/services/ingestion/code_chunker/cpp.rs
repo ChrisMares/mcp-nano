@@ -1,5 +1,7 @@
 //! C++ chunker. Direct port of `chunk_code_cpp.py`.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::c::{
@@ -7,8 +9,9 @@ use super::c::{
 };
 use super::helpers::{
     assemble_class_outline, byte_slice_text, chunks_with_remainder, compact_signature,
-    find_child_of_kind, has_child_of_kind, member_chunk, nearest_ancestor_name, node_text,
-    signature_before_body, walk_preorder,
+    find_child_of_kind, has_child_of_kind, is_small_class_verbatim, is_trivial_member_text,
+    member_chunk, nearest_ancestor_name, node_text, prepend_namespace_line, signature_before_body,
+    MAX_CLASS_OUTLINE_CHARS, MAX_INLINE_CTOR_CHARS,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, CppFields};
 
@@ -38,10 +41,86 @@ pub fn extract_chunks<'a>(
     deps: &[String],
 ) -> Vec<CodeChunk> {
     chunks_with_remainder(source, file_path, deps, |chunks, spans| {
-        walk_preorder(node, |node| {
-            extract_node(&node, source, file_path, deps, chunks, spans);
-        });
+        let mut inlined_ids = HashSet::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            let skip_children = extract_node(
+                &current,
+                source,
+                file_path,
+                deps,
+                chunks,
+                spans,
+                &mut inlined_ids,
+            );
+            if !skip_children {
+                let mut cursor = current.walk();
+                let start = stack.len();
+                stack.extend(current.children(&mut cursor));
+                stack[start..].reverse();
+            }
+        }
     })
+}
+
+fn cpp_namespace_prefix(namespace: Option<&str>) -> Option<String> {
+    namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ns| format!("namespace {ns};"))
+}
+
+fn is_pure_virtual_interface<'a>(class_name: &str, body: &Node<'a>, source: &[u8]) -> bool {
+    let mut saw_pure_virtual = false;
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        match child.kind() {
+            "field_declaration" => {
+                let text = node_text(&child, source);
+                let trimmed = text.trim();
+                let is_fn_decl = trimmed.contains('(') && trimmed.contains(')');
+                if is_fn_decl {
+                    if trimmed.contains("= 0") || trimmed.contains("=0") {
+                        saw_pure_virtual = true;
+                    } else if trimmed.contains("virtual")
+                        && (trimmed.contains(&format!("~{class_name}"))
+                            || trimmed.contains("= default")
+                            || trimmed.contains("=default")
+                            || trimmed.contains("= delete")
+                            || trimmed.contains("=delete"))
+                    {
+                        continue;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            "function_definition" => {
+                let text = node_text(&child, source);
+                let trimmed = text.trim();
+                let compact = compact_signature(trimmed);
+                let is_virtual_dtor = compact.contains("virtual")
+                    && compact.contains(&format!("~{class_name}"))
+                    && (compact.ends_with("{}")
+                        || compact.ends_with("{ }")
+                        || compact.contains("= default")
+                        || compact.contains("=default"));
+                if !is_virtual_dtor {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_pure_virtual
+}
+
+fn is_cpp_constructor<'a>(fn_node: &Node<'a>, class_name: &str, source: &[u8]) -> bool {
+    let declarator = fn_node.child_by_field_name("declarator");
+    let (fn_name, _) = parse_qualified_name_from_declarator(declarator.as_ref(), source);
+    fn_name
+        .or_else(|| extract_declarator_name(declarator.as_ref(), source))
+        .is_some_and(|n| n == class_name)
 }
 
 fn extract_node<'a>(
@@ -51,9 +130,13 @@ fn extract_node<'a>(
     deps: &[String],
     chunks: &mut Vec<CodeChunk>,
     spans: &mut Vec<(usize, usize)>,
-) {
-    // Skip misparse: `class MACRO RealName {...}` produces a function_definition
-    // whose first child is a class_specifier and has no parameter_list.
+    inlined_ids: &mut HashSet<usize>,
+) -> bool {
+    if inlined_ids.contains(&node.id()) {
+        spans.push((node.start_byte(), node.end_byte()));
+        return true;
+    }
+
     if FUNCTION_NODE_TYPES.contains(&node.kind()) && !is_class_macro_misparse(node) {
         let declarator = node.child_by_field_name("declarator");
         let (function_name, qualified_class) =
@@ -81,42 +164,60 @@ fn extract_node<'a>(
     }
 
     if TYPE_NODE_TYPES.contains(&node.kind()) {
-        if let Some((type_name, code, span)) = type_name_and_code(node, source) {
+        if let Some(extracted) = type_name_and_code(node, source, inlined_ids) {
+            let namespace = find_nearest_namespace(node, source);
+            let ns_line = cpp_namespace_prefix(namespace.as_deref());
             let fields = CppFields {
-                class_name: Some(type_name),
-                namespace: find_nearest_namespace(node, source),
+                class_name: Some(extracted.name),
+                namespace,
                 ..Default::default()
             };
-            chunks.push(member_chunk(
+            let mut chunk = member_chunk(
                 file_path,
                 fields,
-                code,
+                prepend_namespace_line(extracted.code, ns_line.as_deref()),
                 node.kind(),
                 deps,
                 CodeChunkKind::Cpp,
-            ));
-            spans.push(span);
+            );
+            chunk.keep_whole = extracted.keep_whole;
+            chunks.push(chunk);
+            spans.push(extracted.span);
+            if extracted.skip_children {
+                return true;
+            }
         }
     }
+
+    false
 }
 
-/// Name and code of a class/struct definition. Handles the misparse where
-/// `class MACRO RealName { ... }` is wrapped by a parent `function_definition`
-/// whose identifier child carries the real class name. Forward declarations
-/// (no `body`) and unnamed types return `None`.
+struct CppTypeExtraction {
+    name: String,
+    code: String,
+    span: (usize, usize),
+    keep_whole: bool,
+    skip_children: bool,
+}
+
 fn type_name_and_code<'a>(
     node: &Node<'a>,
     source: &[u8],
-) -> Option<(String, String, (usize, usize))> {
+    inlined_ids: &mut HashSet<usize>,
+) -> Option<CppTypeExtraction> {
     if let Some(parent) = node.parent() {
         if parent.kind() == "function_definition" && is_class_macro_misparse(&parent) {
             if let Some(id) = find_child_of_kind(&parent, "identifier") {
                 let span_node = enclosing_template(&parent);
-                return Some((
-                    node_text(&id, source),
-                    node_text(&span_node, source),
-                    (span_node.start_byte(), span_node.end_byte()),
-                ));
+                let text = node_text(&span_node, source);
+                let small = is_small_class_verbatim(&text);
+                return Some(CppTypeExtraction {
+                    name: node_text(&id, source),
+                    code: text,
+                    span: (span_node.start_byte(), span_node.end_byte()),
+                    keep_whole: false,
+                    skip_children: small,
+                });
             }
         }
     }
@@ -126,17 +227,40 @@ fn type_name_and_code<'a>(
         return None;
     }
     let span_node = enclosing_template(node);
-    let outline = cpp_class_outline(node, &body, source);
+    let full_text = node_text(&span_node, source);
+    let is_iface = is_pure_virtual_interface(&name, &body, source);
+    if is_iface || is_small_class_verbatim(&full_text) {
+        return Some(CppTypeExtraction {
+            name,
+            code: full_text,
+            span: (span_node.start_byte(), span_node.end_byte()),
+            keep_whole: is_iface,
+            skip_children: true,
+        });
+    }
+    let outline = cpp_class_outline(node, &body, &name, source, inlined_ids);
     let code = if span_node.id() != node.id() {
         let tpl_prefix = byte_slice_text(source, span_node.start_byte(), node.start_byte());
         format!("{}\n{outline}", tpl_prefix.trim_end())
     } else {
         outline
     };
-    Some((name, code, (span_node.start_byte(), span_node.end_byte())))
+    Some(CppTypeExtraction {
+        name,
+        code,
+        span: (span_node.start_byte(), span_node.end_byte()),
+        keep_whole: false,
+        skip_children: false,
+    })
 }
 
-fn cpp_class_outline<'a>(node: &Node<'a>, body: &Node<'a>, source: &[u8]) -> String {
+fn cpp_class_outline<'a>(
+    node: &Node<'a>,
+    body: &Node<'a>,
+    class_name: &str,
+    source: &[u8],
+    inlined_ids: &mut HashSet<usize>,
+) -> String {
     let mut has_inline_bodies = false;
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
@@ -153,6 +277,7 @@ fn cpp_class_outline<'a>(node: &Node<'a>, body: &Node<'a>, source: &[u8]) -> Str
     let header = compact_signature(&byte_slice_text(source, node.start_byte(), body.start_byte()));
     let mut always_lines: Vec<String> = Vec::new();
     let mut member_lines: Vec<String> = Vec::new();
+    let mut budget_used = header.chars().count() + 4;
 
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
@@ -168,14 +293,23 @@ fn cpp_class_outline<'a>(node: &Node<'a>, body: &Node<'a>, source: &[u8]) -> Str
                     member_lines.push(line);
                 }
             }
-            "field_declaration" | "alias_declaration" | "type_definition" | "using_declaration" => {
+            "field_declaration"
+            | "alias_declaration"
+            | "type_definition"
+            | "using_declaration"
+            | "static_assert_declaration"
+            | "friend_declaration"
+            | "declaration" => {
                 let text = compact_signature(&node_text(&child, source));
                 if !text.is_empty() {
+                    budget_used += text.chars().count() + 5;
                     always_lines.push(text);
                 }
             }
-            kind if FUNCTION_NODE_TYPES.contains(&kind) => {
-                let sig = signature_before_body(&child, child.child_by_field_name("body"), source);
+            "template_declaration" => {
+                let inner_fn = find_child_of_kind(&child, "function_definition");
+                let body_node = inner_fn.as_ref().and_then(|f| f.child_by_field_name("body"));
+                let sig = signature_before_body(&child, body_node, source);
                 if !sig.is_empty() {
                     let line = if sig.ends_with(';') {
                         sig
@@ -183,6 +317,38 @@ fn cpp_class_outline<'a>(node: &Node<'a>, body: &Node<'a>, source: &[u8]) -> Str
                         format!("{sig};")
                     };
                     member_lines.push(line);
+                }
+            }
+            "class_specifier" | "struct_specifier" | "enum_specifier" => {
+                let sig = signature_before_body(&child, child.child_by_field_name("body"), source);
+                if !sig.is_empty() {
+                    member_lines.push(format!("{sig} {{ ... }};"));
+                }
+            }
+            kind if FUNCTION_NODE_TYPES.contains(&kind) => {
+                let text = node_text(&child, source);
+                let is_ctor = is_cpp_constructor(&child, class_name, source);
+                let cost = text.chars().count() + 5;
+                let inline_ctor = is_ctor
+                    && text.chars().count() <= MAX_INLINE_CTOR_CHARS
+                    && (always_lines.is_empty() || budget_used + cost <= MAX_CLASS_OUTLINE_CHARS);
+                let inline_trivial = is_trivial_member_text(&text)
+                    && budget_used + cost <= MAX_CLASS_OUTLINE_CHARS;
+                if inline_ctor || inline_trivial {
+                    budget_used += cost;
+                    always_lines.push(text);
+                    inlined_ids.insert(child.id());
+                } else {
+                    let sig =
+                        signature_before_body(&child, child.child_by_field_name("body"), source);
+                    if !sig.is_empty() {
+                        let line = if sig.ends_with(';') {
+                            sig
+                        } else {
+                            format!("{sig};")
+                        };
+                        member_lines.push(line);
+                    }
                 }
             }
             _ => {}

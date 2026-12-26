@@ -283,6 +283,7 @@ pub fn new_chunk(
         dependencies: deps.to_vec(),
         created_at: now_iso(),
         kind,
+        keep_whole: false,
     }
 }
 
@@ -478,7 +479,7 @@ pub fn make_remainder_chunk(
     dependencies: &[String],
 ) -> Option<CodeChunk> {
     let code = build_remainder_code(source_bytes, spans);
-    if code.trim().is_empty() {
+    if code.trim().is_empty() || is_boilerplate_only_remainder(&code) {
         return None;
     }
     Some(CodeChunk {
@@ -490,7 +491,222 @@ pub fn make_remainder_chunk(
         dependencies: dependencies.to_vec(),
         created_at: now_iso(),
         kind: CodeChunkKind::Generic,
+        keep_whole: false,
     })
+}
+
+fn strip_comments_for_boilerplate(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        if in_block_comment {
+            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        let ch = code[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_namespace_header_line(line: &str) -> bool {
+    let rest = if let Some(r) = line.strip_prefix("export ") {
+        r.trim_start()
+    } else {
+        line
+    };
+    let Some(name_part) = rest.strip_prefix("namespace ") else {
+        return false;
+    };
+    let name_part = name_part
+        .trim()
+        .trim_end_matches('{')
+        .trim_end_matches(';')
+        .trim();
+    !name_part.is_empty()
+        && name_part
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+}
+
+fn is_boilerplate_directive(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.chars()
+        .all(|c| matches!(c, '{' | '}' | ';' | '(' | ')' | ',' | ':'))
+    {
+        return true;
+    }
+    if matches!(
+        t,
+        "'use strict';"
+            | "'use strict'"
+            | "\"use strict\";"
+            | "\"use strict\""
+            | "'use client';"
+            | "'use client'"
+            | "\"use client\";"
+            | "\"use client\""
+            | "'use server';"
+            | "'use server'"
+            | "\"use server\";"
+            | "\"use server\""
+            | "public:"
+            | "private:"
+            | "protected:"
+    ) {
+        return true;
+    }
+    if t.starts_with("#include ")
+        || t.starts_with("#include<")
+        || t.starts_with("#include\"")
+        || t.starts_with("#pragma once")
+        || t.starts_with("#ifndef ")
+        || t.starts_with("#endif")
+        || t.starts_with("#![")
+        || t.starts_with("using ")
+        || t.starts_with("global using ")
+        || t.starts_with("package ")
+        || t.starts_with("import ")
+        || t.starts_with("from ")
+        || t.starts_with("use ")
+        || t.starts_with("pub use ")
+        || t.starts_with("pub(crate) use ")
+        || t.starts_with("pub(super) use ")
+        || t.starts_with("extern crate ")
+        || t.starts_with("mod ")
+        || t.starts_with("pub mod ")
+        || t.starts_with("pub(crate) mod ")
+        || t.starts_with("pub(super) mod ")
+        || t.starts_with("export * ")
+        || t.starts_with("export type * ")
+        || t.starts_with("export {")
+        || t.starts_with("export type {")
+        || t.starts_with("module.exports =")
+    {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("#define ") {
+        let mut parts = rest.split_whitespace();
+        if let (Some(ident), None) = (parts.next(), parts.next()) {
+            return ident.chars().all(|c| c.is_alphanumeric() || c == '_');
+        }
+        return false;
+    }
+    if is_namespace_header_line(t) {
+        return true;
+    }
+    if t.starts_with('#')
+        && !t.starts_with("#if")
+        && !t.starts_with("#elif")
+        && !t.starts_with("#else")
+        && !t.starts_with("#define")
+        && !t.starts_with("#undef")
+        && !t.starts_with("#error")
+        && !t.starts_with("#warning")
+        && !t.starts_with("#line")
+        && !t.starts_with("#[")
+    {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("export default ") {
+        let ident = rest.trim().trim_end_matches(';').trim();
+        return !ident.is_empty()
+            && ident
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    }
+    false
+}
+
+pub fn is_boilerplate_only_remainder(code: &str) -> bool {
+    let stripped = strip_comments_for_boilerplate(code);
+    let mut brace_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
+    let mut in_multiline = false;
+    let mut saw_any_non_empty = false;
+
+    for raw_line in stripped.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_any_non_empty = true;
+
+        if in_multiline {
+            for ch in line.chars() {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -= 1,
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    _ => {}
+                }
+            }
+            if brace_depth <= 0 && paren_depth <= 0 {
+                in_multiline = false;
+                brace_depth = 0;
+                paren_depth = 0;
+            }
+            continue;
+        }
+
+        if line.starts_with("import ")
+            || line.starts_with("from ")
+            || line.starts_with("export {")
+            || line.starts_with("export type {")
+            || line.starts_with("use ")
+            || line.starts_with("pub use ")
+            || line.starts_with("pub(crate) use ")
+            || line.starts_with("pub(super) use ")
+        {
+            for ch in line.chars() {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth -= 1,
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    _ => {}
+                }
+            }
+            if brace_depth > 0 || paren_depth > 0 {
+                in_multiline = true;
+            }
+            continue;
+        }
+
+        if !is_boilerplate_directive(line) {
+            return false;
+        }
+    }
+
+    saw_any_non_empty || code.trim().is_empty()
 }
 
 /// Lossy UTF-8 decode of `source[start..end]`. Returns empty string when the
@@ -561,7 +777,60 @@ pub fn strip_js_import_source(value: &str) -> String {
     value.to_string()
 }
 
-pub const MAX_CLASS_OUTLINE_CHARS: usize = 1_400;
+pub const SMALL_CLASS_MAX_CHARS: usize = 2_000;
+pub const MAX_CLASS_OUTLINE_CHARS: usize = 2_600;
+pub const MAX_INLINE_CTOR_CHARS: usize = 1_800;
+pub const TRIVIAL_MEMBER_MAX_CHARS: usize = 160;
+pub const TRIVIAL_MEMBER_MAX_LINES: usize = 3;
+
+pub fn is_small_class_verbatim(text: &str) -> bool {
+    text.chars().count() <= SMALL_CLASS_MAX_CHARS
+}
+
+pub fn is_trivial_member_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.chars().count() <= TRIVIAL_MEMBER_MAX_CHARS
+        && trimmed.lines().count() <= TRIVIAL_MEMBER_MAX_LINES
+}
+
+pub fn prepend_namespace_line(code: String, namespace_line: Option<&str>) -> String {
+    match namespace_line.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ns) if !code.trim_start().starts_with(ns) => format!("{ns}\n\n{code}"),
+        _ => code,
+    }
+}
+
+pub fn format_indented_block(text: &str, indent: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() == 1 {
+        return format!("{indent}{}", lines[0].trim());
+    }
+    let min_indent = lines
+        .iter()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(lines.len());
+    out.push(format!("{indent}{}", lines[0].trim()));
+    for line in &lines[1..] {
+        if line.trim().is_empty() {
+            out.push(String::new());
+        } else {
+            let cut = min_indent.min(line.len() - line.trim_start().len());
+            out.push(format!("{indent}{}", &line[cut..]));
+        }
+    }
+    out.join("\n")
+}
 
 pub fn compact_signature(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -617,21 +886,18 @@ pub fn assemble_class_outline(
     let mut always_omitted = 0usize;
     let mut emitted_always = 0usize;
     for item in always_lines {
-        for line in item.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let formatted = format!("    {trimmed}");
-            let next_len = formatted.chars().count() + 1;
-            if emitted_always > 0 && total_chars + next_len > MAX_CLASS_OUTLINE_CHARS {
-                always_omitted += 1;
-                continue;
-            }
-            total_chars += next_len;
-            emitted_always += 1;
-            out.push(formatted);
+        let block = format_indented_block(item, "    ");
+        if block.is_empty() {
+            continue;
         }
+        let next_len = block.chars().count() + 1;
+        if emitted_always > 0 && total_chars + next_len > MAX_CLASS_OUTLINE_CHARS {
+            always_omitted += 1;
+            continue;
+        }
+        total_chars += next_len;
+        emitted_always += 1;
+        out.push(block);
     }
 
     let non_empty_members: Vec<&str> = member_lines
@@ -786,5 +1052,33 @@ mod tests {
         assert_eq!(strip_js_import_source("'foo'"), "foo");
         assert_eq!(strip_js_import_source("`foo`"), "foo");
         assert_eq!(strip_js_import_source("foo"), "foo");
+    }
+
+    #[test]
+    fn boilerplate_remainder_detection_works_across_languages() {
+        assert!(is_boilerplate_only_remainder(
+            "using System;\nusing BFG.Core;\nnamespace BFG.Domain;\n"
+        ));
+        assert!(is_boilerplate_only_remainder(
+            "#pragma once\n#ifndef FOO_H\n#define FOO_H\n#include <string>\nnamespace foo {\n}\n#endif\n"
+        ));
+        assert!(is_boilerplate_only_remainder(
+            "import {\n  Foo,\n  Bar,\n} from './types';\nexport { Foo };\n"
+        ));
+        assert!(is_boilerplate_only_remainder(
+            "from typing import (\n    Dict,\n    List,\n)\n"
+        ));
+        assert!(is_boilerplate_only_remainder(
+            "use crate::ops::{\n    Add,\n    Sub,\n};\nmod sub;\n"
+        ));
+        assert!(!is_boilerplate_only_remainder(
+            "#define MAX_ITEMS 64\n#include <stdio.h>\n"
+        ));
+        assert!(!is_boilerplate_only_remainder(
+            "import foo from 'bar';\nexport const ANSWER = 42;\n"
+        ));
+        assert!(!is_boilerplate_only_remainder(
+            "Console.WriteLine(\"top-level\");\n"
+        ));
     }
 }

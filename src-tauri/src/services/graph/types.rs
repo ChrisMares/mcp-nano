@@ -62,14 +62,20 @@ impl NodeKind {
     pub fn is_container(self) -> bool {
         matches!(
             self,
-            NodeKind::Class
+            NodeKind::File
+                | NodeKind::Class
                 | NodeKind::Interface
                 | NodeKind::Struct
                 | NodeKind::Trait
                 | NodeKind::Protocol
                 | NodeKind::Module
+                | NodeKind::Namespace
                 | NodeKind::Enum
         )
+    }
+
+    pub fn is_callable(self) -> bool {
+        matches!(self, NodeKind::Function | NodeKind::Method | NodeKind::Component)
     }
 }
 
@@ -233,6 +239,59 @@ impl FromStr for RefStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeMetrics {
+    pub sloc: i64,
+    pub cyclomatic: i64,
+    pub cognitive: i64,
+    pub max_nesting: i64,
+    pub param_count: i64,
+    pub symbol_count: i64,
+    pub total_cyclomatic: i64,
+    pub total_cognitive: i64,
+    pub fan_in: i64,
+    pub fan_out: i64,
+    pub impact_count: i64,
+    pub pagerank: f64,
+    pub in_cycle: bool,
+    pub cycle_size: i64,
+    pub hotspot_score: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeSortBy {
+    #[default]
+    Degree,
+    Hotspot,
+    Cognitive,
+    Cyclomatic,
+    Nesting,
+    Impact,
+    FanIn,
+    Pagerank,
+    Cycles,
+}
+
+impl FromStr for NodeSortBy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "degree" => Ok(NodeSortBy::Degree),
+            "hotspot" => Ok(NodeSortBy::Hotspot),
+            "cognitive" => Ok(NodeSortBy::Cognitive),
+            "cyclomatic" => Ok(NodeSortBy::Cyclomatic),
+            "nesting" => Ok(NodeSortBy::Nesting),
+            "impact" => Ok(NodeSortBy::Impact),
+            "fan_in" => Ok(NodeSortBy::FanIn),
+            "pagerank" => Ok(NodeSortBy::Pagerank),
+            "cycles" => Ok(NodeSortBy::Cycles),
+            other => Err(format!("unknown NodeSortBy: {other}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: String,
@@ -259,6 +318,8 @@ pub struct GraphNode {
     pub type_parameters: Vec<String>,
     pub return_type: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub metrics: NodeMetrics,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

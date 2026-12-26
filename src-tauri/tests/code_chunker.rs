@@ -117,7 +117,11 @@ fn rust_extracts_dependencies_and_fmt_chunk() {
     assert!(!chunks.is_empty());
     let fmt = chunks
         .iter()
-        .find(|c| matches!(&c.kind, CodeChunkKind::Rust(f) if f.function_name.as_deref() == Some("fmt")))
+        .find(|c| {
+            matches!(&c.kind, CodeChunkKind::Rust(f)
+                if f.class_name.as_deref() == Some("Wrapping<T>")
+                    && (f.function_name.as_deref() == Some("fmt") || c.code.contains("fn fmt")))
+        })
         .expect("missing fmt");
     let CodeChunkKind::Rust(f) = &fmt.kind else {
         panic!()
@@ -357,20 +361,17 @@ fn java_methods_types_and_poco() {
 #[test]
 fn js_functions_class_method_and_remainder() {
     let chunks = chunk_file(&sample("sample_js.js"), "test_repo");
-    for name in ["isBuffer", "forEach", "findKey", "merge", "getFullName"] {
+    for name in ["isBuffer", "forEach", "findKey", "merge"] {
         assert!(
             chunks.iter().any(|c| matches!(&c.kind, CodeChunkKind::JavaScript(f) if f.function_name.as_deref() == Some(name))),
             "missing {name}"
         );
     }
-    let full = chunks
+    let profile = chunks
         .iter()
-        .find(|c| matches!(&c.kind, CodeChunkKind::JavaScript(f) if f.function_name.as_deref() == Some("getFullName")))
-        .unwrap();
-    let CodeChunkKind::JavaScript(f) = &full.kind else {
-        panic!()
-    };
-    assert_eq!(f.class_name.as_deref(), Some("CustomerProfile"));
+        .find(|c| matches!(&c.kind, CodeChunkKind::JavaScript(f) if f.class_name.as_deref() == Some("CustomerProfile")))
+        .expect("CustomerProfile");
+    assert!(profile.code.contains("getFullName"));
     let rem = chunks
         .iter()
         .find(|c| c.r#type == "file_remainder")
@@ -382,11 +383,15 @@ fn js_functions_class_method_and_remainder() {
 #[test]
 fn ts_functions_types_and_poco_interface() {
     let chunks = chunk_file(&sample("sample_ts.ts"), "test_repo");
-    for name in ["makeIssue", "addIssueToContext", "mergeArray"] {
+    for name in ["makeIssue", "addIssueToContext"] {
         assert!(chunks.iter().any(|c| {
             matches!(&c.kind, CodeChunkKind::TypeScript(f) if f.function_name.as_deref() == Some(name))
         }));
     }
+    assert!(chunks.iter().any(|c| {
+        matches!(&c.kind, CodeChunkKind::TypeScript(f) if f.class_name.as_deref() == Some("ParseStatus"))
+            && c.code.contains("mergeArray")
+    }));
     let make = chunks
         .iter()
         .find(|c| matches!(&c.kind, CodeChunkKind::TypeScript(f) if f.function_name.as_deref() == Some("makeIssue")))
@@ -459,9 +464,7 @@ fn react_components_hooks_export_and_inner() {
         c.r#type == "function"
             && matches!(&c.kind, CodeChunkKind::React(f) if f.component_name.as_deref() == Some("helper2"))
     }));
-    let rem = inner.iter().find(|c| c.r#type == "file_remainder").unwrap();
-    assert!(!rem.code.contains("function Widget"));
-    assert!(rem.code.contains("import"));
+    assert!(inner.iter().all(|c| c.r#type != "file_remainder"));
 }
 
 // ---------------------------------------------------------------------------
@@ -545,8 +548,8 @@ fn csharp_records_struct_enum_poco_and_modern() {
     assert!(types.contains("interface_declaration"));
     assert!(types.contains("record_declaration"));
     assert!(types.contains("enum_declaration"));
-    assert!(modern.iter().any(|c| matches!(&c.kind, CodeChunkKind::CSharp(f) if f.function_name.as_deref() == Some("CalculateTotal"))));
-    assert!(modern.iter().any(|c| matches!(&c.kind, CodeChunkKind::CSharp(f) if f.function_name.as_deref() == Some("IsValid"))));
+    assert!(modern.iter().any(|c| c.code.contains("CalculateTotal")));
+    assert!(modern.iter().any(|c| c.code.contains("IsValid")));
     assert!(modern.iter().any(|c| matches!(&c.kind, CodeChunkKind::CSharp(f) if f.interface_name.as_deref() == Some("IOrderRepository"))));
 }
 
@@ -606,12 +609,15 @@ fn python_functions_classes_signatures_and_remainder() {
         "control_flow",
     ] {
         assert!(
-            chunks.iter().any(|c| matches!(&c.kind, CodeChunkKind::Python(f) if f.function_name.as_deref() == Some(name))),
+            chunks.iter().any(|c| {
+                matches!(&c.kind, CodeChunkKind::Python(f) if f.function_name.as_deref() == Some(name))
+                    || c.code.contains(&format!("def {name}("))
+            }),
             "missing {name}"
         );
     }
     assert!(chunks.iter().any(|c| matches!(&c.kind, CodeChunkKind::Python(f) if f.class_name.as_deref() == Some("Service"))));
-    assert!(chunks.iter().any(|c| matches!(&c.kind, CodeChunkKind::Python(f) if f.class_name.as_deref() == Some("LocalFormatter"))));
+    assert!(chunks.iter().any(|c| c.code.contains("class LocalFormatter")));
 
     let describe = chunks
         .iter()
@@ -652,9 +658,9 @@ fn python_functions_classes_signatures_and_remainder() {
     assert_eq!(props.get("name"), Some(&"str"));
     assert_eq!(props.get("cache"), Some(&""));
     assert!(!props.contains_key("Alias"));
-    assert!(service.code.contains("def __init__(self, name: str, /, *, active: bool = True) -> None: ..."));
-    assert!(service.code.contains("@classmethod def create(cls, raw: str) -> Service[str]: ..."));
-    assert!(!service.code.contains("self.active = active"));
+    assert!(service.code.contains("def __init__(self, name: str, /, *, active: bool = True) -> None:"));
+    assert!(service.code.contains("self.active = active"));
+    assert!(service.code.contains("def create(cls, raw: str) -> Service[str]:"));
 
     let values = chunks
         .iter()
@@ -698,7 +704,8 @@ fn python_realworld_sources() {
         assert!(
             chunks.iter().any(|c| {
                 matches!(&c.kind, CodeChunkKind::Python(f)
-                if f.function_name.as_deref() == Some(fn_name)
+                if (f.function_name.as_deref() == Some(fn_name)
+                    || (class_name.is_some() && c.code.contains(&format!("def {fn_name}("))))
                 && (class_name.is_none() || f.class_name.as_deref() == class_name))
             }),
             "{file}"
@@ -917,14 +924,11 @@ fn cpp_class_in_dot_h_header_gets_a_class_chunk_and_member_symbols() {
         "forward declarations must not become chunks"
     );
 
-    let method = chunks
+    let cls = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("isRestored"))
-        .expect("inline method chunk");
-    assert_eq!(
-        method.qualified_symbol().as_deref(),
-        Some("SessionImpl::isRestored")
-    );
+        .find(|c| c.symbol().as_deref() == Some("SessionImpl"))
+        .expect("SessionImpl class chunk");
+    assert!(cls.code.contains("isRestored"));
 }
 
 // ---------------------------------------------------------------------------
@@ -954,11 +958,8 @@ fn java_record_is_a_type_chunk_with_components() {
         .as_str()
         .unwrap()
         .contains("x"));
-    let sum = chunks
-        .iter()
-        .find(|c| c.symbol().as_deref() == Some("sum"))
-        .expect("sum method");
-    assert_eq!(sum.qualified_symbol().as_deref(), Some("Point.sum"));
+    assert!(record.code.contains("public int sum() { return x + y; }"));
+    assert!(chunks.iter().all(|c| c.symbol().as_deref() != Some("sum")));
 }
 
 #[test]
@@ -967,14 +968,11 @@ fn csharp_async_generic_return_type() {
         "a.cs",
         "using System.Collections.Generic;\npublic class Repository<T> where T : class { public async Task<T> GetAsync(int id) { return await Task.FromResult<T>(default); } }\n",
     );
-    let m = chunks
+    let repo = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("GetAsync"))
-        .expect("GetAsync");
-    assert_eq!(
-        m.chunk_metadata()["return_type"].as_str().unwrap(),
-        "Task<T>"
-    );
+        .find(|c| c.symbol().as_deref() == Some("Repository"))
+        .expect("Repository");
+    assert!(repo.code.contains("Task<T> GetAsync(int id)"));
 }
 
 #[test]
@@ -1070,17 +1068,17 @@ fn rust_type_alias_and_self_parameter() {
     assert!(chunks
         .iter()
         .any(|c| c.symbol().as_deref() == Some("Meters")));
-    let greet = chunks
+    let impl_chunk = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("greet"))
-        .unwrap();
-    assert!(matches!(&greet.kind, CodeChunkKind::Rust(f) if f.parameters[0].r#type == "&"));
+        .find(|c| c.r#type == "impl_item" && c.symbol().as_deref() == Some("MyType"))
+        .expect("impl MyType");
+    assert!(impl_chunk.code.contains("fn greet(&self) -> String"));
     let chunks = chunk_src("a.rs", "impl A { fn change(&mut self) {} }");
-    let change = chunks
+    let impl_a = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("change"))
-        .unwrap();
-    assert!(matches!(&change.kind, CodeChunkKind::Rust(f) if f.parameters[0].r#type == "&mut"));
+        .find(|c| c.r#type == "impl_item" && c.symbol().as_deref() == Some("A"))
+        .expect("impl A");
+    assert!(impl_a.code.contains("fn change(&mut self)"));
 }
 
 #[test]
@@ -1103,9 +1101,8 @@ fn react_memo_uses_first_argument_and_only_collects_hooks() {
         .find(|c| c.symbol().as_deref() == Some("Card"))
         .unwrap();
     assert_eq!(card.chunk_metadata()["hooks_used"], "useState");
-    assert!(!chunks
-        .iter()
-        .any(|c| matches!(c.symbol().as_deref(), Some("username" | "Other"))));
+    assert!(!chunks.iter().any(|c| c.symbol().as_deref() == Some("username")));
+    assert!(chunks.iter().any(|c| c.symbol().as_deref() == Some("Other")));
 }
 
 #[test]
@@ -1141,14 +1138,11 @@ fn cpp_operator_name_and_reference_return() {
         "a.cpp",
         "class Counter { public: Counter& operator++() { return *this; } };\n",
     );
-    let op = chunks
+    let cls = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("operator++"))
-        .unwrap();
-    assert_eq!(
-        op.chunk_metadata()["return_type"].as_str().unwrap(),
-        "Counter&"
-    );
+        .find(|c| c.symbol().as_deref() == Some("Counter"))
+        .expect("Counter");
+    assert!(cls.code.contains("Counter& operator++()"));
     let chunks = chunk_src("move.cpp", "Widget&& take() { return std::move(value); }");
     let take = chunks
         .iter()
@@ -1163,13 +1157,12 @@ fn python_typed_parameter_metadata() {
         "a.py",
         "from dataclasses import dataclass\n@dataclass\nclass User:\n    name: str\n    async def fetch(self, key: str) -> dict[str, object]: return {}\n",
     );
-    let fetch = chunks
+    let user = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("fetch"))
-        .unwrap();
-    let embed = fetch.chunk_embedding_text();
-    assert!(embed.contains("key: str"), "{embed}");
-    assert!(!embed.contains("key:key"), "{embed}");
+        .find(|c| c.symbol().as_deref() == Some("User"))
+        .expect("User");
+    assert!(user.code.contains("key: str"));
+    assert!(user.code.contains("async def fetch"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,14 +1189,12 @@ fn realworld_serde_de_mod_traits_and_impls() {
             "missing {name}"
         );
     }
-    let deserialize = chunks
+    let deserialize_trait = chunks
         .iter()
-        .find(|c| c.symbol().as_deref() == Some("deserialize_in_place"))
-        .expect("deserialize_in_place");
-    assert_eq!(
-        deserialize.qualified_symbol().as_deref(),
-        Some("Deserialize::deserialize_in_place")
-    );
+        .find(|c| c.r#type == "trait_item" && c.symbol().as_deref() == Some("Deserialize"))
+        .expect("Deserialize trait");
+    assert!(deserialize_trait.keep_whole);
+    assert!(deserialize_trait.code.contains("fn deserialize_in_place"));
 }
 
 #[test]
@@ -1237,14 +1228,11 @@ fn realworld_fmt_os_cpp_classes_and_members() {
     assert!(chunks
         .iter()
         .any(|c| c.symbol().as_deref() == Some("utf8_system_category")));
-    let name = chunks
+    let cat = chunks
         .iter()
-        .find(|c| c.qualified_symbol().as_deref() == Some("utf8_system_category::name"))
-        .expect("name()");
-    assert_eq!(
-        name.chunk_metadata()["return_type"].as_str().unwrap(),
-        "char*"
-    );
+        .find(|c| c.symbol().as_deref() == Some("utf8_system_category"))
+        .expect("utf8_system_category");
+    assert!(cat.code.contains("name()"));
 }
 
 #[test]
@@ -1272,7 +1260,7 @@ fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
     );
     for i in 0..45 {
         py_src.push_str(&format!(
-            "    def query_item_{i}(self, item_id: int) -> dict | None:\n        return self._session.get({i})\n\n"
+            "    def query_item_{i}(self, item_id: int) -> dict | None:\n        record = self._session.get({i})\n        if record is None:\n            return None\n        return record.to_dict()\n\n"
         ));
     }
     std::fs::write(&py_path, py_src).unwrap();
@@ -1285,13 +1273,13 @@ fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
         })
         .expect("MatrixRepository class chunk");
     assert!(py_cls.code.contains("Persists watchlists, alerts, and dashboards."));
-    assert!(py_cls.code.contains("def __init__(self, session: Session) -> None: ..."));
+    assert!(py_cls.code.contains("def __init__(self, session: Session) -> None:"));
+    assert!(py_cls.code.contains("self._session = session"));
     assert!(py_cls.code.contains("def query_item_0(self, item_id: int) -> dict | None: ..."));
     assert!(py_cls.code.contains("# ... (+"));
-    assert!(!py_cls.code.contains("self._session = session"));
-    assert!(!py_cls.code.contains("self._session.get("));
+    assert!(!py_cls.code.contains("record.to_dict()"));
 
-    // 2. C#: service class with DI field + constructor + methods (no properties)
+    // 2. C#: small service class is kept verbatim with constructor + method body
     let cs_path = dir.path().join("PimCoreManager.cs");
     std::fs::write(
         &cs_path,
@@ -1308,11 +1296,10 @@ fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
         .find(|c| c.r#type == "class_declaration")
         .expect("C# class chunk");
     assert!(cs_cls.code.contains("private readonly IDbContext _db;"));
-    assert!(cs_cls.code.contains("public PimCoreManager(IDbContext db);"));
-    assert!(cs_cls.code.contains("public Task<string> GetProductAsync(int id);"));
-    assert!(!cs_cls.code.contains("_db.Find(id)"));
+    assert!(cs_cls.code.contains("public PimCoreManager(IDbContext db) { _db = db; }"));
+    assert!(cs_cls.code.contains("_db.Find(id)"));
 
-    // 3. TypeScript: class_declaration emits class outline chunk + individual methods
+    // 3. TypeScript: small class is kept verbatim
     let ts_path = dir.path().join("user_service.ts");
     std::fs::write(
         &ts_path,
@@ -1332,11 +1319,10 @@ fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
         })
         .expect("TS class_declaration chunk");
     assert!(ts_cls.code.contains("private readonly client: AuthClient;"));
-    assert!(ts_cls.code.contains("constructor(client: AuthClient);"));
-    assert!(ts_cls.code.contains("async fetchUser(id: string): Promise<User>;"));
-    assert!(!ts_cls.code.contains("this.client.get(id)"));
+    assert!(ts_cls.code.contains("constructor(client: AuthClient) { this.client = client; }"));
+    assert!(ts_cls.code.contains("this.client.get(id)"));
 
-    // 4. Java: class_declaration with methods emits outline without method bodies
+    // 4. Java: small class is kept verbatim
     let java_path = dir.path().join("OrderRepo.java");
     std::fs::write(
         &java_path,
@@ -1353,11 +1339,10 @@ fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
         .find(|c| c.r#type == "class_declaration")
         .expect("Java class_declaration chunk");
     assert!(java_cls.code.contains("private final Db db;"));
-    assert!(java_cls.code.contains("public OrderRepo(Db db);"));
-    assert!(java_cls.code.contains("public Order findById(long id);"));
-    assert!(!java_cls.code.contains("db.query(id)"));
+    assert!(java_cls.code.contains("public OrderRepo(Db db) { this.db = db; }"));
+    assert!(java_cls.code.contains("db.query(id)"));
 
-    // 5. C++: class with inline method bodies emits outline without method bodies
+    // 5. C++: small class is kept verbatim
     let cpp_path = dir.path().join("cache.hpp");
     std::fs::write(
         &cpp_path,
@@ -1374,8 +1359,7 @@ fn class_outlines_across_python_csharp_ts_js_java_and_cpp() {
         .find(|c| c.r#type == "class_specifier")
         .expect("C++ class_specifier chunk");
     assert!(cpp_cls.code.contains("int capacity;"));
-    assert!(cpp_cls.code.contains("int get(int key);"));
-    assert!(!cpp_cls.code.contains("return key * 2"));
+    assert!(cpp_cls.code.contains("return key * 2"));
 }
 
 #[test]
@@ -1442,9 +1426,11 @@ fn realworld_dotnet_list_methods() {
     assert!(chunks
         .iter()
         .any(|c| c.qualified_symbol().as_deref() == Some("List.BinarySearch")));
-    assert!(chunks
-        .iter()
-        .any(|c| c.qualified_symbol().as_deref() == Some("List.AsReadOnly")));
+    assert!(chunks.iter().any(|c| {
+        c.r#type == "class_declaration"
+            && c.symbol().as_deref() == Some("List")
+            && c.code.contains("AsReadOnly")
+    }));
 }
 
 #[test]
@@ -1453,15 +1439,12 @@ fn realworld_requests_models_python() {
     assert!(chunks
         .iter()
         .any(|c| c.symbol().as_deref() == Some("Request")));
-    let hook = chunks
+    let mixin = chunks
         .iter()
-        .find(|c| c.qualified_symbol().as_deref() == Some("RequestHooksMixin.register_hook"))
-        .expect("register_hook");
-    assert!(
-        hook.chunk_embedding_text().contains("event: str"),
-        "{}",
-        hook.chunk_embedding_text()
-    );
+        .find(|c| c.symbol().as_deref() == Some("RequestHooksMixin"))
+        .expect("RequestHooksMixin");
+    assert!(mixin.code.contains("def register_hook"));
+    assert!(mixin.code.contains("event: str"));
 }
 
 #[test]
@@ -1612,10 +1595,14 @@ fn review_regression_sql_csharp_java_cpp_react_js_python_chunkers() {
     )
     .unwrap();
     let cs_c = chunk_file(&cs_path, "test_repo");
-    assert!(cs_c.iter().any(|c| c.r#type == "constructor_declaration" && c.code.contains("Value = v;")));
-    assert!(cs_c.iter().any(|c| c.r#type == "operator_declaration"));
-    assert!(cs_c.iter().any(|c| c.r#type == "indexer_declaration"));
-    assert!(cs_c.iter().any(|c| matches!(c.r#type.as_str(), "event_declaration" | "event_field_declaration")));
+    let box_cls = cs_c
+        .iter()
+        .find(|c| c.r#type == "class_declaration" && c.symbol().as_deref() == Some("Box"))
+        .expect("Box class");
+    assert!(box_cls.code.contains("Value = v;"));
+    assert!(box_cls.code.contains("operator +"));
+    assert!(box_cls.code.contains("this[int i]"));
+    assert!(box_cls.code.contains("event Action Changed"));
     assert!(cs_c.iter().any(|c| c.r#type == "file_remainder" && c.code.contains("top-level")));
     assert!(cs_c[0].dependencies.contains(&"System.Text".to_string()));
 
@@ -1630,10 +1617,13 @@ fn review_regression_sql_csharp_java_cpp_react_js_python_chunkers() {
     )
     .unwrap();
     let java_c = chunk_file(&java_path, "test_repo");
-    let log_m = java_c.iter().find(|c| c.r#type == "method_declaration").expect("log");
-    let CodeChunkKind::Java(jf) = &log_m.kind else { panic!() };
+    let varargs_cls = java_c
+        .iter()
+        .find(|c| c.r#type == "class_declaration" && c.symbol().as_deref() == Some("VarArgs"))
+        .expect("VarArgs class");
+    let CodeChunkKind::Java(jf) = &varargs_cls.kind else { panic!() };
     assert_eq!(jf.namespace.as_deref(), Some("my.package.app"));
-    assert!(jf.parameters.iter().any(|p| p.name == "args" && p.r#type.contains("String...")));
+    assert!(varargs_cls.code.contains("String... args"));
     assert!(!java_c.iter().any(|c| c.r#type == "file_remainder" && c.code.contains("public class VarArgs")));
 
     // C++: `struct Foo make()`, `operator()`, template header, default/variadic params
@@ -1655,7 +1645,7 @@ fn review_regression_sql_csharp_java_cpp_react_js_python_chunkers() {
     assert!(mf.parameters.iter().any(|p| p.name == "a"));
     let id_fn = cpp_c.iter().find(|c| c.symbol().as_deref() == Some("id")).expect("template id");
     assert!(id_fn.code.contains("template<typename T>"));
-    assert!(cpp_c.iter().any(|c| c.symbol().as_deref() == Some("operator()")));
+    assert!(cpp_c.iter().any(|c| c.symbol().as_deref() == Some("Functor") && c.code.contains("operator()")));
 
     // React: nested component/hook no duplicate, single-param arrow, destructured TSX props, class component props
     let tsx_path = dir.path().join("Card.tsx");
@@ -1797,4 +1787,169 @@ fn round2_regression_sql_cte_alter_order_c_declarator_cpp_operator_react_default
     let meta = doc_chunks[0].chunk_metadata();
     assert!(meta.contains_key("content"));
     assert!(!meta.contains_key("code"));
+}
+
+#[test]
+fn csharp_all_constructors_primary_ctor_and_namespace_without_boilerplate_remainder() {
+    let mut src = String::from(
+        "using System;\n\
+         using System.Collections.Generic;\n\
+         namespace MyApp.Domain.Orders;\n\
+         public class OrderService(IDb db, ILogger logger) : BaseService(logger) {\n\
+             private static readonly int DefaultLimit = 10;\n\
+             private readonly IDb _db = db;\n\
+             static OrderService() { DefaultLimit.ToString(); }\n\
+             public OrderService(IDb db) : this(db, NullLogger.Instance) { }\n\
+             public OrderService(string conn) : base(null) => _db = new Db(conn);\n\
+             private OrderService(OrderService other) { _db = other._db; }\n\
+             public int Count => _db.Count;\n\
+             public class NestedDto { public string Id { get; set; } }\n\
+             public static implicit operator string(OrderService s) => s._db.ToString();\n",
+    );
+    for i in 0..25 {
+        src.push_str(&format!(
+            "    public string ProcessOrder{i}(int id, string code) {{\n\
+                 var item = _db.Find(id);\n\
+                 if (item == null) throw new InvalidOperationException(code);\n\
+                 return item.ToString() + code + \"{i}\";\n\
+             }}\n"
+        ));
+    }
+    src.push_str("}\n");
+    let chunks = chunk_src("OrderService.cs", &src);
+    assert!(
+        chunks.iter().all(|c| c.r#type != "file_remainder"),
+        "using/namespace-only remainder must be dropped"
+    );
+    let cls = chunks
+        .iter()
+        .find(|c| c.r#type == "class_declaration" && c.symbol().as_deref() == Some("OrderService"))
+        .expect("OrderService class");
+    let CodeChunkKind::CSharp(f) = &cls.kind else {
+        panic!("expected CSharp chunk");
+    };
+    assert_eq!(f.namespace.as_deref(), Some("MyApp.Domain.Orders"));
+    assert_eq!(f.parameters.len(), 2);
+    assert!(cls.code.starts_with("namespace MyApp.Domain.Orders;"));
+    assert!(cls.code.contains("OrderService(IDb db, ILogger logger)"));
+    assert!(cls.code.contains("static OrderService()"));
+    assert!(cls.code.contains(": this(db, NullLogger.Instance)"));
+    assert!(cls.code.contains("=> _db = new Db(conn);"));
+    assert!(cls.code.contains("private OrderService(OrderService other)"));
+    assert!(cls.code.contains("NestedDto"));
+    assert!(cls.code.contains("implicit operator string"));
+    assert!(chunks.iter().any(|c| c.symbol().as_deref() == Some("ProcessOrder0")));
+}
+
+#[test]
+fn oversized_interfaces_stay_single_unsplit_chunk_across_languages() {
+    let splitter = code_splitter();
+
+    let mut cs_iface = String::from("using System;\nnamespace Big;\npublic interface IHuge {\n");
+    let mut java_iface = String::from("package big;\npublic interface Huge {\n");
+    let mut ts_iface = String::from("export interface HugeTs {\n");
+    let mut rs_trait = String::from("pub trait HugeTrait {\n");
+    let mut py_proto = String::from("from typing import Protocol\nclass HugeProto(Protocol):\n");
+    let mut cpp_iface = String::from("namespace big {\nclass IHugeCpp {\npublic:\n    virtual ~IHugeCpp() = default;\n");
+
+    for i in 0..160 {
+        cs_iface.push_str(&format!(
+            "    Task<string> ExecuteOperationWithLongName_{i}(string tenantId, string userId);\n"
+        ));
+        java_iface.push_str(&format!(
+            "    String executeOperationWithLongName_{i}(String tenantId, String userId);\n"
+        ));
+        ts_iface.push_str(&format!(
+            "    executeOperationWithLongName_{i}(tenantId: string, userId: string): Promise<string>;\n"
+        ));
+        rs_trait.push_str(&format!(
+            "    fn execute_operation_with_long_name_{i}(&self, tenant_id: &str) -> String {{ tenant_id.to_string() }}\n"
+        ));
+        py_proto.push_str(&format!(
+            "    def execute_operation_with_long_name_{i}(self, tenant_id: str, user_id: str) -> str: ...\n"
+        ));
+        cpp_iface.push_str(&format!(
+            "    virtual void executeOperationWithLongName_{i}(const char* tenantId) = 0;\n"
+        ));
+    }
+    cs_iface.push_str("}\n");
+    java_iface.push_str("}\n");
+    ts_iface.push_str("}\n");
+    rs_trait.push_str("}\n");
+    cpp_iface.push_str("};\n}\n");
+
+    let cases = [
+        ("IHuge.cs", cs_iface, code_chunker::Language::CSharp),
+        ("Huge.java", java_iface, code_chunker::Language::Java),
+        ("huge.ts", ts_iface, code_chunker::Language::TypeScript),
+        ("huge.rs", rs_trait, code_chunker::Language::Rust),
+        ("huge.py", py_proto, code_chunker::Language::Python),
+        ("huge.hpp", cpp_iface, code_chunker::Language::Cpp),
+    ];
+
+    for (name, src, lang) in cases {
+        assert!(src.len() > 6_000, "{name} fixture must exceed 6000 chars");
+        let docs = code_chunker::chunk_source_to_documents(
+            Path::new(name),
+            &src,
+            Some(lang),
+            "repo",
+            Some(name),
+            &splitter,
+            384,
+        );
+        assert_eq!(docs.len(), 1, "{name} should stay in 1 chunk, got {}", docs.len());
+        assert_eq!(docs[0].metadata.get("keep_whole").and_then(|v| v.as_bool()), Some(true), "{name}");
+        assert!(docs[0].content.contains("executeOperationWithLongName_159") || docs[0].content.contains("execute_operation_with_long_name_159") || docs[0].content.contains("ExecuteOperationWithLongName_159"), "{name}");
+    }
+}
+
+#[test]
+fn large_classes_keep_full_constructors_and_nested_types_across_oop_languages() {
+    let mut cpp_src = String::from(
+        "#include <string>\nnamespace core {\nclass Engine {\npublic:\n    int rate;\n    explicit Engine(int r) : rate(r) { if (rate < 0) rate = 0; }\n    struct Inner { int x; };\n    friend class Tester;\n    void nonInline();\n",
+    );
+    for i in 0..25 {
+        cpp_src.push_str(&format!(
+            "    int compute_{i}(int input) {{\n        int total = input + rate + {i};\n        total *= 2;\n        return total;\n    }}\n"
+        ));
+    }
+    cpp_src.push_str("};\n}\n");
+    let cpp_chunks = chunk_src("engine.hpp", &cpp_src);
+    assert!(cpp_chunks.iter().all(|c| c.r#type != "file_remainder"));
+    let eng = cpp_chunks
+        .iter()
+        .find(|c| c.r#type == "class_specifier" && c.symbol().as_deref() == Some("Engine"))
+        .expect("Engine class");
+    assert!(eng.code.contains("namespace core;"));
+    assert!(eng.code.contains("explicit Engine(int r) : rate(r)"));
+    assert!(eng.code.contains("struct Inner"));
+    assert!(eng.code.contains("friend class Tester;"));
+    assert!(eng.code.contains("compute_0"));
+
+    let tsx_src = "import React from 'react';\nexport interface CardProps { title: string; count: number; }\nexport const Card = ({ title }: CardProps) => <div>{title}</div>;\n";
+    let tsx_chunks = chunk_src("Card.tsx", tsx_src);
+    assert!(tsx_chunks.iter().all(|c| c.r#type != "file_remainder"));
+    let iface = tsx_chunks
+        .iter()
+        .find(|c| c.r#type == "interface_declaration" && c.symbol().as_deref() == Some("CardProps"))
+        .expect("CardProps interface in tsx");
+    assert!(iface.keep_whole);
+}
+
+#[test]
+fn small_verbatim_class_is_not_split_by_token_splitter() {
+    let splitter = code_splitter();
+    let src = "public class SmallService {\n    private readonly IDb _db;\n    public SmallService(IDb db) { _db = db; }\n    public string Run() { return _db.Get(); }\n}\n";
+    let docs = code_chunker::chunk_source_to_documents(
+        Path::new("SmallService.cs"),
+        src,
+        Some(code_chunker::Language::CSharp),
+        "repo",
+        Some("SmallService.cs"),
+        &splitter,
+        384,
+    );
+    assert_eq!(docs.len(), 1);
+    assert!(docs[0].content.contains("return _db.Get();"));
 }

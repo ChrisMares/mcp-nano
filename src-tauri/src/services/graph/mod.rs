@@ -1,28 +1,31 @@
 pub mod extract;
 pub mod ids;
+pub mod metrics;
 pub mod resolve;
 pub mod store;
 pub mod traverse;
 pub mod types;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::Result;
 use sqlx::SqlitePool;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{error, info};
 
 pub use extract::extract_file;
 pub use ids::{file_node_id, node_id};
+pub use metrics::compute_repo_metrics;
 pub use resolve::ResolutionSummary;
-pub use store::GraphStore;
+pub use store::{file_extension_label, GraphStore};
 pub use traverse::GraphTraverser;
 pub use types::{
     reference_name_tail, CrossFileIncomingEdge, EdgeKind, EdgeProvenance, FileExtraction,
-    GraphEdge, GraphFile, GraphImport, GraphNode, NodeDegreeSummary, NodeKind, PathStep,
-    RefStatus, RelatedNode, RepoGraphStats, Subgraph, TraversalDirection, TraversalOptions,
-    UnresolvedRef,
+    GraphEdge, GraphFile, GraphImport, GraphNode, NodeDegreeSummary, NodeKind, NodeMetrics,
+    NodeSortBy, PathStep, RefStatus, RelatedNode, RepoGraphStats, Subgraph, TraversalDirection,
+    TraversalOptions, UnresolvedRef,
 };
 
 pub const STANDALONE_REPO: &str = "__standalone__";
@@ -34,6 +37,37 @@ pub struct GraphService {
 }
 
 impl GraphService {
+    pub fn write_lock() -> &'static Arc<Mutex<()>> {
+        static GRAPH_WRITE_LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+        GRAPH_WRITE_LOCK.get_or_init(|| Arc::new(Mutex::new(())))
+    }
+
+    pub async fn spawn_delete_repo_background(pool: SqlitePool, repo_name: String) {
+        let guard = Arc::clone(Self::write_lock()).lock_owned().await;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let store = GraphStore::new(pool);
+            if let Err(e) = store.delete_repo(&repo_name).await {
+                error!("background graph delete_repo({repo_name}) failed: {e:#}");
+            } else {
+                info!("background graph delete_repo({repo_name}) complete");
+            }
+        });
+    }
+
+    pub async fn spawn_clear_all_background(pool: SqlitePool) {
+        let guard = Arc::clone(Self::write_lock()).lock_owned().await;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let store = GraphStore::new(pool);
+            if let Err(e) = store.clear_all().await {
+                error!("background graph clear_all failed: {e:#}");
+            } else {
+                info!("background graph clear_all complete");
+            }
+        });
+    }
+
     pub fn new(pool: SqlitePool) -> Self {
         let store = GraphStore::new(pool);
         let traverser = GraphTraverser::new(store.clone());
@@ -79,10 +113,36 @@ impl GraphService {
         let (resolved_edges, failed_refs, summary) =
             resolve::resolve_extractions_in_memory(Arc::clone(&exts)).await?;
 
+        let metrics_exts = Arc::clone(&exts);
+        let resolved_arc = Arc::new(resolved_edges);
+        let metrics_edges = Arc::clone(&resolved_arc);
+        let metrics_map = tokio::task::spawn_blocking(move || {
+            let all_nodes: Vec<GraphNode> = metrics_exts
+                .iter()
+                .flat_map(|e| e.nodes.iter().cloned())
+                .collect();
+            let all_edges: Vec<GraphEdge> = metrics_exts
+                .iter()
+                .flat_map(|e| e.edges.iter().cloned())
+                .chain(metrics_edges.iter().cloned())
+                .collect();
+            metrics::compute_repo_metrics(&all_nodes, &all_edges)
+        })
+        .await?;
+
         let db_t0 = Instant::now();
+        let _write_guard = Self::write_lock().lock().await;
         self.store
-            .replace_repo_resolved(repo_name, &exts, &resolved_edges, &failed_refs, cancel)
+            .replace_repo_resolved_with_metrics(
+                repo_name,
+                &exts,
+                &resolved_arc,
+                &failed_refs,
+                Some(&metrics_map),
+                cancel,
+            )
             .await?;
+        drop(_write_guard);
         let db_ms = db_t0.elapsed().as_millis();
         let total_ms = total_t0.elapsed().as_millis();
         info!(
@@ -99,11 +159,33 @@ impl GraphService {
         file_path: &str,
         extraction: &FileExtraction,
     ) -> Result<ResolutionSummary> {
+        let _write_guard = Self::write_lock().lock().await;
         let snapshot = self
             .store
             .replace_file_extraction(repo_name, file_path, extraction)
             .await?;
-        resolve::resolve_file_incremental(&self.store, repo_name, file_path, &snapshot).await
+        let summary =
+            resolve::resolve_file_incremental(&self.store, repo_name, file_path, &snapshot).await?;
+        self.recompute_repo_metrics_unlocked(repo_name).await?;
+        Ok(summary)
+    }
+
+    pub async fn recompute_repo_metrics(&self, repo_name: &str) -> Result<()> {
+        let _write_guard = Self::write_lock().lock().await;
+        self.recompute_repo_metrics_unlocked(repo_name).await
+    }
+
+    async fn recompute_repo_metrics_unlocked(&self, repo_name: &str) -> Result<()> {
+        let nodes = self.store.get_all_nodes_by_repo(repo_name).await?;
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let edges = self.store.get_all_edges_by_repo(repo_name).await?;
+        let computed = tokio::task::spawn_blocking(move || {
+            metrics::compute_repo_metrics(&nodes, &edges)
+        })
+        .await?;
+        self.store.replace_repo_metrics(repo_name, &computed).await
     }
 
     pub async fn resolve_existing_file_path(
@@ -145,14 +227,17 @@ impl GraphService {
     }
 
     pub async fn delete_repo(&self, repo_name: &str) -> Result<()> {
+        let _write_guard = Self::write_lock().lock().await;
         self.store.delete_repo(repo_name).await
     }
 
     pub async fn delete_file(&self, repo_name: &str, file_path: &str) -> Result<()> {
+        let _write_guard = Self::write_lock().lock().await;
         self.store.delete_file(repo_name, file_path).await
     }
 
     pub async fn clear_all(&self) -> Result<()> {
+        let _write_guard = Self::write_lock().lock().await;
         self.store.clear_all().await
     }
 
@@ -191,6 +276,19 @@ impl GraphService {
         self.store.get_repo_kind_counts(repo_name).await
     }
 
+    pub async fn get_repo_kind_counts_filtered(
+        &self,
+        repo_name: &str,
+        excluded_extensions: &std::collections::HashSet<String>,
+    ) -> Result<(
+        std::collections::HashMap<NodeKind, i64>,
+        std::collections::HashMap<EdgeKind, i64>,
+    )> {
+        self.store
+            .get_repo_kind_counts_filtered(repo_name, excluded_extensions)
+            .await
+    }
+
     pub async fn find_edges_in_repo_between(
         &self,
         repo_name: &str,
@@ -223,6 +321,68 @@ impl GraphService {
     ) -> Result<Subgraph> {
         self.store
             .load_filtered_graph(repo_name, node_kind_groups, edge_kinds, max_nodes)
+            .await
+    }
+
+    pub async fn load_filtered_graph_sorted(
+        &self,
+        repo_name: &str,
+        node_kind_groups: &[Vec<NodeKind>],
+        edge_kinds: &[EdgeKind],
+        max_nodes: usize,
+        sort_by: NodeSortBy,
+    ) -> Result<Subgraph> {
+        self.store
+            .load_filtered_graph_sorted(repo_name, node_kind_groups, edge_kinds, max_nodes, sort_by)
+            .await
+    }
+
+    pub async fn load_filtered_graph_with_extensions(
+        &self,
+        repo_name: &str,
+        node_kind_groups: &[Vec<NodeKind>],
+        edge_kinds: &[EdgeKind],
+        excluded_extensions: &std::collections::HashSet<String>,
+        max_nodes: usize,
+        sort_by: NodeSortBy,
+    ) -> Result<Subgraph> {
+        self.store
+            .load_filtered_graph_with_extensions(
+                repo_name,
+                node_kind_groups,
+                edge_kinds,
+                excluded_extensions,
+                max_nodes,
+                sort_by,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_repo_hotspots(
+        &self,
+        allowed_repos: &[String],
+        repo_filter: Option<&str>,
+        kinds: &[NodeKind],
+        sort_by: NodeSortBy,
+        min_cognitive: Option<i64>,
+        min_cyclomatic: Option<i64>,
+        min_fan_in: Option<i64>,
+        cycles_only: bool,
+        limit: usize,
+    ) -> Result<(Vec<GraphNode>, usize, usize)> {
+        self.store
+            .get_repo_hotspots(
+                allowed_repos,
+                repo_filter,
+                kinds,
+                sort_by,
+                min_cognitive,
+                min_cyclomatic,
+                min_fan_in,
+                cycles_only,
+                limit,
+            )
             .await
     }
 
@@ -517,6 +677,7 @@ mod tests {
             type_parameters: Vec::new(),
             return_type: None,
             updated_at: 1_700_000_000,
+            metrics: NodeMetrics::default(),
         }
     }
 

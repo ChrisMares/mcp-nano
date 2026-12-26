@@ -7,12 +7,15 @@
 //!
 //! The TypeScript chunker shares this walk via [`Dialect::TypeScript`].
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::helpers::{
     assemble_class_outline, byte_slice_text, chunks_with_remainder, collect_dependencies,
-    compact_signature, get_declarator_removal_span, has_child_of_kind, new_chunk, node_text,
-    signature_before_body, span_with_export, strip_js_import_source,
+    compact_signature, get_declarator_removal_span, has_child_of_kind, is_small_class_verbatim,
+    is_trivial_member_text, new_chunk, node_text, signature_before_body, span_with_export,
+    strip_js_import_source, MAX_CLASS_OUTLINE_CHARS, MAX_INLINE_CTOR_CHARS,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, JavaScriptFields, Parameter};
 
@@ -191,10 +194,21 @@ pub(super) fn extract_dialect_chunks<'a>(
     dialect: Dialect,
 ) -> Vec<CodeChunk> {
     chunks_with_remainder(source, file_path, deps, |chunks, spans| {
-        extract_impl(&node, source, file_path, deps, dialect, chunks, spans)
+        let mut inlined_ids = HashSet::new();
+        extract_impl(
+            &node,
+            source,
+            file_path,
+            deps,
+            dialect,
+            chunks,
+            spans,
+            &mut inlined_ids,
+        )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_impl<'a>(
     node: &Node<'a>,
     source: &[u8],
@@ -203,7 +217,13 @@ fn extract_impl<'a>(
     dialect: Dialect,
     chunks: &mut Vec<CodeChunk>,
     spans: &mut Vec<(usize, usize)>,
+    inlined_ids: &mut HashSet<usize>,
 ) {
+    if inlined_ids.contains(&node.id()) {
+        spans.push(span_with_export(node));
+        return;
+    }
+
     let kind = node.kind();
     let is_method = METHOD_TYPES.contains(&kind);
     if is_method || FUNCTION_DECLARATION_TYPES.contains(&kind) {
@@ -211,8 +231,6 @@ fn extract_impl<'a>(
             let class_name = if is_method {
                 find_enclosing_class_name(node, source)
             } else if matches!(dialect, Dialect::TypeScript) {
-                // `namespace Utils { function helper() {} }`: inner functions
-                // belong to the enclosing `internal_module`.
                 let mut current = node.parent();
                 let mut found = None;
                 while let Some(parent) = current {
@@ -253,13 +271,22 @@ fn extract_impl<'a>(
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = node_text(&name_node, source);
             if !name.is_empty() {
+                let full_text = node_text(node, source);
+                let small = is_small_class_verbatim(&full_text);
                 let fields = JavaScriptFields {
                     class_name: Some(name),
                     ..Default::default()
                 };
-                let code = js_class_outline(node, source);
+                let code = if small {
+                    full_text
+                } else {
+                    js_class_outline(node, source, inlined_ids)
+                };
                 chunks.push(dialect.chunk(file_path, fields, code, kind, deps));
                 spans.push(span_with_export(node));
+                if small {
+                    return;
+                }
             }
         }
     }
@@ -270,24 +297,45 @@ fn extract_impl<'a>(
                 class_name: Some(node_text(&name_node, source)),
                 ..Default::default()
             };
-            chunks.push(dialect.chunk(file_path, fields, node_text(node, source), kind, deps));
+            let mut chunk = dialect.chunk(file_path, fields, node_text(node, source), kind, deps);
+            if kind == "interface_declaration" {
+                chunk.keep_whole = true;
+                chunks.push(chunk);
+                spans.push(span_with_export(node));
+                return;
+            }
+            chunks.push(chunk);
             spans.push(span_with_export(node));
         }
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_impl(&child, source, file_path, deps, dialect, chunks, spans);
+        extract_impl(
+            &child,
+            source,
+            file_path,
+            deps,
+            dialect,
+            chunks,
+            spans,
+            inlined_ids,
+        );
     }
 }
 
-fn js_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
+pub(super) fn js_class_outline<'a>(
+    node: &Node<'a>,
+    source: &[u8],
+    inlined_ids: &mut HashSet<usize>,
+) -> String {
     let Some(body) = node.child_by_field_name("body") else {
         return node_text(node, source);
     };
     let header = compact_signature(&byte_slice_text(source, node.start_byte(), body.start_byte()));
     let mut always_lines: Vec<String> = Vec::new();
     let mut member_lines: Vec<String> = Vec::new();
+    let mut budget_used = header.chars().count() + 4;
 
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
@@ -303,16 +351,57 @@ fn js_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
                     } else {
                         format!("{text};")
                     };
+                    budget_used += line.chars().count() + 5;
                     always_lines.push(line);
                 }
             }
             "class_static_block" => {
-                let text = compact_signature(&node_text(&child, source));
-                if !text.is_empty() {
-                    always_lines.push(text);
+                let text = node_text(&child, source);
+                if !text.trim().is_empty() {
+                    let cost = text.chars().count() + 5;
+                    if cost <= MAX_INLINE_CTOR_CHARS
+                        && (always_lines.is_empty()
+                            || budget_used + cost <= MAX_CLASS_OUTLINE_CHARS)
+                    {
+                        budget_used += cost;
+                        always_lines.push(text);
+                    } else {
+                        always_lines.push(compact_signature(&text));
+                    }
                 }
             }
-            "method_definition" | "abstract_method_signature" | "method_signature" => {
+            "method_definition" => {
+                let text = node_text(&child, source);
+                let is_ctor = child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(&n, source).trim() == "constructor");
+                let cost = text.chars().count() + 5;
+                let inline_ctor = is_ctor
+                    && text.chars().count() <= MAX_INLINE_CTOR_CHARS
+                    && (always_lines.is_empty() || budget_used + cost <= MAX_CLASS_OUTLINE_CHARS);
+                let inline_trivial = is_trivial_member_text(&text)
+                    && budget_used + cost <= MAX_CLASS_OUTLINE_CHARS;
+                if inline_ctor || inline_trivial {
+                    budget_used += cost;
+                    always_lines.push(text);
+                    inlined_ids.insert(child.id());
+                } else {
+                    let sig =
+                        signature_before_body(&child, child.child_by_field_name("body"), source);
+                    if !sig.is_empty() {
+                        let line = if sig.ends_with(';') {
+                            sig
+                        } else {
+                            format!("{sig};")
+                        };
+                        member_lines.push(line);
+                    }
+                }
+            }
+            "abstract_method_signature" | "method_signature" => {
+                let is_ctor_sig = child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(&n, source).trim() == "constructor");
                 let sig = signature_before_body(&child, child.child_by_field_name("body"), source);
                 if !sig.is_empty() {
                     let line = if sig.ends_with(';') {
@@ -320,7 +409,12 @@ fn js_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
                     } else {
                         format!("{sig};")
                     };
-                    member_lines.push(line);
+                    if is_ctor_sig {
+                        budget_used += line.chars().count() + 5;
+                        always_lines.push(line);
+                    } else {
+                        member_lines.push(line);
+                    }
                 }
             }
             _ => {}

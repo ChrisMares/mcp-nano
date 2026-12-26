@@ -128,6 +128,7 @@ pub struct CSharpFields {
     pub parameters: Vec<Parameter>,
     pub return_type: Option<String>,
     pub properties: Vec<Parameter>,
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -195,6 +196,7 @@ pub struct CodeChunk {
     pub dependencies: Vec<String>,
     pub created_at: String,
     pub kind: CodeChunkKind,
+    pub keep_whole: bool,
 }
 
 impl CodeChunk {
@@ -214,6 +216,7 @@ impl CodeChunk {
             dependencies: Vec::new(),
             created_at: now_iso(),
             kind: CodeChunkKind::Generic,
+            keep_whole: false,
         }
     }
 
@@ -284,6 +287,9 @@ impl CodeChunk {
         }
         if let Some(qualified) = self.qualified_symbol() {
             map.insert("qualified_symbol".into(), Value::String(qualified));
+        }
+        if self.keep_whole {
+            map.insert("keep_whole".into(), Value::Bool(true));
         }
         for (k, v) in self.kind_metadata() {
             map.insert(k, v);
@@ -442,6 +448,7 @@ fn csharp_metadata(f: &CSharpFields) -> Map<String, Value> {
         "properties".into(),
         Value::String(format_params_typed(&f.properties)),
     );
+    m.insert("namespace".into(), str_or_empty(&f.namespace));
     m
 }
 
@@ -544,6 +551,7 @@ fn member_embedding_parts(f: &MemberFields) -> Vec<String> {
 
 fn csharp_embedding_parts(f: &CSharpFields) -> Vec<String> {
     let mut v = Vec::new();
+    push_opt(&mut v, "Namespace", &f.namespace);
     push_opt(&mut v, "Class", &f.class_name);
     push_opt(&mut v, "Interface", &f.interface_name);
     push_function_parts(&mut v, &f.function_name, &f.parameters, &f.return_type);
@@ -892,6 +900,7 @@ mod tests {
             r#type: "function_definition".into(),
             dependencies: Vec::new(),
             created_at: now_iso(),
+            keep_whole: false,
             kind: CodeChunkKind::Python(PythonFields {
                 function_name: Some("describe".into()),
                 parameters: vec![
@@ -930,6 +939,7 @@ mod tests {
             r#type: "function_definition".into(),
             dependencies: Vec::new(),
             created_at: now_iso(),
+            keep_whole: false,
             kind: CodeChunkKind::Python(PythonFields {
                 function_name: Some("describe".into()),
                 return_type: Some("dict[str, object]".into()),

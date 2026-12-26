@@ -1060,6 +1060,153 @@ mod tests {
             (cam_after - expected_cam).length() < 1.0,
             "middle-mouse drag should pan camera: before={cam_before:?} after={cam_after:?} expected={expected_cam:?}"
         );
+
+        // Focus presets, Heatmap ColorModes, Threshold filters, Risk Map overlay, and Inspector metrics.
+        harness
+            .state_mut()
+            .set_focus_preset(super::app::FocusPreset::Hotspots);
+        assert_eq!(harness.state().color_mode, super::app::ColorMode::Hotspot);
+        assert_eq!(harness.state().hot_list_sort, super::app::HotListSort::Risk);
+        wait_for_idle(&mut harness);
+        harness.step();
+
+        harness.state_mut().risk_map_open = true;
+        harness.step();
+        harness.step();
+
+        harness
+            .state_mut()
+            .set_color_mode(super::app::ColorMode::Cycles);
+        harness.step();
+
+        harness.state_mut().thresholds.min_cognitive = 999;
+        harness.step();
+        assert_eq!(harness.state().visible_node_count(), 0);
+        harness.state_mut().thresholds.min_cognitive = 0;
+        harness.step();
+        assert!(harness.state().visible_node_count() > 0);
+
+        harness.state_mut().reset_all();
+        wait_for_idle(&mut harness);
+        assert_eq!(harness.state().color_mode, super::app::ColorMode::Kind);
+        assert_eq!(harness.state().focus_preset, super::app::FocusPreset::All);
+        assert!(!harness.state().thresholds.is_active());
+    }
+
+    #[test]
+    fn file_type_accordion_lists_repo_extensions_and_filters_in_real_time() {
+        use super::data::file_extension_label;
+
+        assert_eq!(file_extension_label("src/App.TSX"), ".tsx");
+        assert_eq!(file_extension_label("dir\\auth.ts"), ".ts");
+        assert_eq!(file_extension_label("Makefile"), "(no ext)");
+        assert_eq!(file_extension_label(".gitignore"), "(no ext)");
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let svc = rt.block_on(build_sample_graph());
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let app = GraphViewerApp::new(bridge, None, Some("demo-repo".into()), None, false);
+
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1200.0, 800.0))
+            .build_ui_state(|ui, app: &mut GraphViewerApp| app.render_ui(ui), app);
+
+        wait_for_idle(&mut harness);
+
+        let initial_counts = harness.state().category_counts.clone().unwrap();
+        assert_eq!(
+            initial_counts.file_extensions,
+            vec![(".tsx".to_string(), 2), (".ts".to_string(), 1)]
+        );
+        assert_eq!(initial_counts.files, 3);
+        assert!(initial_counts.classes >= 2);
+        assert!(initial_counts.components >= 2);
+        assert!(initial_counts.extends >= 1);
+        assert!(harness.state().excluded_extensions.is_empty());
+        assert!(!harness.state().file_types_open);
+        assert_eq!(harness.state().filters.node_limit, 3);
+        assert_eq!(harness.state().visible_node_count(), 3);
+
+        harness.get_by_label("> File Types (2)").click();
+        harness.step();
+        assert!(harness.state().file_types_open);
+
+        // Uncheck .tsx -> recalculates every count, clamps Max Nodes, reloads only .ts nodes.
+        harness.get_by_label(".tsx (2)").click();
+        harness.step();
+        wait_for_idle(&mut harness);
+        let ts_only_counts = harness.state().category_counts.clone().unwrap();
+        assert_eq!(
+            ts_only_counts.file_extensions,
+            vec![(".tsx".to_string(), 2), (".ts".to_string(), 1)]
+        );
+        assert_eq!(ts_only_counts.files, 1);
+        assert_eq!(ts_only_counts.classes, initial_counts.classes);
+        assert_eq!(ts_only_counts.components, 0);
+        assert_eq!(ts_only_counts.extends, initial_counts.extends);
+        assert_eq!(harness.state().filters.node_limit, 1);
+        assert_eq!(harness.state().node_count(), 1);
+        assert_eq!(harness.state().visible_edge_count(), 0);
+
+        // Select None -> every count drops to 0 and canvas clears.
+        harness.get_by_label("Select None").click();
+        harness.step();
+        wait_for_idle(&mut harness);
+        let zero_counts = harness.state().category_counts.clone().unwrap();
+        assert_eq!(zero_counts.files, 0);
+        assert_eq!(zero_counts.classes, 0);
+        assert_eq!(zero_counts.functions, 0);
+        assert_eq!(zero_counts.components, 0);
+        assert_eq!(zero_counts.calls, 0);
+        assert_eq!(zero_counts.imports, 0);
+        assert_eq!(zero_counts.extends, 0);
+        assert_eq!(harness.state().filters.node_limit, 0);
+        assert_eq!(harness.state().node_count(), 0);
+        assert_eq!(harness.state().visible_node_count(), 0);
+
+        // Select All -> restores full counts, Max Nodes, and all 3 files + edges.
+        harness.get_by_label("Select All").click();
+        harness.step();
+        wait_for_idle(&mut harness);
+        let restored_counts = harness.state().category_counts.clone().unwrap();
+        assert_eq!(restored_counts.files, initial_counts.files);
+        assert_eq!(restored_counts.classes, initial_counts.classes);
+        assert_eq!(restored_counts.components, initial_counts.components);
+        assert_eq!(harness.state().filters.node_limit, 3);
+        assert_eq!(harness.state().visible_node_count(), 3);
+        assert!(harness.state().visible_edge_count() >= 2);
+
+        // Uncheck .ts -> leaves only .tsx (2 files, 0 classes, 0 extends, 1 import edge App->Header).
+        harness.get_by_label(".ts (1)").click();
+        harness.step();
+        wait_for_idle(&mut harness);
+        let tsx_counts = harness.state().category_counts.clone().unwrap();
+        assert_eq!(tsx_counts.files, 2);
+        assert_eq!(tsx_counts.classes, 0);
+        assert_eq!(tsx_counts.extends, 0);
+        assert_eq!(tsx_counts.components, initial_counts.components);
+        assert_eq!(harness.state().filters.node_limit, 2);
+        assert_eq!(harness.state().node_count(), 2);
+        let tsx_only = harness.state().visible_node_names();
+        assert_eq!(tsx_only.len(), 2);
+        assert!(tsx_only.iter().any(|n| n == "App.tsx"));
+        assert!(tsx_only.iter().any(|n| n == "Header.tsx"));
+        assert_eq!(harness.state().visible_edge_count(), 1);
+
+        // Reset re-checks all extensions and recalculates full counts & graph.
+        harness.get_by_label("Reset").click();
+        harness.step();
+        wait_for_idle(&mut harness);
+        assert!(harness.state().excluded_extensions.is_empty());
+        assert_eq!(harness.state().category_counts.as_ref().unwrap().files, 3);
+        assert_eq!(harness.state().filters.node_limit, 3);
+        assert_eq!(harness.state().visible_node_count(), 3);
     }
 
     #[test]

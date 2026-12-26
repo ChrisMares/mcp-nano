@@ -1,6 +1,6 @@
 [package]
 name = "mcp-nano"
-version = "1.0.0"
+version = "1.0.1"
 description = "MCP Nano - a self contained locally running mcp server"
 authors = ["Chris Mares"]
 edition = "2021"

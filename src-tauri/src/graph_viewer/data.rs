@@ -9,8 +9,8 @@ use qdrant_client::Qdrant;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::services::graph::{
-    EdgeKind, GraphEdge, GraphNode, GraphService, NodeDegreeSummary, NodeKind, RepoGraphStats,
-    Subgraph, TraversalDirection, TraversalOptions,
+    EdgeKind, GraphEdge, GraphNode, GraphService, NodeDegreeSummary, NodeKind, NodeSortBy,
+    RepoGraphStats, Subgraph, TraversalDirection, TraversalOptions,
 };
 use crate::services::qdrant_service::QdrantService;
 
@@ -35,20 +35,27 @@ pub struct RepoCategoryCounts {
     pub calls: i64,
     pub imports: i64,
     pub extends: i64,
+    pub file_extensions: Vec<(String, usize)>,
 }
+
+pub use crate::services::graph::file_extension_label;
 
 #[derive(Debug, Clone)]
 pub enum DataRequest {
     LoadRepos,
     LoadRepoCounts {
         repo: String,
+        excluded_extensions: HashSet<String>,
+        seq: u64,
     },
     LoadFiltered {
         repo: String,
         node_kind_groups: Vec<Vec<NodeKind>>,
         edge_kinds: Vec<EdgeKind>,
+        excluded_extensions: HashSet<String>,
         query: String,
         max_nodes: usize,
+        sort_by: NodeSortBy,
         seq: u64,
     },
     LoadNeighborhood {
@@ -70,6 +77,7 @@ pub enum DataRequest {
         node_id: String,
         node_kinds: Vec<NodeKind>,
         edge_kinds: Vec<EdgeKind>,
+        excluded_extensions: HashSet<String>,
         depth: usize,
         seq: u64,
     },
@@ -92,6 +100,7 @@ pub enum DataResponse {
     RepoCounts {
         repo: String,
         counts: RepoCategoryCounts,
+        seq: u64,
     },
     GraphLoaded {
         repo: String,
@@ -163,6 +172,17 @@ impl DataBridge {
                         } else {
                             next_req
                         }
+                    } else if matches!(next_req, DataRequest::LoadRepoCounts { .. }) {
+                        if let Some(last_pos) = backlog
+                            .iter()
+                            .rposition(|r| matches!(r, DataRequest::LoadRepoCounts { .. }))
+                        {
+                            let latest = backlog.remove(last_pos);
+                            backlog.retain(|r| !matches!(r, DataRequest::LoadRepoCounts { .. }));
+                            latest
+                        } else {
+                            next_req
+                        }
                     } else {
                         next_req
                     };
@@ -218,7 +238,14 @@ pub async fn handle_request(
             Ok(repos) => DataResponse::Repos(repos),
             Err(e) => DataResponse::Error(format!("Failed to list repositories: {e:#}")),
         },
-        DataRequest::LoadRepoCounts { repo } => match graph.get_repo_kind_counts(&repo).await {
+        DataRequest::LoadRepoCounts {
+            repo,
+            excluded_extensions,
+            seq,
+        } => match graph
+            .get_repo_kind_counts_filtered(&repo, &excluded_extensions)
+            .await
+        {
             Ok((node_counts, edge_counts)) => {
                 let mut counts = RepoCategoryCounts::default();
                 for (kind, cnt) in node_counts {
@@ -253,7 +280,16 @@ pub async fn handle_request(
                         | EdgeKind::Returns => counts.extends += cnt,
                     }
                 }
-                DataResponse::RepoCounts { repo, counts }
+                if let Ok(paths) = graph.store().get_all_file_paths(&repo).await {
+                    let mut ext_map: HashMap<String, usize> = HashMap::new();
+                    for p in paths {
+                        *ext_map.entry(file_extension_label(&p)).or_insert(0) += 1;
+                    }
+                    let mut ext_list: Vec<(String, usize)> = ext_map.into_iter().collect();
+                    ext_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    counts.file_extensions = ext_list;
+                }
+                DataResponse::RepoCounts { repo, counts, seq }
             }
             Err(e) => DataResponse::Error(format!("Failed to load category counts: {e:#}")),
         },
@@ -261,8 +297,10 @@ pub async fn handle_request(
             repo,
             node_kind_groups,
             edge_kinds,
+            excluded_extensions,
             query,
             max_nodes,
+            sort_by,
             seq,
         } => {
             let trimmed = query.trim();
@@ -270,7 +308,14 @@ pub async fn handle_request(
                 Ok(Subgraph::default())
             } else if trimmed.is_empty() {
                 graph
-                    .load_filtered_graph(&repo, &node_kind_groups, &edge_kinds, max_nodes)
+                    .load_filtered_graph_with_extensions(
+                        &repo,
+                        &node_kind_groups,
+                        &edge_kinds,
+                        &excluded_extensions,
+                        max_nodes,
+                        sort_by,
+                    )
                     .await
             } else {
                 load_fuzzy_search_subgraph(
@@ -278,6 +323,7 @@ pub async fn handle_request(
                     &repo,
                     &node_kind_groups,
                     &edge_kinds,
+                    &excluded_extensions,
                     trimmed,
                     max_nodes,
                 )
@@ -365,7 +411,17 @@ pub async fn handle_request(
                     file_size_bytes = Some(frec.size);
                     file_symbol_count = Some(frec.node_count);
                 }
-                if node.kind == NodeKind::File {
+                if matches!(
+                    node.kind,
+                    NodeKind::File
+                        | NodeKind::Class
+                        | NodeKind::Struct
+                        | NodeKind::Interface
+                        | NodeKind::Trait
+                        | NodeKind::Enum
+                        | NodeKind::TypeAlias
+                        | NodeKind::Module
+                ) {
                     if let Ok(deps) = graph
                         .get_file_dependencies(&node.repo_name, &node.file_path)
                         .await
@@ -374,14 +430,44 @@ pub async fn handle_request(
                     }
                 }
             }
-            let children = graph
+            let children: Vec<GraphNode> = graph
                 .get_children(&node_id)
                 .await
                 .unwrap_or_default()
                 .into_iter()
                 .take(40)
                 .collect();
-            let code = fetch_node_code(qdrant, &node_id).await;
+            let mut code = fetch_node_code(qdrant, &node_id).await;
+            if let Some(ref node) = node_opt {
+                if node.kind == NodeKind::File {
+                    let is_boilerplate = code.as_deref().is_some_and(
+                        crate::services::ingestion::code_chunker::helpers::is_boilerplate_only_remainder,
+                    );
+                    if code.is_none() || is_boilerplate {
+                        let fallback = fetch_file_children_code(qdrant, &children).await;
+                        if fallback.is_some() {
+                            code = fallback;
+                        }
+                    }
+                } else if code.is_none() {
+                    if let Ok(ancestors) = graph.get_ancestors(&node_id).await {
+                        for anc in ancestors {
+                            if anc.kind == NodeKind::File {
+                                break;
+                            }
+                            if let Some(parent_code) = fetch_node_code(qdrant, &anc.id).await {
+                                code = Some(format!(
+                                    "// Shown from enclosing {} {}\n{}",
+                                    anc.kind.as_str(),
+                                    anc.name,
+                                    parent_code
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             DataResponse::NodeDetails(NodeDetails {
                 node_id,
                 degree,
@@ -396,18 +482,47 @@ pub async fn handle_request(
             node_id,
             node_kinds,
             edge_kinds,
+            excluded_extensions,
             depth,
             seq,
         } => match graph
             .load_direct_connections(&node_id, &node_kinds, &edge_kinds, depth)
             .await
         {
-            Ok((nodes, edges)) => DataResponse::NodeConnections {
-                node_id,
-                nodes,
-                edges,
-                seq,
-            },
+            Ok((nodes, edges)) => {
+                if excluded_extensions.is_empty() {
+                    DataResponse::NodeConnections {
+                        node_id,
+                        nodes,
+                        edges,
+                        seq,
+                    }
+                } else {
+                    let nodes: Vec<GraphNode> = nodes
+                        .into_iter()
+                        .filter(|n| {
+                            n.id == node_id
+                                || !excluded_extensions
+                                    .contains(&file_extension_label(&n.file_path))
+                        })
+                        .collect();
+                    let kept: HashSet<String> = nodes
+                        .iter()
+                        .map(|n| n.id.clone())
+                        .chain(std::iter::once(node_id.clone()))
+                        .collect();
+                    let edges: Vec<GraphEdge> = edges
+                        .into_iter()
+                        .filter(|e| kept.contains(&e.source) && kept.contains(&e.target))
+                        .collect();
+                    DataResponse::NodeConnections {
+                        node_id,
+                        nodes,
+                        edges,
+                        seq,
+                    }
+                }
+            }
             Err(e) => DataResponse::Error(format!("Failed to load node connections: {e:#}")),
         },
     }
@@ -418,6 +533,7 @@ async fn load_fuzzy_search_subgraph(
     repo: &str,
     node_kind_groups: &[Vec<NodeKind>],
     edge_kinds: &[EdgeKind],
+    excluded_extensions: &HashSet<String>,
     query: &str,
     max_nodes: usize,
 ) -> Result<Subgraph> {
@@ -444,6 +560,10 @@ async fn load_fuzzy_search_subgraph(
 
     let mut scored: Vec<(i32, GraphNode)> = candidates
         .into_iter()
+        .filter(|node| {
+            excluded_extensions.is_empty()
+                || !excluded_extensions.contains(&file_extension_label(&node.file_path))
+        })
         .filter_map(|node| fuzzy_match_node(query, &node).map(|score| (score, node)))
         .collect();
 
@@ -736,6 +856,26 @@ async fn fetch_node_code(qdrant: Option<&QdrantService>, node_id: &str) -> Optio
     Some(joined)
 }
 
+async fn fetch_file_children_code(
+    qdrant: Option<&QdrantService>,
+    children: &[GraphNode],
+) -> Option<String> {
+    let qdrant = qdrant?;
+    let mut ordered: Vec<&GraphNode> = children.iter().collect();
+    ordered.sort_by_key(|n| (n.start_line, n.name.as_str()));
+    let mut sections: Vec<String> = Vec::new();
+    for child in ordered.into_iter().take(8) {
+        if let Some(snippet) = fetch_node_code(Some(qdrant), &child.id).await {
+            sections.push(snippet);
+        }
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,6 +906,7 @@ mod tests {
             type_parameters: Vec::new(),
             return_type: None,
             updated_at: 0,
+            metrics: crate::services::graph::NodeMetrics::default(),
         }
     }
 

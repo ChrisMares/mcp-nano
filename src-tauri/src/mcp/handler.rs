@@ -11,8 +11,9 @@ use sqlx::SqlitePool;
 
 use super::format::format_rag_response_with_graph;
 use super::graph_tools::{
-    allowed_code_repos, execute_path, execute_traverse, path_tool_definition,
-    traverse_tool_definition, GRAPH_PATH_TOOL, GRAPH_TRAVERSE_TOOL,
+    allowed_code_repos, execute_hotspots, execute_path, execute_traverse, hotspots_tool_definition,
+    path_tool_definition, traverse_tool_definition, GRAPH_HOTSPOTS_TOOL, GRAPH_PATH_TOOL,
+    GRAPH_TRAVERSE_TOOL,
 };
 use super::server_id::{server_id_from_uri, ServerId};
 use crate::models::request::{RagQueryRequest, SymbolRelation};
@@ -51,7 +52,8 @@ impl ServerHandler for McpHandler {
                 "Local RAG semantic search + SQLite code knowledge graph scoped by MCP server configuration.\n\
                  Workflow for code questions:\n\
                  1. Start with a semantic search tool to locate relevant code — indexed results include a `Node ID` and caller/callee/importer counts.\n\
-                 2. Pass any `Node ID` (or symbol/file path) to `code_graph_traverse` (direction: callers, callees, both, impact, imports, importers, members, type_hierarchy) to trace call/JSX render/dependency chains, or to `code_graph_path` to find the shortest chain between two symbols.",
+                 2. Pass any `Node ID` (or symbol/file path) to `code_graph_traverse` (direction: callers, callees, both, impact, imports, importers, members, type_hierarchy) to trace call/JSX render/dependency chains, or to `code_graph_path` to find the shortest chain between two symbols.\n\
+                 3. Use `code_graph_hotspots` to find the highest-risk, most complex (Cognitive/Cyclomatic/nesting), most-hit (blast radius/fan-in/PageRank), or circular-dependency areas of a codebase.",
             )
             .with_protocol_version(ProtocolVersion::V_2025_03_26)
     }
@@ -85,6 +87,7 @@ impl ServerHandler for McpHandler {
         if has_code_graph {
             mcp_tools.push(traverse_tool_definition());
             mcp_tools.push(path_tool_definition());
+            mcp_tools.push(hotspots_tool_definition());
         }
 
         Ok(ListToolsResult::with_all_items(mcp_tools))
@@ -99,7 +102,7 @@ impl ServerHandler for McpHandler {
         let name = request.name.as_ref();
         let args = request.arguments.unwrap_or_default();
 
-        if name == GRAPH_TRAVERSE_TOOL || name == GRAPH_PATH_TOOL {
+        if name == GRAPH_TRAVERSE_TOOL || name == GRAPH_PATH_TOOL || name == GRAPH_HOTSPOTS_TOOL {
             let active_tools =
                 match mcp_config::list_active_tools(&self.state.pool, server_id.as_deref()).await {
                     Ok(t) => t,
@@ -117,8 +120,10 @@ impl ServerHandler for McpHandler {
             let graph = GraphService::new(self.state.pool.clone());
             let result = if name == GRAPH_TRAVERSE_TOOL {
                 execute_traverse(&graph, Some(&self.state.rag), &allowed_repos, &args).await
-            } else {
+            } else if name == GRAPH_PATH_TOOL {
                 execute_path(&graph, &allowed_repos, &args).await
+            } else {
+                execute_hotspots(&graph, &allowed_repos, &args).await
             };
             return Ok(match result {
                 Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),

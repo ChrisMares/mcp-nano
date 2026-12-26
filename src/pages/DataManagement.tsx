@@ -100,48 +100,64 @@ const DataManagement: React.FC = () => {
     fetchWebsites();
   }, [fetchFiles, fetchWebsites]);
 
-  const runDelete = async (key: string, action: () => Promise<void>, close: () => void) => {
+  const runDelete = async (
+    key: string,
+    deleteAction: () => Promise<void>,
+    close: () => void,
+    afterClose?: () => Promise<void>,
+  ) => {
     setDeletingKey(key);
     setError(null);
+    let succeeded = false;
     try {
-      await action();
+      await deleteAction();
+      succeeded = true;
     } catch (err) {
       setError(`Delete failed: ${String(err)}`);
     } finally {
       setDeletingKey(null);
       close();
     }
+    if (succeeded && afterClose) {
+      await afterClose();
+    }
   };
 
   const handleDeleteItem = async () => {
     if (!itemDeleteTarget) return;
     const { type, id } = itemDeleteTarget;
-    await runDelete(`${type}:${id}`, async () => {
-      if (type === "website") {
-        await deleteWebsite(id);
-        await fetchWebsites();
-        return;
-      }
-      await (type === "repo" ? deleteRepo(id) : deleteDocument(id));
-      await fetchFiles();
-    }, () => setItemDeleteTarget(null));
+    await runDelete(
+      `${type}:${id}`,
+      async () => {
+        if (type === "website") {
+          await deleteWebsite(id);
+          return;
+        }
+        await (type === "repo" ? deleteRepo(id) : deleteDocument(id));
+      },
+      () => setItemDeleteTarget(null),
+      () => (type === "website" ? fetchWebsites() : fetchFiles()),
+    );
   };
 
   const handleTypeConfirmDelete = async () => {
     if (!typeConfirmTarget) return;
     const { kind, key } = typeConfirmTarget;
-    await runDelete(`${kind}:${key}`, async () => {
-      if (kind === "website-group") {
-        await (key === "__all__" ? clearWebsites() : deleteWebsiteGroup(key));
-        await fetchWebsites();
-        return;
-      }
-      await (kind === "collection" ? clearUserCollection(key) : deleteGroup(key));
-      await fetchFiles();
-    }, () => {
-      setTypeConfirmTarget(null);
-      setTypeConfirmText("");
-    });
+    await runDelete(
+      `${kind}:${key}`,
+      async () => {
+        if (kind === "website-group") {
+          await (key === "__all__" ? clearWebsites() : deleteWebsiteGroup(key));
+          return;
+        }
+        await (kind === "collection" ? clearUserCollection(key) : deleteGroup(key));
+      },
+      () => {
+        setTypeConfirmTarget(null);
+        setTypeConfirmText("");
+      },
+      () => (kind === "website-group" ? fetchWebsites() : fetchFiles()),
+    );
   };
 
   const openCollectionClear = (collection: "codebase" | "general", label: string) =>
@@ -431,7 +447,7 @@ const DataManagement: React.FC = () => {
               {itemDeleteTarget.type === "repo" ? "repo" : itemDeleteTarget.type === "website" ? "website" : "document"}.
             </p>
             <div className="flex justify-end gap-3">
-              <button onClick={() => setItemDeleteTarget(null)} className={btnCancel}>Cancel</button>
+              <button onClick={() => setItemDeleteTarget(null)} disabled={!!deletingKey} className={btnCancel}>Cancel</button>
               <button onClick={handleDeleteItem} disabled={!!deletingKey} className={btnConfirm}>
                 {deletingKey ? "Deleting..." : "Delete"}
               </button>
@@ -457,7 +473,7 @@ const DataManagement: React.FC = () => {
               className={confirmInput}
             />
             <div className="flex justify-end gap-3">
-              <button onClick={() => { setTypeConfirmTarget(null); setTypeConfirmText(""); }} className={btnCancel}>
+              <button onClick={() => { setTypeConfirmTarget(null); setTypeConfirmText(""); }} disabled={!!deletingKey} className={btnCancel}>
                 Cancel
               </button>
               <button

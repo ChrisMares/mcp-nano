@@ -1549,11 +1549,19 @@ pub fn repo_name_from_zip_filename(zip_filename: &str) -> String {
     }
 }
 
+fn is_keep_whole_chunk(chunk: &ingestion::DocumentChunk) -> bool {
+    chunk
+        .metadata
+        .get("keep_whole")
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+        .unwrap_or(false)
+}
+
 fn enforce_max_chunk_chars(chunks: Vec<ingestion::DocumentChunk>) -> Vec<ingestion::DocumentChunk> {
     let mut out: Vec<ingestion::DocumentChunk> = chunks
         .into_par_iter()
         .map(|chunk| {
-            if chunk.content.chars().count() <= MAX_CHUNK_CHARS {
+            if is_keep_whole_chunk(&chunk) || chunk.content.chars().count() <= MAX_CHUNK_CHARS {
                 return vec![chunk];
             }
             ingestion::types::hard_split_chars(&chunk.content, MAX_CHUNK_CHARS)
@@ -1932,6 +1940,19 @@ mod tests {
                 .all(|(index, chunk)| chunk.chunk_index == index as i64),
             "split chunks must have globally sequential indexes"
         );
+    }
+
+    #[test]
+    fn enforce_max_chunk_chars_exempts_keep_whole_interfaces() {
+        let mut iface =
+            ingestion::DocumentChunk::new("iface-1", "IHuge.cs", "a".repeat(9_000), "cs", 0);
+        iface
+            .metadata
+            .insert("keep_whole".into(), serde_json::Value::Bool(true));
+        let out = enforce_max_chunk_chars(vec![iface]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content.len(), 9_000);
+        assert_eq!(out[0].chunk_index, 0);
     }
 
     #[test]

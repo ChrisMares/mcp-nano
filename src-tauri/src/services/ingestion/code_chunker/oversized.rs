@@ -10,23 +10,42 @@
 use text_splitter::TextSplitter;
 use tokenizers::Tokenizer;
 
+use super::helpers::SMALL_CLASS_MAX_CHARS;
 use crate::services::ingestion::types::{hard_split_chars, CodeChunk};
 
-/// Hard char ceiling when the token splitter cannot break minified one-liners.
 const MAX_CODE_CHUNK_CHARS: usize = 6_000;
 
-/// Split chunks that the splitter breaks up (or that exceed
-/// [`MAX_CODE_CHUNK_CHARS`]) into sub-chunks, preserving the per-language
-/// variant on each sub-chunk.
-///
-/// Mirrors `split_oversized_code_chunks`. The single-chunk passthrough
-/// keeps the original `id` when no split is needed.
+fn is_small_verbatim_container(chunk: &CodeChunk) -> bool {
+    matches!(
+        chunk.r#type.as_str(),
+        "class_declaration"
+            | "abstract_class_declaration"
+            | "class_definition"
+            | "class_specifier"
+            | "struct_declaration"
+            | "struct_specifier"
+            | "struct_item"
+            | "record_declaration"
+            | "enum_declaration"
+            | "enum_item"
+            | "impl_item"
+            | "class_component"
+            | "interface_declaration"
+            | "annotation_type_declaration"
+            | "trait_item"
+    ) && chunk.code.chars().count() <= SMALL_CLASS_MAX_CHARS
+}
+
 pub fn split_oversized_code_chunks(
     chunks: Vec<CodeChunk>,
     splitter: &TextSplitter<Tokenizer>,
 ) -> Vec<CodeChunk> {
     let mut out = Vec::with_capacity(chunks.len());
     for chunk in chunks {
+        if chunk.keep_whole || is_small_verbatim_container(&chunk) {
+            out.push(chunk);
+            continue;
+        }
         let splits: Vec<String> = splitter.chunks(&chunk.code).map(String::from).collect();
         let splits = if splits.is_empty() {
             vec![chunk.code.clone()]

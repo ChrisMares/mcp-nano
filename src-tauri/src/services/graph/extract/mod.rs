@@ -1,5 +1,6 @@
 pub mod c_cpp;
 pub mod java_cs;
+pub mod metrics;
 pub mod python;
 pub mod rust_lang;
 pub mod ts_js_react;
@@ -81,6 +82,15 @@ pub fn extract_file(
         Language::Sql => unreachable!("early return above"),
     }
 
+    let has_callable = ctx.nodes.iter().skip(1).any(|n| n.kind.is_callable());
+    if let Some(file_node) = ctx.nodes.first_mut() {
+        if has_callable {
+            file_node.metrics.sloc = metrics::count_sloc(&root, bytes);
+        } else {
+            file_node.metrics = metrics::compute_file_script_metrics(&root, bytes);
+        }
+    }
+
     ctx.finish()
 }
 
@@ -139,6 +149,7 @@ impl<'a> ExtractContext<'a> {
             type_parameters: Vec::new(),
             return_type: None,
             updated_at: now_ms,
+            metrics: super::types::NodeMetrics::default(),
         };
 
         let mut seen_nodes = HashSet::new();
@@ -218,6 +229,8 @@ impl<'a> ExtractContext<'a> {
             }
         }
         if self.seen_nodes.insert(id.clone()) {
+            let node_metrics =
+                metrics::compute_node_ast_metrics(kind, name, ts_node, self.source);
             self.nodes.push(GraphNode {
                 id: id.clone(),
                 repo_name: self.repo_name.clone(),
@@ -242,6 +255,7 @@ impl<'a> ExtractContext<'a> {
                 type_parameters: Vec::new(),
                 return_type,
                 updated_at: self.now_ms,
+                metrics: node_metrics,
             });
             self.add_contains(parent_id, &id);
         }

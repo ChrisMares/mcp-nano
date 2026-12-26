@@ -105,7 +105,7 @@ fn vs_node(
     );
     let corner = corners[vid];
     let r_px = clamp(inst.radius_world * cam.cam_zoom, cam.min_node_px, cam.max_node_px);
-    let pad_px = r_px + 1.25;
+    let pad_px = r_px + 2.2;
     let rel = (inst.world_pos - cam.cam_center) * cam.cam_zoom + corner * pad_px;
     let ndc = vec2<f32>(rel.x / cam.half_size.x, -rel.y / cam.half_size.y);
 
@@ -119,13 +119,19 @@ fn vs_node(
 
 @fragment
 fn fs_node(in: NodeVertexOut) -> @location(0) vec4<f32> {
-    let dist = length(in.local_uv);
-    let feather = 1.2 / max(in.radius_px, 1.0);
-    let alpha = 1.0 - smoothstep(1.0 - feather, 1.0 + feather, dist);
-    if (alpha <= 0.002) {
+    let dist_px = length(in.local_uv) * in.radius_px;
+    let r = in.radius_px;
+    let rim_outer = r + 1.1;
+    let outer_cov = 1.0 - smoothstep(rim_outer - 0.5, rim_outer + 0.7, dist_px);
+    if (outer_cov <= 0.002) {
         discard;
     }
-    return in.color * alpha;
+    let fill_mix = 1.0 - smoothstep(r - 0.7, r + 0.4, dist_px);
+    let a = in.color.a;
+    let rim_a = 0.85 * a * smoothstep(0.35, 0.85, a);
+    let rim_premul = vec4<f32>(0.035 * rim_a, 0.055 * rim_a, 0.102 * rim_a, rim_a);
+    let col = mix(rim_premul, in.color, fill_mix);
+    return col * outer_cov;
 }
 "#;
 

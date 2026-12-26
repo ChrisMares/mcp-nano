@@ -135,15 +135,13 @@ pub async fn delete_repo(app: AppHandle, repo_name: String) -> Result<DeleteResp
     delete_vectors(&app, "codebase", filter, "delete repo vectors").await?;
 
     let pool = pool(&app)?;
-    GraphService::new(pool.clone())
-        .delete_repo(&repo_name)
-        .await
-        .map_err(|e| format!("deleting repo graph: {e:#}"))?;
     sqlx::query("DELETE FROM file_metadata WHERE repo_name = ? AND status = 'completed'")
         .bind(&repo_name)
         .execute(&pool)
         .await
         .map_err(|e| format!("deleting file_metadata: {e}"))?;
+
+    GraphService::spawn_delete_repo_background(pool, repo_name).await;
 
     Ok(DeleteResponse { deleted: true })
 }
@@ -250,24 +248,29 @@ pub async fn clear_user_collection(
         return Err(format!("collection_name must be one of {:?}", allowed));
     }
 
-    let mut filter = Filter::default();
-    if collection_name == "general" {
+    if collection_name == "codebase" {
+        let state = app
+            .try_state::<QdrantState>()
+            .ok_or_else(|| "Qdrant not ready".to_string())?;
+        crate::qdrant::recreate_collection(&state.client, "codebase")
+            .await
+            .map_err(|e| format!("clear collection vectors: {e}"))?;
+    } else {
+        let mut filter = Filter::default();
         filter.must_not.push(is_website());
+        delete_vectors(&app, &collection_name, filter, "clear collection vectors").await?;
     }
-    delete_vectors(&app, &collection_name, filter, "clear collection vectors").await?;
 
     let pool = pool(&app)?;
-    if collection_name == "codebase" {
-        GraphService::new(pool.clone())
-            .clear_all()
-            .await
-            .map_err(|e| format!("clearing code graph: {e:#}"))?;
-    }
     sqlx::query("DELETE FROM file_metadata WHERE collection = ?")
         .bind(&collection_name)
         .execute(&pool)
         .await
         .map_err(|e| format!("deleting file_metadata for collection: {e}"))?;
+
+    if collection_name == "codebase" {
+        GraphService::spawn_clear_all_background(pool).await;
+    }
 
     Ok(DeleteResponse { deleted: true })
 }

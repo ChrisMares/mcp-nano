@@ -680,11 +680,34 @@ pub async fn wait_for_readyz(http_port: u16) -> Result<(), String> {
 
 pub async fn connect_grpc(grpc_port: u16) -> Result<Qdrant, String> {
     let url = format!("http://127.0.0.1:{grpc_port}");
-    // Bundled sidecar forever — skip version negotiation noise.
     Qdrant::from_url(&url)
+        .timeout(Duration::from_secs(120))
         .skip_compatibility_check()
         .build()
         .map_err(|error| format!("failed to build Qdrant client: {error}"))
+}
+
+pub async fn recreate_collection(client: &Qdrant, name: &str) -> Result<(), String> {
+    if !COLLECTIONS.contains(&name) {
+        return Err(format!("collection '{name}' cannot be recreated"));
+    }
+    if client
+        .collection_exists(name)
+        .await
+        .map_err(|error| format!("failed to check collection '{name}': {error}"))?
+    {
+        client
+            .delete_collection(name)
+            .await
+            .map_err(|error| format!("failed to delete collection '{name}': {error}"))?;
+    }
+    client
+        .create_collection(hybrid_collection_builder(name, EMBEDDING_DIM))
+        .await
+        .map_err(|error| format!("failed to recreate collection '{name}': {error}"))?;
+    ensure_payload_indexes(client, name).await?;
+    info!("Recreated collection '{name}' with dimension {EMBEDDING_DIM} (sparse IDF)");
+    Ok(())
 }
 
 pub async fn ensure_collections(client: &Qdrant) -> Result<(), String> {

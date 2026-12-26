@@ -5,16 +5,24 @@
 //! are *also* chunked when nested inside a class — the class chunk doesn't
 //! reserve a removable span so we still descend into it.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::helpers::{
     assemble_class_outline, byte_slice_text, chunks_with_remainder, collect_dependencies,
-    compact_signature, field_text, member_chunk, nearest_ancestor_name, node_text,
-    signature_before_body,
+    compact_signature, field_text, is_small_class_verbatim, is_trivial_member_text, member_chunk,
+    nearest_ancestor_name, node_text, prepend_namespace_line, signature_before_body,
+    MAX_CLASS_OUTLINE_CHARS, MAX_INLINE_CTOR_CHARS,
 };
 use crate::services::ingestion::types::{CodeChunk, CodeChunkKind, JavaFields, Parameter};
 
-const FUNCTION_NODE_TYPES: &[&str] = &["method_declaration", "constructor_declaration"];
+const FUNCTION_NODE_TYPES: &[&str] = &[
+    "method_declaration",
+    "constructor_declaration",
+    "compact_constructor_declaration",
+];
+const INTERFACE_NODE_TYPES: &[&str] = &["interface_declaration", "annotation_type_declaration"];
 const TYPE_NODE_TYPES: &[&str] = &[
     "class_declaration",
     "interface_declaration",
@@ -114,10 +122,28 @@ pub fn extract_chunks<'a>(
     namespace: Option<&str>,
 ) -> Vec<CodeChunk> {
     chunks_with_remainder(source, file_path, deps, |chunks, spans| {
-        extract_impl(&node, source, file_path, deps, namespace, chunks, spans)
+        let mut inlined_ids = HashSet::new();
+        extract_impl(
+            &node,
+            source,
+            file_path,
+            deps,
+            namespace,
+            chunks,
+            spans,
+            &mut inlined_ids,
+        )
     })
 }
 
+fn package_prefix(namespace: Option<&str>) -> Option<String> {
+    namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ns| format!("package {ns};"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_impl<'a>(
     node: &Node<'a>,
     source: &[u8],
@@ -126,10 +152,42 @@ fn extract_impl<'a>(
     namespace: Option<&str>,
     chunks: &mut Vec<CodeChunk>,
     spans: &mut Vec<(usize, usize)>,
+    inlined_ids: &mut HashSet<usize>,
 ) {
+    if inlined_ids.contains(&node.id()) {
+        spans.push((node.start_byte(), node.end_byte()));
+        return;
+    }
+
+    let pkg_line = package_prefix(namespace);
+
+    if INTERFACE_NODE_TYPES.contains(&node.kind()) {
+        let fields = JavaFields {
+            class_name: field_text(node, "name", source),
+            namespace: namespace.map(str::to_string),
+            ..Default::default()
+        };
+        let code = prepend_namespace_line(node_text(node, source), pkg_line.as_deref());
+        let mut chunk = member_chunk(
+            file_path,
+            fields,
+            code,
+            node.kind(),
+            deps,
+            CodeChunkKind::Java,
+        );
+        chunk.keep_whole = true;
+        chunks.push(chunk);
+        spans.push((node.start_byte(), node.end_byte()));
+        return;
+    }
+
     if FUNCTION_NODE_TYPES.contains(&node.kind()) {
         let parameters_node = node.child_by_field_name("parameters");
-        let return_type = if node.kind() == "constructor_declaration" {
+        let return_type = if matches!(
+            node.kind(),
+            "constructor_declaration" | "compact_constructor_declaration"
+        ) {
             None
         } else {
             field_text(node, "type", source)
@@ -153,9 +211,10 @@ fn extract_impl<'a>(
     }
 
     if TYPE_NODE_TYPES.contains(&node.kind()) {
+        let full_text = node_text(node, source);
+        let small = is_small_class_verbatim(&full_text);
         let fields = JavaFields {
             class_name: field_text(node, "name", source),
-            // Record components are the record's `parameters` field.
             parameters: if node.kind() == "record_declaration" {
                 extract_parameters(node.child_by_field_name("parameters").as_ref(), source)
             } else {
@@ -164,7 +223,12 @@ fn extract_impl<'a>(
             namespace: namespace.map(str::to_string),
             ..Default::default()
         };
-        let code = java_class_outline(node, source);
+        let body_code = if small {
+            full_text
+        } else {
+            java_class_outline(node, source, inlined_ids)
+        };
+        let code = prepend_namespace_line(body_code, pkg_line.as_deref());
         chunks.push(member_chunk(
             file_path,
             fields,
@@ -174,15 +238,31 @@ fn extract_impl<'a>(
             CodeChunkKind::Java,
         ));
         spans.push((node.start_byte(), node.end_byte()));
+        if small {
+            return;
+        }
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_impl(&child, source, file_path, deps, namespace, chunks, spans);
+        extract_impl(
+            &child,
+            source,
+            file_path,
+            deps,
+            namespace,
+            chunks,
+            spans,
+            inlined_ids,
+        );
     }
 }
 
-fn java_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
+fn java_class_outline<'a>(
+    node: &Node<'a>,
+    source: &[u8],
+    inlined_ids: &mut HashSet<usize>,
+) -> String {
     let Some(body) = node.child_by_field_name("body") else {
         return node_text(node, source);
     };
@@ -203,6 +283,7 @@ fn java_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
     let header = compact_signature(&byte_slice_text(source, node.start_byte(), body.start_byte()));
     let mut always_lines: Vec<String> = Vec::new();
     let mut member_lines: Vec<String> = Vec::new();
+    let mut budget_used = header.chars().count() + 4;
 
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
@@ -210,18 +291,58 @@ fn java_class_outline<'a>(node: &Node<'a>, source: &[u8]) -> String {
             "field_declaration" | "constant_declaration" => {
                 let text = compact_signature(&node_text(&child, source));
                 if !text.is_empty() {
+                    budget_used += text.chars().count() + 5;
                     always_lines.push(text);
                 }
             }
-            "constructor_declaration" | "method_declaration" => {
+            "constructor_declaration" | "compact_constructor_declaration" | "static_initializer" => {
+                let text = node_text(&child, source);
+                let cost = text.chars().count() + 5;
+                if text.chars().count() <= MAX_INLINE_CTOR_CHARS
+                    && (always_lines.is_empty() || budget_used + cost <= MAX_CLASS_OUTLINE_CHARS)
+                {
+                    budget_used += cost;
+                    always_lines.push(text);
+                    if child.kind() != "static_initializer" {
+                        inlined_ids.insert(child.id());
+                    }
+                } else {
+                    let sig =
+                        signature_before_body(&child, child.child_by_field_name("body"), source);
+                    if !sig.is_empty() {
+                        let line = if sig.ends_with(';') {
+                            sig
+                        } else {
+                            format!("{sig};")
+                        };
+                        member_lines.push(line);
+                    }
+                }
+            }
+            "method_declaration" => {
+                let text = node_text(&child, source);
+                let cost = text.chars().count() + 5;
+                if is_trivial_member_text(&text) && budget_used + cost <= MAX_CLASS_OUTLINE_CHARS {
+                    budget_used += cost;
+                    always_lines.push(text);
+                    inlined_ids.insert(child.id());
+                } else {
+                    let sig =
+                        signature_before_body(&child, child.child_by_field_name("body"), source);
+                    if !sig.is_empty() {
+                        let line = if sig.ends_with(';') {
+                            sig
+                        } else {
+                            format!("{sig};")
+                        };
+                        member_lines.push(line);
+                    }
+                }
+            }
+            kind if TYPE_NODE_TYPES.contains(&kind) => {
                 let sig = signature_before_body(&child, child.child_by_field_name("body"), source);
                 if !sig.is_empty() {
-                    let line = if sig.ends_with(';') {
-                        sig
-                    } else {
-                        format!("{sig};")
-                    };
-                    member_lines.push(line);
+                    member_lines.push(format!("{sig} {{ ... }}"));
                 }
             }
             _ => {}
