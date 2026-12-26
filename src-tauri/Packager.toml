@@ -1,0 +1,13 @@
+name = "mcp-nano"
+product-name = "mcp-nano"
+version = "1.0.1"
+identifier = "com.mcpquick.mcp-nano"
+authors = ["Chris Mares"]
+description = "Self-contained native Rust local MCP server and semantic code/document search app."
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+external-binaries = ["binaries/qdrant"]
+resources = [
+  { src = "resources/models/arctic-embed-xs/*", target = "models/arctic-embed-xs/" },
+  { src = "resources/models/minilm-l6-v2/*", target = "models/minilm-l6-v2/" },
+]
+formats = ["deb", "appimage", "msi"]

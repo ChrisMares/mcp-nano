@@ -8,7 +8,7 @@ pub struct ActiveJobsResponse {
     pub total_count: i64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct UploadJobEntry {
     pub filename: String,
     pub job_id: String,
@@ -16,7 +16,7 @@ pub struct UploadJobEntry {
     pub status: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct UploadResponse {
     pub message: String,
     pub jobs: Vec<UploadJobEntry>,

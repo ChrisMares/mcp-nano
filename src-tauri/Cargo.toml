@@ -5,29 +5,17 @@ description = "MCP Nano - a self contained locally running mcp server"
 authors = ["Chris Mares"]
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "mcp_nano_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = []
-# Linux/Windows NVIDIA: match the ORT CUDA 12 or 13 build and cuDNN 9.
 cuda = ["ort/cuda", "dep:libloading"]
-# Windows GPU via DirectML (no CUDA toolkit required).
 directml = ["ort/directml"]
-# Enable both EPs in the binary; runtime selects by OS.
 gpu = ["cuda", "directml"]
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
-tauri = { version = "2", features = ["image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.53.0", features = ["full"] }
@@ -55,8 +43,6 @@ uuid = { version = "1.24.0", features = ["v4", "v5", "serde"] }
 libloading = { version = "0.7.4", optional = true }
 sha2 = "0.11.0"
 chrono = { version = "0.4.45", features = ["serde"] }
-tauri-plugin-dialog = "2.7.2"
-tauri-plugin-single-instance = "~2.4.5"
 tree-sitter = "0.26.11"
 tree-sitter-rust = "0.24.2"
 tree-sitter-python = "0.25.0"
@@ -86,9 +72,12 @@ portpicker = "0.1.1"
 murmur3 = "0.5.2"
 rust-stemmers = "1.2.0"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wayland", "wgpu", "x11"] }
+dirs = "6.0.0"
+rfd = { version = "0.16.0", default-features = false, features = ["gtk3"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.38.1", default-features = false }
+egui_kittest = { version = "0.38.1", default-features = false, features = ["wgpu"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

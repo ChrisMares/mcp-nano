@@ -1,38 +1,21 @@
 # mcp-nano Agent Instructions
 
-`mcp-nano` is the native desktop Rust rewrite of VectorFlow. It is a Tauri 2
-application with a React/TypeScript frontend and a Rust backend. The goal is a
-local-only application with no Docker, Python, or runtime network dependency
-after installation.
-
-## Sources Of Truth
-
-- Implementation architecture and migration decisions:
-  `documentation/rust_rewrite.md`.
-- Behavioral reference for features being ported:
-  `/home/chris/git/VectorFlowDocker`.
-- Do not copy the original Python/FastAPI deployment architecture into this
-  repository. Translate its observable behavior into the native architecture
-  described in the rewrite plan.
-- When the two sources differ, follow `documentation/rust_rewrite.md` for
-  architecture and use VectorFlow to determine feature semantics, validation,
-  response shapes, data relationships, and edge cases.
+`mcp-nano` is a pure-Rust native desktop application built with **`eframe` / `egui` (`wgpu`)** — zero Tauri, zero WebView, zero Docker, zero Python, and zero runtime network dependency after installation.
 
 ## Project Layout
 
 | Path | Purpose |
 | --- | --- |
-| `src/` | Ported React 19, TypeScript, Vite, and Tailwind frontend. |
-| `src/utils/apicalls.ts` | The sole UI-to-backend boundary: typed Tauri `invoke()` calls. |
-| `src/types/` | TypeScript request and response contracts used by the UI. |
-| `src-tauri/src/controllers/` | Thin `#[tauri::command]` wrappers over Rust core services. |
-| `src-tauri/src/controllers/debug.rs` | `#[cfg(debug_assertions)]` shared scenario helpers (spawn_qdrant, load_embedders, cosine, etc.) used by integration tests in `src-tauri/tests/`. Stripped from release builds. |
-| `src-tauri/src/models/` | Serde request, response, business, and future SQLite entity types. |
-| `src-tauri/src/services/` | Core business logic: `embedders/` (dense, reranker, BM25), `embedder_state.rs`, `qdrant_service.rs`, `ingestion_service.rs`. |
-| `src-tauri/src/db/` | SQLite pool setup and access; migrations in `src-tauri/migrations/`. |
-| `src-tauri/src/worker/` | Background job worker: poll loop, `TaskRegistry`, async `ProgressCallback`. |
-| `src-tauri/src/qdrant.rs` | Qdrant sidecar lifecycle, client connect/retry, and startup collection/index init. |
-| `src-tauri/tests/` | Integration tests (separate crates; see Testing table for counts and skip-safe external deps). `common/mod.rs` re-exports `controllers::debug`. |
+| `src-tauri/src/runtime/` | Tauri-free `BackendRuntime`, OS path resolution (`MCP_NANO_DATA_DIR` override), typed `AppEvent` broadcast bus, and direct async backend methods. |
+| `src-tauri/src/ui/` | Native `egui` frontend: `theme.rs` (Light/Dark tokens), `shell.rs` (225px sidebar, 64px header, status banner), `splash.rs`, `widgets/`, `pages/` (all 8 screens), `state.rs` (`BackendClient` trait + `RealBackendClient`), and `tests.rs` (`egui_kittest` + `wgpu` snapshots). |
+| `src-tauri/src/graph_viewer/` | Native GPU Code Graph viewer opened in a separate OS window via `ctx.show_viewport_deferred`. |
+| `src-tauri/src/services/` | Core business logic: `embedders/`, `qdrant_service.rs`, `ingestion_service.rs`, `graph/`, `rag/`, `mcp_config.rs`, `job_cleanup.rs`. |
+| `src-tauri/src/db/` | SQLite pool setup, migration backups, and migrations (`src-tauri/migrations/`). |
+| `src-tauri/src/worker/` | Background job worker: poll loop, `TaskRegistry`, async `ProgressCallback`, and `JobEventSink`. |
+| `src-tauri/src/qdrant.rs` | Qdrant sidecar lifecycle, instance lock, client connect/retry, and startup collection/index init. |
+| `src-tauri/tests/` | Integration tests including `egui_full_e2e.rs` (full-stack UI + real backend) and `binary_smoke.rs` (compiled OS binary test). |
+| `src-tauri/Packager.toml` | `cargo-packager` bundling config (`.deb`, `.AppImage`, `.msi`). |
+| `e2e/baselines/` | Reference golden PNG screenshots and `design-spec.json` extracted from the retired React app alongside `egui_{light,dark}/` snapshots. |
 
 ## Current Status
 

@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::Serialize;
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Emitter};
 use tracing::error;
 
 /// A future returned by a [`ProgressCallback`] that, when awaited, persists
@@ -56,26 +55,31 @@ impl JobProgressEvent {
 /// Message stored on a cancelled row and shown in the UI.
 pub const CANCELLED_MESSAGE: &str = "Cancelled by user";
 
-/// Emit a job lifecycle event if an app handle is available.
-pub fn emit_job_event(app: &AppHandle, event_name: &str, event: &JobProgressEvent) {
-    if let Err(e) = app.emit(event_name, event) {
-        error!("emit {event_name} failed for job {}: {e:#}", event.job_id);
-    }
-}
+pub type JobEventSink = Arc<dyn Fn(&str, &JobProgressEvent) + Send + Sync>;
 
-/// Emit a standardized `job_cancelled` event.
-pub fn emit_job_cancelled(app: &AppHandle, job_id: &str, file_name: Option<String>) {
-    emit_job_event(
-        app,
-        "job_cancelled",
-        &JobProgressEvent::new(
-            job_id,
-            100,
-            "CANCELLED",
-            file_name,
-            Some(CANCELLED_MESSAGE.to_string()),
-        ),
-    );
+pub fn progress_for_job_with_sink(
+    pool: SqlitePool,
+    job_id: String,
+    sink: JobEventSink,
+    file_name: Option<String>,
+) -> ProgressCallback {
+    let gate = Arc::new(PersistGate::new(PROGRESS_PERSIST_INTERVAL));
+    Arc::new(move |pct, msg| {
+        let pool = pool.clone();
+        let job_id = job_id.clone();
+        let sink = sink.clone();
+        let file_name = file_name.clone();
+        let gate = gate.clone();
+        Box::pin(async move {
+            if gate.allow() {
+                if let Err(e) = update_job_progress(&pool, &job_id, pct, msg.as_deref()).await {
+                    error!("progress update failed for job {job_id}: {e:#}");
+                }
+            }
+            let event = JobProgressEvent::new(job_id.clone(), pct, "RUNNING", file_name, msg);
+            sink("job_progress", &event);
+        })
+    })
 }
 
 /// A no-op progress callback for tests / tasks that don't report progress.
@@ -129,37 +133,6 @@ impl PersistGate {
         *last = Instant::now();
         true
     }
-}
-
-/// Build a progress callback bound to a specific `job_id` that also pushes
-/// a `job_progress` Tauri event via the supplied `AppHandle`.
-///
-/// Every call emits an event so the UI always shows movement, but the
-/// `job_status` row is written at most once per [`PROGRESS_PERSIST_INTERVAL`].
-/// The row is a recovery/`get_active_jobs` record, not the live display.
-pub fn progress_for_job_with_app(
-    pool: SqlitePool,
-    job_id: String,
-    app: AppHandle,
-    file_name: Option<String>,
-) -> ProgressCallback {
-    let gate = Arc::new(PersistGate::new(PROGRESS_PERSIST_INTERVAL));
-    Arc::new(move |pct, msg| {
-        let pool = pool.clone();
-        let job_id = job_id.clone();
-        let app = app.clone();
-        let file_name = file_name.clone();
-        let gate = gate.clone();
-        Box::pin(async move {
-            if gate.allow() {
-                if let Err(e) = update_job_progress(&pool, &job_id, pct, msg.as_deref()).await {
-                    error!("progress update failed for job {job_id}: {e:#}");
-                }
-            }
-            let event = JobProgressEvent::new(job_id.clone(), pct, "RUNNING", file_name, msg);
-            emit_job_event(&app, "job_progress", &event);
-        })
-    })
 }
 
 /// Update `job_status.progress_percentage` (clamped to 0..=100) and

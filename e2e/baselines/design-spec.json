@@ -1,0 +1,126 @@
+{
+  "viewport": {
+    "width": 1100,
+    "height": 950
+  },
+  "tokens": {
+    "light": {
+      "--background": "#f4f1ec",
+      "--foreground": "#060b16",
+      "--card": "#fffdfa",
+      "--card-foreground": "#060b16",
+      "--primary": "#ca6a00",
+      "--primary-foreground": "#fdfcf8",
+      "--secondary": "#ebe7df",
+      "--secondary-foreground": "#141b26",
+      "--muted": "#e7e4dd",
+      "--muted-foreground": "#545e6f",
+      "--accent": "#e5ddd1",
+      "--accent-foreground": "#141b26",
+      "--destructive": "#e7000b",
+      "--border": "#cdc3b2",
+      "--input": "#efebe2",
+      "--ring": "#ca6a00",
+      "--success": "#008c3a",
+      "--success-foreground": "#fdfcf8",
+      "--warning": "#e89d00",
+      "--warning-foreground": "#0c121a",
+      "--info": "#007eb7",
+      "--info-foreground": "#fdfcf8",
+      "--brand-gold": "#da950b",
+      "--brand-gold-bright": "#fed25f",
+      "--brand-cyan": "#4eddd8",
+      "--brand-cyan-light": "#9eefec",
+      "--brand-surface": "#202224",
+      "--brand-surface-raised": "#2c2e30",
+      "--sidebar": "#fbfaf7",
+      "--sidebar-foreground": "#060b16",
+      "--sidebar-border": "#d5cdc0",
+      "--sidebar-ring": "#ca6a00"
+    },
+    "dark": {
+      "--background": "#1a1d22",
+      "--foreground": "#f5eee0",
+      "--card": "#23272c",
+      "--card-foreground": "#f5eee0",
+      "--primary": "#f9b73f",
+      "--primary-foreground": "#090b0f",
+      "--secondary": "#2f333a",
+      "--secondary-foreground": "#ebe4d6",
+      "--muted": "#2a2e34",
+      "--muted-foreground": "#afa390",
+      "--accent": "#3e372e",
+      "--accent-foreground": "#f5eee0",
+      "--destructive": "#ff6467",
+      "--border": "#ebb36040",
+      "--input": "#1f2227",
+      "--ring": "#f9b73f",
+      "--success": "#2cbb67",
+      "--success-foreground": "#090b0f",
+      "--warning": "#ffc249",
+      "--warning-foreground": "#090b0f",
+      "--info": "#3dcfcb",
+      "--info-foreground": "#090b0f",
+      "--brand-gold": "#f2a618",
+      "--brand-gold-bright": "#ffd65a",
+      "--brand-cyan": "#47e8e4",
+      "--brand-cyan-light": "#9af8f4",
+      "--brand-surface": "#202224",
+      "--brand-surface-raised": "#2c2e30",
+      "--sidebar": "#13161c",
+      "--sidebar-foreground": "#f5eee0",
+      "--sidebar-border": "#ebb45f33",
+      "--sidebar-ring": "#f9b73f"
+    }
+  },
+  "logoBlocks": {
+    "light": {
+      "logo-block-1": "#060b16",
+      "logo-block-2": "#0f1621",
+      "logo-block-3": "#1b222e",
+      "logo-block-4": "#262e3c",
+      "logo-block-5": "#313b4a",
+      "logo-block-6": "#3d485b",
+      "logo-block-7": "#48566c",
+      "logo-block-8": "#54647d",
+      "logo-block-9": "#61728f"
+    },
+    "dark": {
+      "logo-block-1": "#c08000",
+      "logo-block-2": "#d48e00",
+      "logo-block-3": "#e09c1a",
+      "logo-block-4": "#f2a618",
+      "logo-block-5": "#f9b73f",
+      "logo-block-6": "#fdc357",
+      "logo-block-7": "#ffcf60",
+      "logo-block-8": "#ffd872",
+      "logo-block-9": "#ffe183"
+    }
+  },
+  "layout": {
+    "sidebar": {
+      "x": 0,
+      "y": 0,
+      "width": 225,
+      "height": 950
+    },
+    "header": {
+      "x": 225,
+      "y": 0,
+      "width": 875,
+      "height": 64
+    },
+    "main": {
+      "x": 225,
+      "y": 64,
+      "width": 875,
+      "height": 886
+    },
+    "logoContainer": {
+      "x": 16,
+      "y": 16,
+      "width": 192,
+      "height": 70
+    }
+  }
+}

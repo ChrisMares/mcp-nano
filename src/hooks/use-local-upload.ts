@@ -110,8 +110,10 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let cancelled = false;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
+        if (cancelled) return;
         if (event.payload.type === "enter" || event.payload.type === "over") {
           setDragActive(isOverDropzone(event.payload.position));
         } else if (event.payload.type === "leave") {
@@ -124,9 +126,11 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [addPaths, isOverDropzone, setDragActive]);

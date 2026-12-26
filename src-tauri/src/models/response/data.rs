@@ -5,7 +5,7 @@ use crate::models::{RepoItem, WebsiteItem};
 /// UI-facing projection of a `file_metadata` row. Mirrors the shape the
 /// frontend expects (filename, group, etc.) without leaking internal fields
 /// like `full_path` or `error_message`.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct FileMetadataDto {
     pub filename: String,
     pub file_type: Option<String>,
@@ -30,7 +30,7 @@ impl FileMetadataDto {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct UserFilesResponse {
     pub repos: Vec<RepoItem>,
     pub documents: Vec<FileMetadataDto>,

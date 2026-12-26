@@ -4,8 +4,8 @@ pub mod tasks;
 
 pub use cancel::{is_job_cancelled, JobCancellation, JobCancelled};
 pub use progress::{
-    emit_job_cancelled, emit_job_event, noop_progress, progress_for_job, progress_for_job_with_app,
-    set_job_status, update_job_progress, JobProgressEvent, ProgressCallback, CANCELLED_MESSAGE,
+    noop_progress, progress_for_job, progress_for_job_with_sink, set_job_status,
+    update_job_progress, JobEventSink, JobProgressEvent, ProgressCallback, CANCELLED_MESSAGE,
 };
 pub use tasks::{BoxedTaskFuture, TaskFn, TaskRegistry};
 
@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Manager};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -50,23 +49,37 @@ const STALE_MESSAGE: &str = "Timed out: no progress update for 15 minutes";
 /// `cancellations` is the shared registry of in-flight job tokens. The worker
 /// registers a token per job so `cancel_job` can stop a running task, and
 /// removes it once the job reaches a terminal state.
+pub fn start_with_sink(
+    pool: SqlitePool,
+    registry: TaskRegistry,
+    cancel: CancellationToken,
+    sink: Option<JobEventSink>,
+    qdrant: Option<QdrantService>,
+    cancellations: JobCancellation,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        run_loop_inner(pool, registry, cancel, sink, qdrant, cancellations).await;
+    })
+}
+
 pub fn start(
     pool: SqlitePool,
     registry: TaskRegistry,
     cancel: CancellationToken,
-    app: Option<AppHandle>,
+    sink: Option<JobEventSink>,
     cancellations: JobCancellation,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        run_loop(pool, registry, cancel, app, cancellations).await;
+        run_loop_inner(pool, registry, cancel, sink, None, cancellations).await;
     })
 }
 
-async fn run_loop(
+async fn run_loop_inner(
     pool: SqlitePool,
     registry: TaskRegistry,
     cancel: CancellationToken,
-    app: Option<AppHandle>,
+    sink: Option<JobEventSink>,
+    qdrant_override: Option<QdrantService>,
     cancellations: JobCancellation,
 ) {
     use tokio::sync::Semaphore;
@@ -94,8 +107,15 @@ async fn run_loop(
                 for job in stale {
                     cancellations.cancel(&job.job_id);
                     warn!("worker: job {} timed out; cleaning up", job.job_id);
-                    finish_failed_job(&pool, app.as_ref(), &job, &job_params(&job), STALE_MESSAGE)
-                        .await;
+                    finish_failed_job_inner(
+                        &pool,
+                        sink.as_ref(),
+                        qdrant_override.as_ref(),
+                        &job,
+                        &job_params(&job),
+                        STALE_MESSAGE,
+                    )
+                    .await;
                 }
             }
             Err(e) => error!("stale reclaim failed: {e:#}"),
@@ -110,7 +130,8 @@ async fn run_loop(
                         let pool = pool.clone();
                         let registry = registry.clone();
                         let sem = sem.clone();
-                        let app = app.clone();
+                        let sink = sink.clone();
+                        let qdrant_override = qdrant_override.clone();
                         let cancellations = cancellations.clone();
                         let task = tokio::spawn(async move {
                             let _permit = sem.acquire_owned().await.expect("sem closed");
@@ -139,10 +160,19 @@ async fn run_loop(
 
                             let inner = tokio::spawn({
                                 let pool = pool.clone();
-                                let app = app.clone();
+                                let sink = sink.clone();
+                                let qdrant_override = qdrant_override.clone();
                                 let job = job.clone();
                                 async move {
-                                    run_job(&pool, &registry, job, app, job_cancel).await;
+                                    run_job_inner(
+                                        &pool,
+                                        &registry,
+                                        job,
+                                        sink,
+                                        qdrant_override,
+                                        job_cancel,
+                                    )
+                                    .await;
                                 }
                             });
                             let joined = inner.await;
@@ -162,9 +192,10 @@ async fn run_loop(
                                 );
                                 let _ = set_job_status(&pool, &job_id, "FAILED", None, Some(&msg))
                                     .await;
-                                finish_failed_job(
+                                finish_failed_job_inner(
                                     &pool,
-                                    app.as_ref(),
+                                    sink.as_ref(),
+                                    qdrant_override.as_ref(),
                                     &job,
                                     &job_params(&job),
                                     &msg,
@@ -208,11 +239,12 @@ async fn run_loop(
 /// `job_progress` Tauri event for the UI to consume live (replaces
 /// `get_job_status` polling), plus a `job_finished` or `job_failed` event
 /// at terminal state.
-async fn run_job(
+async fn run_job_inner(
     pool: &SqlitePool,
     registry: &TaskRegistry,
     job: JobStatus,
-    app: Option<AppHandle>,
+    sink: Option<JobEventSink>,
+    qdrant_override: Option<QdrantService>,
     cancel: CancellationToken,
 ) {
     let job_id = job.job_id.clone();
@@ -222,7 +254,7 @@ async fn run_job(
         None => {
             let msg = "missing task_name";
             let _ = set_job_status(pool, &job_id, "FAILED", None, Some(msg)).await;
-            emit_job_failed(app.as_ref(), &job, msg);
+            emit_job_failed_inner(sink.as_ref(), &job, msg);
             return;
         }
     };
@@ -232,49 +264,46 @@ async fn run_job(
         None => {
             let msg = format!("unknown task: {task_name}");
             let _ = set_job_status(pool, &job_id, "FAILED", None, Some(&msg)).await;
-            emit_job_failed(app.as_ref(), &job, &msg);
+            emit_job_failed_inner(sink.as_ref(), &job, &msg);
             return;
         }
     };
 
     let params = job_params(&job);
 
-    if let Some(app) = app.as_ref() {
-        progress::emit_job_event(
-            app,
-            "job_progress",
-            &progress::JobProgressEvent::new(
-                job_id.clone(),
-                0,
-                "RUNNING",
-                file_name.clone(),
-                Some("Starting".to_string()),
-            ),
-        );
+    let start_ev = progress::JobProgressEvent::new(
+        job_id.clone(),
+        0,
+        "RUNNING",
+        file_name.clone(),
+        Some("Starting".to_string()),
+    );
+    if let Some(s) = sink.as_ref() {
+        s("job_progress", &start_ev);
     }
 
-    let progress = match app.clone() {
-        Some(app) => progress::progress_for_job_with_app(
-            pool.clone(),
-            job_id.clone(),
-            app,
-            file_name.clone(),
-        ),
-        None => progress_for_job(pool.clone(), job_id.clone()),
+    let progress = if let Some(s) = sink.clone() {
+        progress::progress_for_job_with_sink(pool.clone(), job_id.clone(), s, file_name.clone())
+    } else {
+        progress_for_job(pool.clone(), job_id.clone())
     };
 
     let result = task_fn(params.clone(), progress, cancel.clone()).await;
 
-    // A cancelled job is terminal in its own right: the row was already
-    // flipped to CANCELLED by `cancel_job`, so the task's real outcome must
-    // not overwrite it.
     if cancel.is_cancelled() || result.as_ref().err().is_some_and(is_job_cancelled) {
-        // The stale-job reclaim cancels the token after marking the row
-        // FAILED and cleaning up; keep that outcome.
         if job_row_status(pool, &job_id).await.as_deref() == Some("FAILED") {
             return;
         }
-        finish_cancelled_job(pool, app.as_ref(), &job_id, &task_name, &file_name, &params).await;
+        finish_cancelled_job_inner(
+            pool,
+            sink.as_ref(),
+            qdrant_override.as_ref(),
+            &job_id,
+            &task_name,
+            &file_name,
+            &params,
+        )
+        .await;
         return;
     }
 
@@ -284,18 +313,15 @@ async fn run_job(
             if let Err(e) = update_job_progress(pool, &job_id, 100, None).await {
                 error!("final progress update failed for {job_id}: {e:#}");
             }
-            if let Some(app) = app.as_ref() {
-                progress::emit_job_event(
-                    app,
-                    "job_finished",
-                    &progress::JobProgressEvent::new(
-                        job_id.clone(),
-                        100,
-                        "FINISHED",
-                        file_name.clone(),
-                        Some(msg.clone()),
-                    ),
-                );
+            let done_ev = progress::JobProgressEvent::new(
+                job_id.clone(),
+                100,
+                "FINISHED",
+                file_name.clone(),
+                Some(msg.clone()),
+            );
+            if let Some(s) = sink.as_ref() {
+                s("job_finished", &done_ev);
             }
             let _ = set_job_status(pool, &job_id, "FINISHED", Some(&msg), None).await;
             if let Err(e) = post_process_file_status(pool, &params, "completed", None).await {
@@ -306,9 +332,95 @@ async fn run_job(
             let msg = format!("{e:#}");
             error!("worker: job {job_id} failed: {msg}");
             let _ = set_job_status(pool, &job_id, "FAILED", None, Some(&msg)).await;
-            finish_failed_job(pool, app.as_ref(), &job, &params, &msg).await;
+            finish_failed_job_inner(
+                pool,
+                sink.as_ref(),
+                qdrant_override.as_ref(),
+                &job,
+                &params,
+                &msg,
+            )
+            .await;
         }
     }
+}
+
+fn emit_job_failed_inner(
+    sink: Option<&JobEventSink>,
+    job: &JobStatus,
+    message: &str,
+) {
+    let ev = progress::JobProgressEvent::new(
+        job.job_id.clone(),
+        100,
+        "FAILED",
+        job.file_name.clone(),
+        Some(message.to_string()),
+    );
+    if let Some(s) = sink {
+        s("job_failed", &ev);
+    }
+}
+
+async fn finish_failed_job_inner(
+    pool: &SqlitePool,
+    sink: Option<&JobEventSink>,
+    qdrant_override: Option<&QdrantService>,
+    job: &JobStatus,
+    params: &serde_json::Value,
+    message: &str,
+) {
+    let job_id = &job.job_id;
+    if let Err(e) = post_process_file_status(pool, params, "failed", Some(message)).await {
+        error!("file_metadata status update failed for {job_id}: {e:#}");
+    }
+    emit_job_failed_inner(sink, job, message);
+    let Some(task_name) = job.task_name.as_deref() else {
+        return;
+    };
+    match crate::services::job_cleanup::cleanup_failed_job(qdrant_override, pool, task_name, params)
+        .await
+    {
+        Ok(()) => info!("worker: removed partial output of failed job {job_id}"),
+        Err(e) => error!("failed-job cleanup failed for {job_id}: {e:#}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_cancelled_job_inner(
+    pool: &SqlitePool,
+    sink: Option<&JobEventSink>,
+    qdrant_override: Option<&QdrantService>,
+    job_id: &str,
+    task_name: &str,
+    file_name: &Option<String>,
+    params: &serde_json::Value,
+) {
+    let _ = set_job_status(pool, job_id, "CANCELLED", None, Some(CANCELLED_MESSAGE)).await;
+    if let Err(e) = crate::services::job_cleanup::cleanup_cancelled_job(
+        qdrant_override,
+        pool,
+        task_name,
+        params,
+    )
+    .await
+    {
+        error!("cancel cleanup failed for {job_id}: {e:#}");
+    }
+    if let Some(s) = sink {
+        s(
+            "job_cancelled",
+            &progress::JobProgressEvent::new(
+                job_id,
+                100,
+                "CANCELLED",
+                file_name.clone(),
+                Some(CANCELLED_MESSAGE.to_string()),
+            ),
+        );
+    }
+    info!("worker: job {job_id} cancelled and cleaned up");
+    crate::write_ingest_breadcrumb("job_cancelled", &format!("job_id={job_id}"));
 }
 
 /// True when `job_id`'s row is already terminal-`CANCELLED` in SQLite.
@@ -329,95 +441,12 @@ async fn job_row_status(pool: &SqlitePool, job_id: &str) -> Option<String> {
         .flatten()
 }
 
-fn qdrant_from_app(app: Option<&AppHandle>) -> Option<QdrantService> {
-    app.and_then(|app| app.try_state::<crate::qdrant::QdrantState>())
-        .map(|state| QdrantService::new(state.client.clone()))
-}
-
 /// The job's `task_params` JSON, or `Null` when absent or unparsable.
 fn job_params(job: &JobStatus) -> serde_json::Value {
     job.task_params
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(serde_json::Value::Null)
-}
-
-fn emit_job_failed(app: Option<&AppHandle>, job: &JobStatus, message: &str) {
-    if let Some(app) = app {
-        progress::emit_job_event(
-            app,
-            "job_failed",
-            &progress::JobProgressEvent::new(
-                job.job_id.clone(),
-                100,
-                "FAILED",
-                job.file_name.clone(),
-                Some(message.to_string()),
-            ),
-        );
-    }
-}
-
-/// Terminal handling for a failed job whose row is already `FAILED`: mark
-/// its `file_metadata` failed, tell the UI, and delete the vectors and
-/// uploads it wrote so a partial index is not left searchable.
-async fn finish_failed_job(
-    pool: &SqlitePool,
-    app: Option<&AppHandle>,
-    job: &JobStatus,
-    params: &serde_json::Value,
-    message: &str,
-) {
-    let job_id = &job.job_id;
-    if let Err(e) = post_process_file_status(pool, params, "failed", Some(message)).await {
-        error!("file_metadata status update failed for {job_id}: {e:#}");
-    }
-    emit_job_failed(app, job, message);
-    let Some(task_name) = job.task_name.as_deref() else {
-        return;
-    };
-    let qdrant = qdrant_from_app(app);
-    match crate::services::job_cleanup::cleanup_failed_job(qdrant.as_ref(), pool, task_name, params)
-        .await
-    {
-        Ok(()) => info!("worker: removed partial output of failed job {job_id}"),
-        Err(e) => error!("failed-job cleanup failed for {job_id}: {e:#}"),
-    }
-}
-
-/// Terminal handling for a cancelled job.
-///
-/// The row was already flipped to `CANCELLED` by `cancel_job` (or by the
-/// self-cancel check), so the status is confirmed here rather than derived
-/// from the task result, the UI is told, and everything the run produced is
-/// deleted.
-async fn finish_cancelled_job(
-    pool: &SqlitePool,
-    app: Option<&AppHandle>,
-    job_id: &str,
-    task_name: &str,
-    file_name: &Option<String>,
-    params: &serde_json::Value,
-) {
-    let _ = set_job_status(pool, job_id, "CANCELLED", None, Some(CANCELLED_MESSAGE)).await;
-
-    let qdrant = qdrant_from_app(app);
-    if let Err(e) = crate::services::job_cleanup::cleanup_cancelled_job(
-        qdrant.as_ref(),
-        pool,
-        task_name,
-        params,
-    )
-    .await
-    {
-        error!("cancel cleanup failed for {job_id}: {e:#}");
-    }
-
-    if let Some(app) = app {
-        emit_job_cancelled(app, job_id, file_name.clone());
-    }
-    info!("worker: job {job_id} cancelled and cleaned up");
-    crate::write_ingest_breadcrumb("job_cancelled", &format!("job_id={job_id}"));
 }
 
 /// Update `file_metadata.status` (and optionally `error_message`) for the

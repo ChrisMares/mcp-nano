@@ -22,7 +22,7 @@ pub struct MessageResponse {
     pub message: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct ConnectionInfo {
     pub mcp_url: String,
     pub server_id: String,

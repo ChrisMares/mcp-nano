@@ -6,21 +6,10 @@ use std::{
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
-use tauri::{AppHandle, Manager};
 use tracing::info;
 
 pub struct DbState {
     pub pool: SqlitePool,
-}
-
-pub fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let data_dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| format!("failed to resolve application data directory: {error}"))?;
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|error| format!("failed to create application data directory: {error}"))?;
-    Ok(data_dir.join("app.db"))
 }
 
 const MAX_DATABASE_BACKUPS: usize = 5;
@@ -90,17 +79,19 @@ fn backup_existing_database(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Open the SQLite database, back it up first if migrations are about to
-/// change it, apply migrations, and register [`DbState`].
-pub async fn init(app: AppHandle) -> Result<(), String> {
-    let path = db_path(&app)?;
-    if has_pending_migrations(&path).await {
-        backup_existing_database(&path)?;
+/// Open the SQLite database at `path`, back it up first if migrations are
+/// pending, apply migrations, and return the pool.
+pub async fn init_at_path(path: &Path) -> Result<SqlitePool, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create application data directory: {error}"))?;
     }
-    let pool = connect(&path).await?;
-    app.manage(DbState { pool });
+    if has_pending_migrations(path).await {
+        backup_existing_database(path)?;
+    }
+    let pool = connect(&path.to_path_buf()).await?;
     info!("SQLite initialized at {}", path.display());
-    Ok(())
+    Ok(pool)
 }
 
 /// True when an existing database file is missing at least one migration.

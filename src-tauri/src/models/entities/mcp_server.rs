@@ -3,7 +3,7 @@ use sqlx::FromRow;
 
 use super::ToolDefinition;
 
-#[derive(Debug, Default, Serialize, FromRow)]
+#[derive(Debug, Default, Clone, Serialize, FromRow)]
 pub struct McpServer {
     pub id: String,
     pub name: String,

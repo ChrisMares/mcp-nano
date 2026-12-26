@@ -3,7 +3,7 @@ use sqlx::FromRow;
 
 use super::{ToolCodeSearchScope, ToolDocumentSearchScope};
 
-#[derive(Debug, Default, Serialize, FromRow)]
+#[derive(Debug, Default, Clone, Serialize, FromRow)]
 pub struct ToolDefinition {
     pub id: String,
     pub mcp_server_id: String,

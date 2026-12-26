@@ -185,20 +185,32 @@ impl EmbedderState {
         (devices, None)
     }
 
-    /// Resolve the models directory from the app environment.
-    /// In dev (`cfg!(debug_assertions)`) reads from the repo's
-    /// `src-tauri/resources/models/`; in release uses Tauri's
-    /// `resource_dir()/models/`.
-    pub fn models_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-        if cfg!(debug_assertions) {
-            Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/models"))
-        } else {
-            use tauri::Manager;
-            app.path()
-                .resource_dir()
-                .map(|d| d.join("models"))
-                .map_err(|e| format!("failed to resolve resource dir: {e}"))
+    /// Resolve the models directory without Tauri (checks `MCP_NANO_MODELS_DIR`,
+    /// dev `src-tauri/resources/models/`, and executable-relative `models/`).
+    pub fn default_models_dir() -> Result<PathBuf, String> {
+        if let Some(dir) = std::env::var_os("MCP_NANO_MODELS_DIR") {
+            return Ok(PathBuf::from(dir));
         }
+        if cfg!(debug_assertions) {
+            return Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/models"));
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "current executable has no parent directory".to_string())?;
+        for candidate in [dir.join("models"), dir.join("../lib/mcp-nano/models"), dir.join("resources/models")] {
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+        Ok(dir.join("models"))
+    }
+
+    /// Resolve the models directory from the app environment.
+    /// Alias for [`Self::default_models_dir`].
+    pub fn models_dir() -> Result<PathBuf, String> {
+        Self::default_models_dir()
     }
 }
 

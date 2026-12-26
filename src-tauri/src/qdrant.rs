@@ -12,15 +12,14 @@ use std::{
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use crate::models::response::{BackendStatusResponse, ModelStatusResponse};
+use crate::models::response::ModelStatusResponse;
 use qdrant_client::qdrant::{
     vectors_config, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, Distance,
     FieldType, KeywordIndexParamsBuilder, Modifier, PayloadSchemaType, SparseIndexConfig,
     SparseVectorConfig, SparseVectorParams, VectorParams, VectorParamsMap, VectorsConfig,
 };
 use qdrant_client::Qdrant;
-use tauri::{AppHandle, Emitter, Manager};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -102,8 +101,10 @@ pub const ALREADY_RUNNING: &str =
 /// Lock the data folder so a second copy of the app cannot start Qdrant on
 /// the same storage or stop the first copy's Qdrant. The OS releases the lock
 /// when the process exits, however it exits.
-pub fn lock_data_dir(app: &AppHandle) -> Result<InstanceLock, String> {
-    let path = data_dir(app)?.join("instance.lock");
+pub fn lock_data_dir_path(dir: &Path) -> Result<InstanceLock, String> {
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("failed to create application data directory: {error}"))?;
+    let path = dir.join("instance.lock");
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -215,64 +216,6 @@ fn available_port() -> Result<u16, String> {
         .map_err(|error| format!("failed to read the reserved Qdrant port: {error}"))
 }
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| format!("failed to resolve application data directory: {error}"))?;
-    fs::create_dir_all(&dir)
-        .map_err(|error| format!("failed to create application data directory: {error}"))?;
-    Ok(dir)
-}
-
-pub fn storage_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let storage = data_dir(app)?.join("qdrant");
-    fs::create_dir_all(&storage)
-        .map_err(|error| format!("failed to create Qdrant storage directory: {error}"))?;
-    Ok(storage)
-}
-
-fn pidfile_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(data_dir(app)?.join("qdrant.pid"))
-}
-
-fn write_pidfile(app: &AppHandle, pid: u32) -> Result<(), String> {
-    let path = pidfile_path(app)?;
-    fs::write(&path, pid.to_string()).map_err(|e| format!("failed to write qdrant pidfile: {e}"))
-}
-
-fn clear_pidfile(app: &AppHandle) {
-    if let Ok(path) = pidfile_path(app) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-#[cfg(windows)]
-fn kill_from_pidfile(app: &AppHandle, bin: &Path) {
-    let Ok(path) = pidfile_path(app) else {
-        return;
-    };
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(pid) = contents.trim().parse::<u32>() else {
-        let _ = fs::remove_file(&path);
-        return;
-    };
-    if pid > 1 {
-        warn!("killing Qdrant from pidfile pid={pid}");
-        let image = bin.file_name().unwrap_or_default().to_string_lossy();
-        let mut command = Command::new("taskkill");
-        hide_console(&mut command);
-        let _ = command
-            .args(["/F", "/PID", &pid.to_string(), "/FI"])
-            .arg(format!("IMAGENAME eq {image}"))
-            .status();
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let _ = fs::remove_file(&path);
-}
-
 /// Resolve the bundled qdrant binary next to the running executable.
 fn qdrant_binary() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
@@ -309,22 +252,42 @@ fn qdrant_binary() -> Result<PathBuf, String> {
     ))
 }
 
-pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
-    let storage = storage_path(app)?;
+/// Start the Qdrant sidecar storing data in `dir/qdrant`.
+pub fn start_with_data_dir(dir: &Path) -> Result<(u16, u16, Child), String> {
+    let storage = dir.join("qdrant");
+    fs::create_dir_all(&storage)
+        .map_err(|error| format!("failed to create Qdrant storage directory: {error}"))?;
     let bin = qdrant_binary()?;
+    let pidfile = dir.join("qdrant.pid");
     #[cfg(target_os = "linux")]
     {
         recover_orphaned_sidecars(&storage)?;
-        clear_pidfile(app);
+        let _ = fs::remove_file(&pidfile);
     }
     #[cfg(windows)]
-    kill_from_pidfile(app, &bin);
+    {
+        if let Ok(contents) = fs::read_to_string(&pidfile) {
+            if let Ok(pid) = contents.trim().parse::<u32>() {
+                if pid > 1 {
+                    let image = bin.file_name().unwrap_or_default().to_string_lossy();
+                    let mut command = Command::new("taskkill");
+                    hide_console(&mut command);
+                    let _ = command
+                        .args(["/F", "/PID", &pid.to_string(), "/FI"])
+                        .arg(format!("IMAGENAME eq {image}"))
+                        .status();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            let _ = fs::remove_file(&pidfile);
+        }
+    }
 
     let snapshots = storage.join("snapshots");
     fs::create_dir_all(&snapshots)
         .map_err(|error| format!("failed to create Qdrant snapshots directory: {error}"))?;
 
-    let log_path = data_dir(app)?.join("logs").join("qdrant-sidecar.log");
+    let log_path = dir.join("logs").join("qdrant-sidecar.log");
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -338,14 +301,12 @@ pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
     for attempt in 1..=5 {
         let http_port = available_port()?;
         let grpc_port = available_port()?;
-
         let stdout = log_file
             .try_clone()
             .map_err(|error| format!("failed to clone Qdrant log handle: {error}"))?;
         let stderr = log_file
             .try_clone()
             .map_err(|error| format!("failed to clone Qdrant log handle: {error}"))?;
-
         let mut qdrant_command = Command::new(&bin);
         hide_console(&mut qdrant_command);
         #[cfg(target_os = "linux")]
@@ -370,24 +331,16 @@ pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
             .map_err(|error| format!("failed to start Qdrant ({}): {error}", bin.display()))?;
         #[cfg(windows)]
         assign_kill_on_close_job(&spawned);
-
         let pid = spawned.id();
-        if let Err(error) = write_pidfile(app, pid) {
+        if let Err(error) = fs::write(&pidfile, pid.to_string()) {
             let _ = spawned.kill();
             let _ = spawned.wait();
-            return Err(error);
+            return Err(format!("failed to write qdrant pidfile: {error}"));
         }
-        info!(
-            "Qdrant started (pid {pid}, attempt {attempt}) binary={} http://127.0.0.1:{http_port} grpc={grpc_port}; storage={} log={}",
-            bin.display(),
-            storage.display(),
-            log_path.display()
-        );
-
         std::thread::sleep(Duration::from_millis(500));
         match spawned.try_wait() {
             Ok(Some(status)) => {
-                clear_pidfile(app);
+                let _ = fs::remove_file(&pidfile);
                 let tail = tail_log(&log_path, 40);
                 last_err = format!(
                     "Qdrant exited immediately with {status} (attempt {attempt}). Last log lines:\n{tail}"
@@ -395,51 +348,38 @@ pub fn start(app: &AppHandle) -> Result<(u16, u16, Child), String> {
                 warn!("{last_err}");
             }
             Ok(None) => {
-                let watch_pid = pid;
-                let watch_log = log_path.clone();
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        #[cfg(unix)]
-                        let alive = Path::new(&format!("/proc/{watch_pid}")).exists();
-                        #[cfg(windows)]
-                        let alive = {
-                            let mut tasklist = Command::new("tasklist");
-                            hide_console(&mut tasklist);
-                            tasklist
-                                .args(["/FI", &format!("PID eq {watch_pid}"), "/NH"])
-                                .output()
-                                .map(|o| {
-                                    String::from_utf8_lossy(&o.stdout)
-                                        .contains(&watch_pid.to_string())
-                                })
-                                .unwrap_or(false)
-                        };
-                        #[cfg(not(any(unix, windows)))]
-                        let alive = true;
-                        if !alive {
-                            let tail = tail_log(&watch_log, 20);
-                            error!("qdrant process {watch_pid} is gone. Last log lines:\n{tail}");
-                            break;
-                        }
-                    }
-                });
+                info!(
+                    "Qdrant started (pid {pid}, attempt {attempt}) http://127.0.0.1:{http_port} grpc={grpc_port}"
+                );
                 return Ok((http_port, grpc_port, spawned));
             }
             Err(error) => {
-                warn!("could not poll Qdrant child status: {error}");
                 let _ = spawned.kill();
                 let _ = spawned.wait();
-                clear_pidfile(app);
+                let _ = fs::remove_file(&pidfile);
+                last_err = format!("could not poll Qdrant child status: {error}");
             }
         }
     }
-
     Err(if last_err.is_empty() {
         "failed to start Qdrant after retries".into()
     } else {
         last_err
     })
+}
+
+pub fn shutdown_child(child_slot: &mut Option<Child>, data_dir: &Path) {
+    if let Some(mut child) = child_slot.take() {
+        let pid = child.id();
+        match child.kill() {
+            Ok(()) => {
+                let _ = child.wait();
+                info!("Qdrant sidecar stopped (pid {pid})");
+            }
+            Err(error) => warn!("failed to kill Qdrant sidecar (pid {pid}): {error}"),
+        }
+        let _ = fs::remove_file(data_dir.join("qdrant.pid"));
+    }
 }
 
 fn tail_log(path: &Path, lines: usize) -> String {
@@ -457,24 +397,6 @@ fn tail_log(path: &Path, lines: usize) -> String {
         .rev()
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-pub fn shutdown(app: &AppHandle) {
-    if let Some(state) = app.try_state::<QdrantChild>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(mut child) = guard.take() {
-                let pid = child.id();
-                match child.kill() {
-                    Ok(()) => {
-                        let _ = child.wait();
-                        info!("Qdrant sidecar stopped (pid {pid})");
-                    }
-                    Err(error) => warn!("failed to kill Qdrant sidecar (pid {pid}): {error}"),
-                }
-                clear_pidfile(app);
-            }
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -584,67 +506,6 @@ fn recover_orphaned_sidecars(storage: &Path) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
-}
-
-/// Full frontend status: the tracked readiness flags plus on-disk locations.
-/// Used for both the `get_backend_status` command and `backend_status`
-/// events, so both always carry the same shape.
-pub fn status_response(app: &AppHandle, status: &BackendStatus) -> BackendStatusResponse {
-    BackendStatusResponse {
-        qdrant_ready: status.qdrant_ready,
-        qdrant_error: status.qdrant_error.clone(),
-        http_port: status.http_port,
-        grpc_port: status.grpc_port,
-        db_ready: status.db_ready,
-        embedders_ready: status.embedders_ready,
-        embedding_device: status.embedding_device.clone(),
-        model_statuses: status.model_statuses.clone(),
-        qdrant_storage_path: storage_path(app).ok().map(|p| p.display().to_string()),
-        sqlite_path: crate::db::db_path(app)
-            .ok()
-            .map(|p| p.display().to_string()),
-        logs_path: crate::log_directory(app)
-            .ok()
-            .map(|p| p.display().to_string()),
-        logs_size_bytes: crate::log_size_bytes(app),
-        worker_ready: status.worker_ready,
-    }
-}
-
-/// Apply `update` to the shared status and emit the full snapshot as a
-/// `backend_status` event.
-pub fn publish_status(app: &AppHandle, update: impl FnOnce(&mut BackendStatus)) {
-    if let Some(state) = app.try_state::<BackendStatusState>() {
-        if let Ok(mut guard) = state.0.write() {
-            update(&mut guard);
-            let snapshot = guard.clone();
-            drop(guard);
-            let _ = app.emit("backend_status", status_response(app, &snapshot));
-        }
-    }
-}
-
-/// Connect, wait for HTTP readiness, ensure collections/indexes, register state.
-pub async fn init(app: AppHandle, http_port: u16, grpc_port: u16) -> Result<(), String> {
-    wait_for_readyz(http_port).await?;
-    let client = connect_grpc(grpc_port).await?;
-    info!("Qdrant connected on gRPC port {grpc_port} (HTTP {http_port})");
-
-    ensure_collections(&client).await?;
-
-    app.manage(QdrantState {
-        client,
-        http_port,
-        grpc_port,
-    });
-    publish_status(&app, |s| {
-        s.qdrant_ready = true;
-        s.qdrant_error = None;
-        s.http_port = Some(http_port);
-        s.grpc_port = Some(grpc_port);
-    });
-    info!("Qdrant initialization complete");
     Ok(())
 }
 

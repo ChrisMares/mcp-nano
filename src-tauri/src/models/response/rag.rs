@@ -10,7 +10,7 @@ pub struct ModelStatusResponse {
     pub cpu_reason: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct RagResponse {
     pub results: Vec<RagResult>,
     /// Definitions of functions called by `results`. Only filled (and only
