@@ -141,7 +141,12 @@ async fn mcp_http_list_tools_via_streamable_http() {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         names,
-        vec!["http_search", "code_graph_traverse", "code_graph_path"]
+        vec![
+            "http_search",
+            "code_graph_traverse",
+            "code_graph_path",
+            "code_graph_hotspots",
+        ]
     );
 
     let _ = client.cancel().await;
