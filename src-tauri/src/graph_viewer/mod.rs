@@ -1,5 +1,6 @@
 pub mod app;
 pub mod data;
+pub mod flow_layout;
 pub mod ipc;
 pub mod layout;
 pub mod renderer;
@@ -1347,5 +1348,50 @@ mod tests {
             }
         }
         assert_eq!(count_painted_canvas_dots(&harness), 2116);
+    }
+
+    #[test]
+    fn graph_viewer_flow_mode_toggles_centers_and_resets() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let svc = rt.block_on(build_sample_graph());
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let app = GraphViewerApp::new(bridge, None, Some("demo-repo".into()), None, false);
+
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1280.0, 820.0))
+            .build_ui_state(|ui, app: &mut GraphViewerApp| app.render_ui(ui), app);
+
+        wait_for_idle(&mut harness);
+        assert_eq!(harness.state().canvas_mode, super::app::CanvasMode::Graph);
+
+        harness.get_by_label("Flow").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().canvas_mode, super::app::CanvasMode::Flow);
+        assert!(harness.state().flow_root.is_none());
+
+        harness.get_by_label("Header.tsx").click();
+        harness.run_steps(3);
+        assert!(harness
+            .state()
+            .flow_root
+            .as_deref()
+            .is_some_and(|id| id.ends_with("Header.tsx")));
+
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Overview")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().flow_root.is_none());
+
+        harness.get_by_label("Reset All").click();
+        harness.step();
+        wait_for_idle(&mut harness);
+        assert_eq!(harness.state().canvas_mode, super::app::CanvasMode::Graph);
     }
 }

@@ -12,12 +12,22 @@ use super::data::{
     file_extension_label, fuzzy_match_node, DataBridge, DataRequest, DataResponse, DrillMode,
     NodeDetails, RepoCategoryCounts, DEFAULT_NODE_LIMIT,
 };
+use super::flow_layout::{
+    build_flow_layout, hit_test_flow_node, FlowLayout, FLOW_MAX_NODES,
+};
 use super::ipc::ViewerCommand;
 use super::layout::{hit_test_node, Camera, LayoutState};
 use super::renderer::{make_paint_callback, GraphGpuPayload};
 use crate::services::graph::{
     EdgeKind, GraphEdge, GraphNode, NodeKind, NodeSortBy, RepoGraphStats, Subgraph,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasMode {
+    #[default]
+    Graph,
+    Flow,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorMode {
@@ -444,6 +454,14 @@ struct GpuBuildSig {
     color_mode: ColorMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowLayoutSig {
+    geometry_rev: u64,
+    vis_hash: u64,
+    root_id: Option<String>,
+    focus_preset: FocusPreset,
+}
+
 pub struct GraphViewerApp {
     bridge: DataBridge,
     cmd_rx: Option<Receiver<ViewerCommand>>,
@@ -465,6 +483,13 @@ pub struct GraphViewerApp {
     pub view_title: String,
     pub loading: bool,
     pub status_error: Option<String>,
+
+    pub canvas_mode: CanvasMode,
+    pub flow_root: Option<String>,
+    flow_layout: FlowLayout,
+    flow_sig: Option<FlowLayoutSig>,
+    pub flow_camera: Camera,
+    flow_needs_fit: bool,
 
     pub filters_open: bool,
     pub filters: FilterState,
@@ -556,6 +581,12 @@ impl GraphViewerApp {
             view_title: "Code Graph".into(),
             loading: true,
             status_error: None,
+            canvas_mode: CanvasMode::Graph,
+            flow_root: None,
+            flow_layout: FlowLayout::default(),
+            flow_sig: None,
+            flow_camera: Camera::default(),
+            flow_needs_fit: true,
             filters_open: true,
             filters: FilterState::default(),
             excluded_extensions: HashSet::new(),
@@ -1517,6 +1548,10 @@ impl GraphViewerApp {
         self.details_loading_for = None;
         self.picking_path_from = None;
         self.status_error = None;
+        self.canvas_mode = CanvasMode::Graph;
+        self.flow_root = None;
+        self.flow_sig = None;
+        self.flow_needs_fit = true;
         self.clear_uncovered();
         self.clear_path();
 
@@ -1592,6 +1627,8 @@ impl GraphViewerApp {
                 self.history.push(prev);
             }
         }
+        self.flow_root = Some(node_id.clone());
+        self.flow_needs_fit = true;
         let depth = self.filters.depth;
         let seq = self.next_seq();
         self.current_view = Some(ViewRequest::Neighborhood {
@@ -1839,7 +1876,8 @@ impl GraphViewerApp {
         self.apply_dark_theme_once(&ctx);
         self.poll_background(&ctx);
 
-        if !self.is_interacting
+        if self.canvas_mode == CanvasMode::Graph
+            && !self.is_interacting
             && self
                 .layout
                 .step_with_expand(&self.edge_pairs, self.expand_slider)
@@ -1860,7 +1898,10 @@ impl GraphViewerApp {
         if self.selected_node.is_some() {
             self.render_right_inspector(ui);
         }
-        self.render_canvas(ui, &node_visible, &edge_visible);
+        match self.canvas_mode {
+            CanvasMode::Graph => self.render_canvas(ui, &node_visible, &edge_visible),
+            CanvasMode::Flow => self.render_flow_canvas(ui, &node_visible, &edge_visible),
+        }
         if self.risk_map_open {
             self.render_risk_map(ui, &node_visible);
         } else {
@@ -1994,14 +2035,50 @@ impl GraphViewerApp {
                         self.risk_map_open = !self.risk_map_open;
                     }
 
+                    ui.separator();
+                    let is_graph = self.canvas_mode == CanvasMode::Graph;
+                    let is_flow = self.canvas_mode == CanvasMode::Flow;
+                    if ui
+                        .selectable_label(is_graph, RichText::new("Graph").size(11.5))
+                        .on_hover_text("Interactive force-directed network graph")
+                        .clicked()
+                        && !is_graph
+                    {
+                        self.canvas_mode = CanvasMode::Graph;
+                        self.needs_fit = true;
+                    }
+                    if ui
+                        .selectable_label(is_flow, RichText::new("Flow").size(11.5))
+                        .on_hover_text(
+                            "Left-to-right hierarchical call / dependency flow chart (DAG)",
+                        )
+                        .clicked()
+                        && !is_flow
+                    {
+                        self.canvas_mode = CanvasMode::Flow;
+                        if let Some(sel) = self.selected_node {
+                            if let Some(node) = self.nodes.get(sel) {
+                                self.flow_root = Some(node.id.clone());
+                            }
+                        }
+                        self.flow_needs_fit = true;
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .button("Fit View")
                             .on_hover_text("Zoom and center the camera to fit all visible nodes")
                             .clicked()
                         {
-                            self.fit_visible(node_visible, self.last_canvas_rect);
-                            self.auto_fit_layout = self.layout.running;
+                            match self.canvas_mode {
+                                CanvasMode::Graph => {
+                                    self.fit_visible(node_visible, self.last_canvas_rect);
+                                    self.auto_fit_layout = self.layout.running;
+                                }
+                                CanvasMode::Flow => {
+                                    self.fit_flow_view(self.last_canvas_rect);
+                                }
+                            }
                         }
                         let can_back = !self.history.is_empty();
                         if ui
@@ -2147,7 +2224,7 @@ impl GraphViewerApp {
 
         let hottest: Vec<(usize, String, String, Color32, String, Option<Color32>)> = hot_indices
             .into_iter()
-            .take(25)
+            .take(100)
             .map(|idx| {
                 let n = &self.nodes[idx];
                 let m = &n.metrics;
@@ -2275,7 +2352,7 @@ impl GraphViewerApp {
             });
 
         egui::Panel::left("graph_filters")
-            .exact_size(236.0)
+            .exact_size(246.0)
             .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::same(12)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2775,17 +2852,29 @@ impl GraphViewerApp {
             } else {
                 self.expanded_hot_node = Some(idx);
                 self.select_node_index(idx);
-                if let Some(&pos) = self.layout.positions.get(idx) {
-                    self.camera.center = pos;
-                    self.camera.zoom = self.camera.zoom.max(0.35);
-                    self.auto_fit_layout = false;
+                if let Some(sel) = self.selected_node {
+                    if self.canvas_mode == CanvasMode::Flow {
+                        if let Some(node) = self.nodes.get(sel) {
+                            self.flow_root = Some(node.id.clone());
+                            self.flow_needs_fit = true;
+                        }
+                    } else if let Some(&pos) = self.layout.positions.get(sel) {
+                        self.camera.center = pos;
+                        self.camera.zoom = self.camera.zoom.max(0.35);
+                        self.auto_fit_layout = false;
+                    }
                 }
             }
         } else if let Some(cidx) = clicked_conn_idx {
             self.select_node_index(cidx);
             self.expanded_hot_node = self.selected_node;
             if let Some(sel) = self.selected_node {
-                if let Some(&pos) = self.layout.positions.get(sel) {
+                if self.canvas_mode == CanvasMode::Flow {
+                    if let Some(node) = self.nodes.get(sel) {
+                        self.flow_root = Some(node.id.clone());
+                        self.flow_needs_fit = true;
+                    }
+                } else if let Some(&pos) = self.layout.positions.get(sel) {
                     self.camera.center = pos;
                     self.camera.zoom = self.camera.zoom.max(0.45);
                     self.auto_fit_layout = false;
@@ -4398,6 +4487,550 @@ impl GraphViewerApp {
         }
     }
 
+    fn ensure_flow_layout(&mut self, node_visible: &[bool], edge_visible: &[bool]) {
+        let mut vis_hash: u64 = 0xcbf29ce484222325;
+        for (i, &v) in node_visible.iter().enumerate() {
+            if v {
+                vis_hash ^= i as u64;
+                vis_hash = vis_hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        for (i, &v) in edge_visible.iter().enumerate() {
+            if v {
+                vis_hash ^= (i as u64) | (1u64 << 63);
+                vis_hash = vis_hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        let valid_root_id = self
+            .flow_root
+            .as_ref()
+            .filter(|id| {
+                self.node_index
+                    .get(*id)
+                    .is_some_and(|&idx| node_visible.get(idx).copied().unwrap_or(false))
+            })
+            .cloned();
+
+        let sig = FlowLayoutSig {
+            geometry_rev: self.geometry_rev,
+            vis_hash,
+            root_id: valid_root_id.clone(),
+            focus_preset: self.focus_preset,
+        };
+        if self.flow_sig.as_ref() == Some(&sig) {
+            return;
+        }
+
+        let root_idx = valid_root_id.and_then(|id| self.node_index.get(&id).copied());
+        let raw_edges: Vec<(usize, usize, EdgeKind)> = self
+            .edges
+            .iter()
+            .map(|e| (e.src, e.dst, e.kind))
+            .collect();
+        let scores: Vec<f32> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let m = &n.metrics;
+                let deg = self.degrees.get(i).copied().unwrap_or(0) as f32;
+                m.hotspot_score as f32 * 10.0 + m.cognitive as f32 * 2.0 + m.impact_count as f32 + deg
+            })
+            .collect();
+
+        self.flow_layout = build_flow_layout(
+            self.nodes.len(),
+            &raw_edges,
+            node_visible,
+            edge_visible,
+            &scores,
+            root_idx,
+            FLOW_MAX_NODES,
+        );
+        self.flow_sig = Some(sig);
+        self.flow_needs_fit = true;
+    }
+
+    fn fit_flow_view(&mut self, rect: Rect) {
+        if self.flow_layout.nodes.is_empty() || rect.width() <= 10.0 || rect.height() <= 10.0 {
+            self.flow_camera = Camera::default();
+            return;
+        }
+        let b = self.flow_layout.bounds.expand2(Vec2::new(48.0, 56.0));
+        self.flow_camera.center = Vec2::new(b.center().x, b.center().y);
+        let span_x = b.width().max(240.0);
+        let span_y = b.height().max(180.0);
+        let pad = 0.90;
+        let zx = (rect.width() * pad) / span_x;
+        let zy = (rect.height() * pad) / span_y;
+        self.flow_camera.zoom = zx.min(zy).clamp(Camera::MIN_ZOOM, 1.35);
+    }
+
+    fn render_flow_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        node_visible: &[bool],
+        edge_visible: &[bool],
+    ) {
+        let canvas_bg = Color32::from_rgb(9, 14, 26);
+        self.ensure_flow_layout(node_visible, edge_visible);
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(canvas_bg))
+            .show(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                self.last_canvas_rect = rect;
+
+                if self.flow_needs_fit && rect.width() > 10.0 && rect.height() > 10.0 {
+                    self.fit_flow_view(rect);
+                    self.flow_needs_fit = false;
+                }
+
+                let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                self.handle_flow_input(ui, rect, &response);
+
+                let painter = ui.painter_at(rect);
+                self.paint_flow_graph(&painter, rect);
+                self.render_flow_hud(ui, rect);
+            });
+    }
+
+    fn handle_flow_input(&mut self, ui: &egui::Ui, rect: Rect, response: &egui::Response) {
+        let pointer_pos = response.hover_pos();
+        self.hovered_node =
+            pointer_pos.and_then(|pos| hit_test_flow_node(pos, rect, &self.flow_camera, &self.flow_layout));
+
+        if response.dragged_by(PointerButton::Primary) || response.dragged_by(PointerButton::Middle) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            self.is_interacting = true;
+            let delta = response.drag_delta();
+            self.flow_camera.center -= delta / self.flow_camera.zoom;
+        } else if self.hovered_node.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        if response.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.01 {
+                self.is_interacting = true;
+                if let Some(pos) = pointer_pos {
+                    let factor = (scroll_y * 0.0022).exp();
+                    self.flow_camera.zoom_at(pos, rect, factor);
+                }
+            }
+        }
+
+        if response.double_clicked() {
+            if let Some(hit) = self.hovered_node {
+                self.select_node_index(hit);
+                if let Some(sel) = self.selected_node {
+                    if let Some(node) = self.nodes.get(sel) {
+                        self.flow_root = Some(node.id.clone());
+                        self.flow_needs_fit = true;
+                    }
+                }
+            }
+        } else if response.clicked() {
+            if let Some(hit) = self.hovered_node {
+                if let Some(from_id) = self.picking_path_from.take() {
+                    let to_id = self.nodes[hit].id.clone();
+                    if to_id != from_id {
+                        self.bridge.request(DataRequest::LoadPath {
+                            from_id,
+                            to_id,
+                            max_depth: 6,
+                            seq: self.request_seq,
+                        });
+                    }
+                } else {
+                    self.select_node_index(hit);
+                }
+            } else {
+                self.deselect_node();
+            }
+        }
+
+        if let Some(hidx) = self.hovered_node {
+            if let Some(n) = self.nodes.get(hidx) {
+                let m = &n.metrics;
+                let (verdict, _, _) = node_health_summary(n, self.focus_preset, self.color_mode);
+                let tip = format!(
+                    "{}\n{}\n{} — Risk {:.1}/100 ({})\nBlast radius: {} upstream · {} direct in · {} out\nCog {} · {} paths · Nest {} deep\nClick to inspect · Double-click to center flow",
+                    n.qualified_name,
+                    n.file_path,
+                    verdict,
+                    m.hotspot_score,
+                    hotspot_tier_label(m.hotspot_score),
+                    m.impact_count,
+                    m.fan_in,
+                    m.fan_out,
+                    m.cognitive,
+                    m.cyclomatic,
+                    m.max_nesting,
+                );
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    Id::unique("flow_node_hover_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.set_max_width(340.0);
+                    ui.label(RichText::new(tip).size(11.0));
+                });
+            }
+        }
+    }
+
+    fn paint_flow_graph(&self, painter: &egui::Painter, rect: Rect) {
+        let zoom = self.flow_camera.zoom;
+        let to_screen = |p: Pos2| -> Pos2 {
+            self.flow_camera
+                .world_to_screen(Vec2::new(p.x, p.y), rect)
+        };
+
+        if self.flow_layout.nodes.is_empty() {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No visible nodes for Flow chart. Adjust filters or select a node.",
+                FontId::proportional(13.5),
+                Color32::from_rgb(148, 163, 184),
+            );
+            return;
+        }
+
+        let is_rooted = self.flow_layout.root_idx.is_some();
+        for &(layer_num, world_cx) in &self.flow_layout.layer_x_centers {
+            let sx = to_screen(Pos2::new(world_cx, 0.0)).x;
+            if sx < rect.left() - 220.0 || sx > rect.right() + 220.0 {
+                continue;
+            }
+            painter.line_segment(
+                [Pos2::new(sx, rect.top() + 34.0), Pos2::new(sx, rect.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(30, 41, 59, 95)),
+            );
+            let label = if is_rooted {
+                if layer_num == 0 {
+                    "FOCUS".to_string()
+                } else if layer_num < 0 {
+                    format!("CALLER {}", -layer_num)
+                } else {
+                    format!("CALLEE {layer_num}")
+                }
+            } else {
+                format!("LAYER {}", layer_num + 1)
+            };
+            let hdr_col = if is_rooted && layer_num == 0 {
+                Color32::from_rgb(125, 211, 252)
+            } else {
+                Color32::from_rgb(100, 116, 139)
+            };
+            painter.text(
+                Pos2::new(sx, rect.top() + 18.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(10.5),
+                hdr_col,
+            );
+        }
+
+        let focus_idx = self.hovered_node.or(self.selected_node);
+        let has_path = !self.active_path_nodes.is_empty();
+
+        for edge in &self.flow_layout.edges {
+            let (Some(&si), Some(&di)) = (
+                self.flow_layout.node_pos.get(&edge.src),
+                self.flow_layout.node_pos.get(&edge.dst),
+            ) else {
+                continue;
+            };
+            let src_rect = self.flow_layout.nodes[si].rect;
+            let dst_rect = self.flow_layout.nodes[di].rect;
+
+            let is_path_edge = self.active_path_edges.contains(&(edge.src, edge.dst));
+            let is_focus_edge = focus_idx.is_some_and(|f| f == edge.src || f == edge.dst);
+
+            let (color, stroke_w) = if is_path_edge {
+                (Color32::from_rgb(244, 162, 97), 2.4)
+            } else if edge.is_back_edge {
+                let alpha = if focus_idx.is_some() && !is_focus_edge { 45 } else { 200 };
+                (Color32::from_rgba_unmultiplied(235, 111, 118, alpha), if is_focus_edge { 2.1 } else { 1.4 })
+            } else if has_path {
+                (Color32::from_rgba_unmultiplied(64, 78, 98, 32), 1.0)
+            } else if focus_idx.is_some() {
+                if is_focus_edge {
+                    (bright_edge_color(edge.kind), 2.0)
+                } else {
+                    (Color32::from_rgba_unmultiplied(71, 85, 105, 36), 1.0)
+                }
+            } else {
+                (bright_edge_color(edge.kind).gamma_multiply(0.72), 1.25)
+            };
+
+            let (p0, p1, p2, p3, pts) = if edge.is_back_edge {
+                let top_y = src_rect.min.y.min(dst_rect.min.y);
+                let dist = (src_rect.center().x - dst_rect.center().x).abs().max(80.0);
+                let arc_h = (32.0 + dist * 0.14).clamp(32.0, 140.0);
+                let w0 = Pos2::new(src_rect.center().x, src_rect.min.y);
+                let w3 = Pos2::new(dst_rect.center().x, dst_rect.min.y);
+                let w1 = Pos2::new(w0.x, top_y - arc_h);
+                let w2 = Pos2::new(w3.x, top_y - arc_h);
+                let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 18);
+                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
+            } else {
+                let w0 = Pos2::new(src_rect.max.x, src_rect.center().y);
+                let w3 = Pos2::new(dst_rect.min.x, dst_rect.center().y);
+                let dx = ((w3.x - w0.x) * 0.5).max(36.0);
+                let w1 = Pos2::new(w0.x + dx, w0.y);
+                let w2 = Pos2::new(w3.x - dx, w3.y);
+                let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 16);
+                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
+            };
+
+            if edge.is_back_edge {
+                for seg in pts.chunks(2) {
+                    if seg.len() == 2 {
+                        painter.line_segment([seg[0], seg[1]], Stroke::new(stroke_w, color));
+                    }
+                }
+            } else {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(stroke_w, color)));
+            }
+
+            if pts.len() >= 2 {
+                let tip = pts[pts.len() - 1];
+                let prev = pts[pts.len() - 2];
+                let dir = (tip - prev).normalized();
+                if dir.is_finite() {
+                    let perp = Vec2::new(-dir.y, dir.x);
+                    let arrow_len = (6.5 * zoom.clamp(0.65, 1.2)).max(4.5);
+                    let arrow_w = arrow_len * 0.58;
+                    let base = tip - dir * arrow_len;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![tip, base + perp * arrow_w, base - perp * arrow_w],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+
+            if (is_focus_edge || is_path_edge || (zoom >= 0.85 && self.flow_layout.edges.len() <= 45))
+                && zoom >= 0.5
+            {
+                let mid = cubic_bezier_point(p0, p1, p2, p3, 0.5);
+                if rect.contains(mid) {
+                    let tag = if edge.is_back_edge {
+                        format!("{} ↺", short_edge_tag(edge.kind))
+                    } else {
+                        short_edge_tag(edge.kind).to_string()
+                    };
+                    let galley =
+                        painter.layout_no_wrap(tag, FontId::proportional(9.5), color.gamma_multiply(1.0));
+                    let bg = Rect::from_center_size(mid, galley.size() + Vec2::new(6.0, 2.0));
+                    painter.rect_filled(bg, CornerRadius::same(3), Color32::from_rgba_unmultiplied(10, 15, 27, 232));
+                    painter.galley(bg.min + Vec2::new(3.0, 1.0), galley, color);
+                }
+            }
+        }
+
+        let focus_neighbors: Option<HashSet<usize>> = focus_idx.map(|f| {
+            let mut set = HashSet::new();
+            set.insert(f);
+            for e in &self.flow_layout.edges {
+                if e.src == f {
+                    set.insert(e.dst);
+                } else if e.dst == f {
+                    set.insert(e.src);
+                }
+            }
+            set
+        });
+
+        for fn_node in &self.flow_layout.nodes {
+            let p_min = to_screen(fn_node.rect.min);
+            let p_max = to_screen(fn_node.rect.max);
+            let card = Rect::from_min_max(p_min, p_max);
+            if !card.intersects(rect) {
+                continue;
+            }
+
+            let node = &self.nodes[fn_node.idx];
+            let is_sel = self.selected_node == Some(fn_node.idx);
+            let is_hov = self.hovered_node == Some(fn_node.idx);
+            let is_path = self.active_path_nodes.contains(&node.id);
+            let dimmed = if has_path {
+                !is_path && !is_sel && !is_hov
+            } else {
+                focus_neighbors
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&fn_node.idx))
+            };
+
+            let accent = self.node_color(node);
+            let fill = if is_sel || fn_node.is_root {
+                Color32::from_rgb(24, 38, 62)
+            } else if is_hov {
+                Color32::from_rgb(22, 34, 54)
+            } else {
+                Color32::from_rgb(17, 25, 42)
+            };
+            let fill = if dimmed { fill.gamma_multiply(0.55) } else { fill };
+            let accent = if dimmed { accent.gamma_multiply(0.38) } else { accent };
+
+            let border = if is_sel {
+                Stroke::new(2.0, Color32::from_rgb(125, 211, 252))
+            } else if is_path {
+                Stroke::new(1.8, Color32::from_rgb(244, 162, 97))
+            } else if is_hov {
+                Stroke::new(1.6, Color32::from_rgb(186, 230, 253))
+            } else if fn_node.is_root {
+                Stroke::new(1.5, Color32::from_rgb(56, 189, 248))
+            } else if node.metrics.in_cycle {
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(235, 111, 118, if dimmed { 70 } else { 190 }))
+            } else {
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(51, 65, 85, if dimmed { 80 } else { 200 }))
+            };
+
+            let cr = CornerRadius::same((6.0 * zoom.clamp(0.5, 1.2)).round() as u8);
+            painter.rect(card, cr, fill, border, StrokeKind::Outside);
+
+            let bar_w = (4.5 * zoom).clamp(2.0, 5.5);
+            let bar_rect = Rect::from_min_max(card.min, Pos2::new(card.min.x + bar_w, card.max.y));
+            painter.rect_filled(bar_rect, CornerRadius { nw: cr.nw, sw: cr.sw, ne: 0, se: 0 }, accent);
+
+            if zoom >= 0.45 {
+                let pr = (2.8 * zoom).clamp(1.8, 3.2);
+                painter.circle_filled(Pos2::new(card.min.x, card.center().y), pr, Color32::from_rgb(71, 85, 105));
+                painter.circle_filled(Pos2::new(card.max.x, card.center().y), pr, Color32::from_rgb(71, 85, 105));
+            }
+
+            if zoom >= 0.34 {
+                let name_sz = (12.0 * zoom).clamp(8.5, 13.5);
+                let sub_sz = (9.5 * zoom).clamp(7.0, 10.5);
+                let max_chars = if card.width() >= 150.0 { 22 } else { 16 };
+                let title = truncate_chars(node_label_text(node), max_chars);
+                let text_col = if dimmed {
+                    Color32::from_rgb(100, 116, 139)
+                } else {
+                    Color32::from_rgb(241, 245, 249)
+                };
+                painter.text(
+                    Pos2::new(card.min.x + bar_w + 7.0 * zoom.clamp(0.6, 1.2), card.center().y - card.height() * 0.19),
+                    Align2::LEFT_CENTER,
+                    title,
+                    FontId::proportional(name_sz),
+                    text_col,
+                );
+
+                let m = &node.metrics;
+                let sub = if m.hotspot_score > 0.0 {
+                    format!("{} · R:{:.0} C:{}", node.kind.as_str(), m.hotspot_score, m.cognitive)
+                } else {
+                    node.kind.as_str().to_string()
+                };
+                let sub_col = if dimmed {
+                    Color32::from_rgb(71, 85, 105)
+                } else if m.in_cycle {
+                    Color32::from_rgb(240, 128, 134)
+                } else if m.hotspot_score >= 65.0 {
+                    hotspot_severity_color(m.hotspot_score)
+                } else {
+                    Color32::from_rgb(148, 163, 184)
+                };
+                painter.text(
+                    Pos2::new(card.min.x + bar_w + 7.0 * zoom.clamp(0.6, 1.2), card.center().y + card.height() * 0.21),
+                    Align2::LEFT_CENTER,
+                    sub,
+                    FontId::proportional(sub_sz),
+                    sub_col,
+                );
+            }
+        }
+    }
+
+    fn render_flow_hud(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let hud_fill = Color32::from_rgba_unmultiplied(17, 24, 39, 232);
+        let hud_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
+
+        let banner_pos = Pos2::new(rect.left() + 14.0, rect.top() + 38.0);
+        egui::Area::new(Id::unique("flow_controls_hud"))
+            .fixed_pos(banner_pos)
+            .order(Order::Middle)
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(hud_fill)
+                    .stroke(hud_stroke)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let root_label = self
+                                .flow_layout
+                                .root_idx
+                                .and_then(|idx| self.nodes.get(idx))
+                                .map(|n| format!("Focus: {}", node_label_text(n)))
+                                .unwrap_or_else(|| "Overview DAG".to_string());
+                            ui.label(RichText::new(root_label).strong().size(11.0));
+
+                            if let Some(sel) = self.selected_node {
+                                if let Some(node) = self.nodes.get(sel) {
+                                    if self.flow_root.as_deref() != Some(node.id.as_str())
+                                        && ui
+                                            .small_button("Center Selected")
+                                            .on_hover_text("Re-center the flow chart on the selected node")
+                                            .clicked()
+                                    {
+                                        self.flow_root = Some(node.id.clone());
+                                        self.flow_needs_fit = true;
+                                    }
+                                }
+                            }
+                            if self.flow_root.is_some()
+                                && ui
+                                    .small_button("Overview")
+                                    .on_hover_text("Switch back to topological overview of visible nodes")
+                                    .clicked()
+                            {
+                                self.flow_root = None;
+                                self.flow_needs_fit = true;
+                            }
+                        });
+                    });
+            });
+
+        let stats_pos = Pos2::new(rect.left() + 14.0, rect.bottom() - 34.0);
+        let mut status = format!(
+            "{} cards · {} edges · {} layers",
+            self.flow_layout.nodes.len(),
+            self.flow_layout.edges.len(),
+            self.flow_layout.layer_count
+        );
+        if self.flow_layout.cycle_edge_count > 0 {
+            status.push_str(&format!(" · {} cycle back-edges", self.flow_layout.cycle_edge_count));
+        }
+        if self.flow_layout.truncated {
+            status.push_str(&format!(
+                " · capped at {} of {}",
+                FLOW_MAX_NODES, self.flow_layout.total_visible
+            ));
+        }
+        egui::Area::new(Id::unique("flow_stats_hud"))
+            .fixed_pos(stats_pos)
+            .order(Order::Middle)
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(hud_fill)
+                    .stroke(hud_stroke)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(status).weak().size(10.5));
+                    });
+            });
+    }
+
     fn render_canvas_hud(
         &mut self,
         ui: &mut egui::Ui,
@@ -5212,6 +5845,25 @@ pub fn format_inspector_clipboard_text(
     }
 
     lines.join("\n")
+}
+
+fn cubic_bezier_point(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    Pos2::new(
+        uuu * p0.x + 3.0 * uu * t * p1.x + 3.0 * u * tt * p2.x + ttt * p3.x,
+        uuu * p0.y + 3.0 * uu * t * p1.y + 3.0 * u * tt * p2.y + ttt * p3.y,
+    )
+}
+
+fn sample_cubic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, segments: usize) -> Vec<Pos2> {
+    let n = segments.max(2);
+    (0..=n)
+        .map(|i| cubic_bezier_point(p0, p1, p2, p3, i as f32 / n as f32))
+        .collect()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
