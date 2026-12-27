@@ -174,7 +174,7 @@ async fn open_pool(path: &Path) -> Result<SqlitePool, String> {
 }
 
 #[cfg(test)]
-async fn connect(path: &PathBuf) -> Result<SqlitePool, String> {
+async fn connect(path: &Path) -> Result<SqlitePool, String> {
     let pool = open_pool(path).await?;
     sqlx::migrate!("./migrations")
         .run(&pool)

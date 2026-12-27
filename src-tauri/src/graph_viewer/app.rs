@@ -4341,7 +4341,7 @@ impl GraphViewerApp {
             };
 
             if edge.is_back_edge {
-                paint_dashed_polyline(&painter, &pts, Stroke::new(stroke_w, color), 6.0 * zoom, 4.0 * zoom);
+                paint_dashed_polyline(painter, &pts, Stroke::new(stroke_w, color), 6.0 * zoom, 4.0 * zoom);
             } else {
                 painter.add(egui::Shape::line(pts.clone(), Stroke::new(stroke_w, color)));
             }

@@ -39,8 +39,8 @@ fn projection_axes(dim: usize) -> (Vec<f32>, Vec<f32>) {
     let mut b = Vec::with_capacity(dim);
     for i in 0..dim {
         let t = i as f32 + 1.0;
-        a.push(((t * 12.9898).sin() * 43758.5453).fract());
-        b.push(((t * 78.233).cos() * 15485.1234).fract());
+        a.push(((t * 12.9898).sin() * 43_758.547).fract());
+        b.push(((t * 78.233).cos() * 15_485.123).fract());
     }
     (a, b)
 }
@@ -331,7 +331,7 @@ pub async fn index_repo_semantics(
                 let (x, y) = coords[i];
                 (
                     id.clone(),
-                    c as usize,
+                    c,
                     labels.get(&c).cloned().unwrap_or_else(|| "cluster".into()),
                     ((x - mean_x) / std_x).clamp(-4.0, 4.0),
                     ((y - mean_y) / std_y).clamp(-4.0, 4.0),

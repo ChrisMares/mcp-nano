@@ -125,10 +125,12 @@ pub fn extract_csharp(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     visit_iter(ctx, root);
 }
 
+type PendingNode<'tree> = (Node<'tree>, Rc<str>, Option<Rc<str>>, usize);
+
 fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let file_id: Rc<str> = Rc::from(ctx.file_id.as_str());
     let var_types = collect_java_cs_var_types(ctx, root);
-    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>, usize)> =
+    let mut stack: Vec<PendingNode<'_>> =
         vec![(root, file_id, None, root.id())];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 

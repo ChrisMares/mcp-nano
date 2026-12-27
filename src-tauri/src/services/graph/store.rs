@@ -191,7 +191,7 @@ impl GraphStore {
                 if cancel.is_cancelled() {
                     return Err(JobCancelled.into());
                 }
-                let files: Vec<&GraphFile> = file_buf.drain(..).collect();
+                let files = std::mem::take(&mut file_buf);
                 upsert_files_tx(&mut tx, &files).await?;
                 upsert_node_refs_tx(&mut tx, &node_buf).await?;
                 node_buf.clear();
@@ -201,7 +201,7 @@ impl GraphStore {
             if cancel.is_cancelled() {
                 return Err(JobCancelled.into());
             }
-            let files: Vec<&GraphFile> = file_buf.drain(..).collect();
+            let files = std::mem::take(&mut file_buf);
             upsert_files_tx(&mut tx, &files).await?;
             upsert_node_refs_tx(&mut tx, &node_buf).await?;
         }

@@ -540,9 +540,9 @@ fn reduce_crossings(
     }
 
     for _pass in 0..4 {
-        for i in 1..layers.len() {
-            let mid = (layers[i].1.len() as f32 - 1.0) * 0.5;
-            let mut scored: Vec<(f32, f32, usize)> = layers[i]
+        for layer in layers.iter_mut().skip(1) {
+            let mid = (layer.1.len() as f32 - 1.0) * 0.5;
+            let mut scored: Vec<(f32, f32, usize)> = layer
                 .1
                 .iter()
                 .enumerate()
@@ -565,13 +565,13 @@ fn reduce_crossings(
                     .then_with(|| a.1.total_cmp(&b.1))
                     .then_with(|| a.2.cmp(&b.2))
             });
-            layers[i].1 = scored.into_iter().map(|(_, _, u)| u).collect();
-            sync_layer(&layers[i].1, &mut pos_norm);
+            layer.1 = scored.into_iter().map(|(_, _, u)| u).collect();
+            sync_layer(&layer.1, &mut pos_norm);
         }
 
-        for i in (0..layers.len() - 1).rev() {
-            let mid = (layers[i].1.len() as f32 - 1.0) * 0.5;
-            let mut scored: Vec<(f32, f32, usize)> = layers[i]
+        for layer in layers.iter_mut().rev().skip(1) {
+            let mid = (layer.1.len() as f32 - 1.0) * 0.5;
+            let mut scored: Vec<(f32, f32, usize)> = layer
                 .1
                 .iter()
                 .enumerate()
@@ -594,8 +594,8 @@ fn reduce_crossings(
                     .then_with(|| a.1.total_cmp(&b.1))
                     .then_with(|| a.2.cmp(&b.2))
             });
-            layers[i].1 = scored.into_iter().map(|(_, _, u)| u).collect();
-            sync_layer(&layers[i].1, &mut pos_norm);
+            layer.1 = scored.into_iter().map(|(_, _, u)| u).collect();
+            sync_layer(&layer.1, &mut pos_norm);
         }
     }
 }

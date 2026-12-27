@@ -264,6 +264,7 @@ fn chunk_single_code_source(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chunk_single_code_source_with_tree(
     file_path: &Path,
     source: &str,
@@ -465,7 +466,7 @@ fn assign_chunk_line_spans(chunks: &mut [CodeChunk], source: &str) {
                     Some((best_in_order, best_score, best_ci, best_si)) => {
                         score > best_score
                             || (score == best_score
-                                && (in_order > best_in_order
+                                && ((in_order && !best_in_order)
                                     || (in_order == best_in_order
                                         && (si < best_si
                                             || (si == best_si && ci < best_ci)))))
@@ -746,6 +747,7 @@ pub fn chunk_source_to_documents(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn chunk_source_to_documents_with_tree(
     file_path: &Path,
     source: &str,

@@ -6,6 +6,8 @@ use tree_sitter::Node;
 use super::ExtractContext;
 use crate::services::graph::types::{EdgeKind, NodeKind};
 
+type PendingNode<'tree> = (Node<'tree>, Rc<str>, Option<Rc<str>>, usize);
+
 const RUST_COMMON_CALLS: &[&str] = &[
     "to_string",
     "to_owned",
@@ -122,8 +124,7 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let mut type_ids_by_scope: HashMap<(String, String), String> = HashMap::new();
     let mut type_ids_by_name: HashMap<String, Vec<String>> = HashMap::new();
     let mut deferred_impls: Vec<(Node<'_>, Rc<str>, usize)> = Vec::new();
-    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>, usize)> =
-        vec![(root, file_id, None, root.id())];
+    let mut stack: Vec<PendingNode<'_>> = vec![(root, file_id, None, root.id())];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 
     for pass in 0..2 {
