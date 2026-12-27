@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React from "react";
 import { ArrowLeft } from "lucide-react";
 import { Dropzone, DropzoneContent, DropzoneEmptyState } from "@/components/ui/dropzone";
 import { type UseLocalUploadReturn } from "@/hooks/use-local-upload";
@@ -17,8 +17,6 @@ interface Props {
   disableUpload: boolean;
   disableReason: string;
   mixWarning: string;
-  lastSubmittedCount: number;
-  onDismissSubmitted: () => void;
   onBack: () => void;
 }
 
@@ -35,17 +33,8 @@ const UploadStep: React.FC<Props> = ({
   disableUpload,
   disableReason,
   mixWarning,
-  lastSubmittedCount,
-  onDismissSubmitted,
   onBack,
 }) => {
-  // Auto-dismiss the submitted banner after 6 seconds
-  useEffect(() => {
-    if (lastSubmittedCount <= 0) return;
-    const t = setTimeout(onDismissSubmitted, 6000);
-    return () => clearTimeout(t);
-  }, [lastSubmittedCount, onDismissSubmitted]);
-
   return (
     <div>
       <h2 className="text-lg font-semibold text-foreground mb-1">Upload Your Files</h2>

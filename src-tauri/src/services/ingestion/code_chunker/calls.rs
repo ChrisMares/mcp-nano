@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::helpers::{node_text, walk_preorder};
 use super::Language;
@@ -246,35 +246,67 @@ pub fn extract_calls(lang: Language, code: &str) -> Vec<String> {
     if lang == Language::Sql || code.is_empty() {
         return Vec::new();
     }
-    let mut parser = Parser::new();
-    if parser.set_language(&lang.tree_sitter_language()).is_err() {
-        return Vec::new();
-    }
-    let source = code.as_bytes();
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = super::parse_source(lang, code) else {
         return Vec::new();
     };
+    let sites = extract_call_sites(lang, code, tree.root_node());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for (_, name) in sites {
+        if out.len() >= MAX_CALLS_PER_CHUNK {
+            break;
+        }
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    out
+}
 
-    let mut names: Vec<String> = Vec::new();
-    walk_preorder(tree.root_node(), |node| {
+/// Extract every non-common call/JSX name from an already-parsed file together
+/// with its 1-based source line. The ingestion pipeline parses each file once
+/// and assigns these sites to chunks by line span.
+pub fn extract_call_sites(
+    lang: Language,
+    source: &str,
+    root: Node<'_>,
+) -> Vec<(i64, String)> {
+    if lang == Language::Sql || source.is_empty() {
+        return Vec::new();
+    }
+    let source = source.as_bytes();
+    let mut sites: Vec<(i64, String)> = Vec::new();
+    walk_preorder(root, |node| {
+        let mut names: Vec<String> = Vec::new();
         if let Some(callee) = callee_node(&node) {
             push_callee_names(&callee, source, &mut names);
         } else if let Some(tag) = jsx_component_tag(&node, source) {
             push_component_names(&tag, &mut names);
         }
+        let line = node.start_position().row as i64 + 1;
+        for name in names {
+            if !name.is_empty() && !COMMON_NAMES.contains(&name.as_str()) {
+                sites.push((line, name));
+            }
+        }
     });
+    sites
+}
 
-    let mut seen: HashSet<String> = HashSet::new();
+/// Distinct call names from `sites` whose line falls within `[start_line, end_line]`,
+/// in first-seen order and capped at [`MAX_CALLS_PER_CHUNK`].
+pub fn names_for_span(sites: &[(i64, String)], start_line: i64, end_line: i64) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
-    for name in names {
+    for (line, name) in sites {
+        if *line < start_line || *line > end_line {
+            continue;
+        }
         if out.len() >= MAX_CALLS_PER_CHUNK {
             break;
         }
-        if name.is_empty() || COMMON_NAMES.contains(&name.as_str()) {
-            continue;
-        }
-        if seen.insert(name.clone()) {
-            out.push(name);
+        if seen.insert(name.as_str()) {
+            out.push(name.clone());
         }
     }
     out

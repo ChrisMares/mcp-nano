@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use tree_sitter::Node;
@@ -126,12 +127,15 @@ pub fn extract_csharp(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
 
 fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let file_id: Rc<str> = Rc::from(ctx.file_id.as_str());
-    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>)> = vec![(root, file_id, None)];
+    let var_types = collect_java_cs_var_types(ctx, root);
+    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>, usize)> =
+        vec![(root, file_id, None, root.id())];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 
-    while let Some((node, scope_id, enclosing_type)) = stack.pop() {
+    while let Some((node, scope_id, enclosing_type, scope_key)) = stack.pop() {
         let mut next_scope = scope_id;
         let mut next_enclosing = enclosing_type;
+        let mut next_scope_key = scope_key;
         let mut children_parent: Option<Node<'_>> = Some(node);
 
         match node.kind() {
@@ -246,6 +250,7 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                         }
                         next_scope = Rc::from(type_id);
                         next_enclosing = Some(Rc::from(qname));
+                        next_scope_key = node.id();
                         children_parent = node.child_by_field_name("body");
                     }
                 }
@@ -353,6 +358,7 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                         }
 
                         next_scope = Rc::from(method_id);
+                        next_scope_key = node.id();
                         children_parent = node.child_by_field_name("body");
                     }
                 }
@@ -360,8 +366,15 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             "method_invocation" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = ctx.text(&name_node);
+                    let mut candidates = Vec::new();
                     let ref_name = match node.child_by_field_name("object") {
                         Some(obj) if matches!(obj.kind(), "identifier" | "this" | "super") => {
+                            if obj.kind() == "identifier" {
+                                let recv = ctx.text(&obj);
+                                if let Some(ty) = var_types.get(next_scope_key, recv.as_str()) {
+                                    candidates.push(format!("{ty}.{name}"));
+                                }
+                            }
                             format!("{}.{name}", ctx.text(&obj))
                         }
                         _ => name,
@@ -372,7 +385,7 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                         EdgeKind::Calls,
                         ctx.line_of(&node),
                         ctx.col_of(&node),
-                        Vec::new(),
+                        candidates,
                     );
                 }
                 if let Some(type_args) = node.child_by_field_name("type_arguments") {
@@ -381,6 +394,7 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             }
             "invocation_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
+                    let mut candidates = Vec::new();
                     let ref_name = match func.kind() {
                         "identifier" => ctx.text(&func),
                         "generic_name" => {
@@ -402,6 +416,14 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                                 Some(e)
                                     if matches!(e.kind(), "identifier" | "this_expression") =>
                                 {
+                                    if e.kind() == "identifier" {
+                                        let recv = ctx.text(&e);
+                                        if let Some(ty) =
+                                            var_types.get(next_scope_key, recv.as_str())
+                                        {
+                                            candidates.push(format!("{ty}.{name}"));
+                                        }
+                                    }
                                     format!("{}.{name}", ctx.text(&e))
                                 }
                                 _ => name,
@@ -416,7 +438,7 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             EdgeKind::Calls,
                             ctx.line_of(&node),
                             ctx.col_of(&node),
-                            Vec::new(),
+                            candidates,
                         );
                     }
                 }
@@ -446,7 +468,12 @@ fn visit_iter(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
             let mut cursor = parent.walk();
             child_buf.extend(parent.named_children(&mut cursor));
             for child in child_buf.drain(..).rev() {
-                stack.push((child, Rc::clone(&next_scope), next_enclosing.clone()));
+                stack.push((
+                    child,
+                    Rc::clone(&next_scope),
+                    next_enclosing.clone(),
+                    next_scope_key,
+                ));
             }
         }
     }
@@ -717,4 +744,130 @@ fn extract_bases(ctx: &mut ExtractContext<'_>, node: Node<'_>, type_id: &str) {
 
 fn strip_generics(raw: &str) -> String {
     raw.split('<').next().unwrap_or(raw).trim().to_string()
+}
+
+struct ScopedVarTypes {
+    by_scope: HashMap<usize, HashMap<String, String>>,
+    parent: HashMap<usize, usize>,
+}
+
+impl ScopedVarTypes {
+    fn get(&self, scope: usize, name: &str) -> Option<&str> {
+        let mut current = Some(scope);
+        while let Some(key) = current {
+            if let Some(vars) = self.by_scope.get(&key) {
+                if let Some(ty) = vars.get(name) {
+                    return Some(ty.as_str());
+                }
+            }
+            current = self.parent.get(&key).copied();
+        }
+        None
+    }
+}
+
+fn collect_java_cs_var_types(
+    ctx: &ExtractContext<'_>,
+    root: Node<'_>,
+) -> ScopedVarTypes {
+    let mut result = ScopedVarTypes {
+        by_scope: HashMap::new(),
+        parent: HashMap::new(),
+    };
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(root, root.id())];
+    while let Some((node, scope)) = stack.pop() {
+        let mut current_scope = scope;
+        if matches!(
+            node.kind(),
+            "class_declaration"
+                | "record_declaration"
+                | "struct_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "method_declaration"
+                | "constructor_declaration"
+        ) {
+            let key = node.id();
+            if key != scope {
+                result.parent.insert(key, scope);
+            }
+            current_scope = key;
+        }
+        match node.kind() {
+            "variable_declaration" | "local_variable_declaration" => {
+                let explicit = node
+                    .child_by_field_name("type")
+                    .map(|t| strip_generics(&ctx.text(&t)))
+                    .filter(|t| !t.is_empty() && t != "var" && t != "dynamic");
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let Some(name_node) = child
+                        .child_by_field_name("name")
+                        .or_else(|| child.named_child(0))
+                    else {
+                        continue;
+                    };
+                    let var = ctx.text(&name_node).to_string();
+                    let ty = explicit
+                        .clone()
+                        .or_else(|| infer_java_cs_declarator_type(ctx, child));
+                    if !var.is_empty() {
+                        if let Some(ty) = ty.filter(|t| !t.is_empty()) {
+                            result
+                                .by_scope
+                                .entry(current_scope)
+                                .or_default()
+                                .insert(var, ty);
+                        }
+                    }
+                }
+            }
+            "formal_parameter" | "parameter" => {
+                if let (Some(ty), Some(name_node)) = (
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("name"),
+                ) {
+                    let raw = strip_generics(&ctx.text(&ty));
+                    let ty = raw.rsplit('.').next().unwrap_or(&raw).trim().to_string();
+                    let var = ctx.text(&name_node).to_string();
+                    if !var.is_empty() && !ty.is_empty() {
+                        result
+                            .by_scope
+                            .entry(current_scope)
+                            .or_default()
+                            .insert(var, ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, current_scope));
+        }
+    }
+    result
+}
+
+fn infer_java_cs_declarator_type(ctx: &ExtractContext<'_>, declarator: Node<'_>) -> Option<String> {
+    let mut stack = vec![declarator];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "object_creation_expression" {
+            if let Some(ty) = node.child_by_field_name("type") {
+                let raw = strip_generics(&ctx.text(&ty));
+                let name = raw.rsplit('.').next().unwrap_or(&raw).trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    None
 }

@@ -14,7 +14,7 @@ describe('JobStatusPanel', () => {
     expect(screen.getByText('Submitting files for processing...')).toBeInTheDocument()
   })
 
-  it('displays active queue position, progress, and terminal job outcomes', () => {
+  it('displays active progress and terminal job outcomes', () => {
     renderWithProviders(
       <JobStatusPanel
         processing={false}
@@ -33,8 +33,6 @@ describe('JobStatusPanel', () => {
             progress_percentage: 0,
             file_name: 'queued.pdf',
             created_at: null,
-            queue_position: 3,
-            total_in_queue: 7,
           },
         ]}
         completedJobs={[
@@ -59,7 +57,7 @@ describe('JobStatusPanel', () => {
     )
 
     expect(screen.getByText('50%')).toBeInTheDocument()
-    expect(screen.getByText('#3 of 7 in queue')).toBeInTheDocument()
+    expect(screen.getByText('queued.pdf')).toBeInTheDocument()
     expect(screen.getByText('pdf-extract panicked')).toBeInTheDocument()
     expect(screen.getByText('Cancelled by user')).toBeInTheDocument()
   })

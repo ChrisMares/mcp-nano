@@ -14,7 +14,8 @@ import UploadStep from "@/components/uploadfiles/UploadStep";
 import WebsiteProcessingStep from "@/components/uploadfiles/WebsiteProcessingStep";
 import JobStatusPanel from "@/components/uploadfiles/JobStatusPanel";
 import { alertError } from "@/styles/classes";
-import { errorMessage } from "@/lib/utils";
+import { errorMessage, isBackendReady } from "@/lib/utils";
+import { useBackendStatus } from "@/hooks/use-backend-status";
 import type { UploadJobEntry } from "@/types/embed";
 
 interface CrawlProgressEvent {
@@ -66,9 +67,10 @@ const UploadFiles: React.FC = () => {
   const [crawlFoundCount, setCrawlFoundCount] = useState(0);
   const [websiteEmbedJobId, setWebsiteEmbedJobId] = useState<string | null>(null);
   const [mixWarning, setMixWarning] = useState("");
-  const [lastSubmittedCount, setLastSubmittedCount] = useState(0);
   const crawlSessionRef = useRef(0);
   const websiteEmbedJobIdRef = useRef<string | null>(null);
+  const backendStatus = useBackendStatus();
+  const backendReady = isBackendReady(backendStatus);
   const { activeJobs, completedJobs, trackUploadedJobs, trackQueuedJob } = useJobTracking();
 
   useEffect(() => {
@@ -102,8 +104,7 @@ const UploadFiles: React.FC = () => {
   }, []);
 
   const handleUploadSuccess = useCallback(
-    (submittedCount: number, jobs: UploadJobEntry[]) => {
-      setLastSubmittedCount(submittedCount);
+    (_submittedCount: number, jobs: UploadJobEntry[]) => {
       trackUploadedJobs(jobs);
     },
     [trackUploadedJobs],
@@ -139,16 +140,30 @@ const UploadFiles: React.FC = () => {
   }, []);
 
   const handleWebsiteBack = useCallback(() => {
+    crawlSessionRef.current += 1;
+    if (websiteCrawling) {
+      void cancelWebsiteCrawl();
+    }
     void clearWebsiteCache();
+    setWebsiteCrawling(false);
+    setCrawlCurrentUrl(null);
+    setCrawlFoundCount(0);
     setStep(1);
-  }, []);
+  }, [websiteCrawling]);
 
   const handleStepClick = useCallback((nextStep: number) => {
+    if (nextStep < step && websiteCrawling) {
+      crawlSessionRef.current += 1;
+      void cancelWebsiteCrawl();
+      setWebsiteCrawling(false);
+      setCrawlCurrentUrl(null);
+      setCrawlFoundCount(0);
+    }
     if (nextStep < 3 && !websiteEmbedJobIdRef.current) {
       void clearWebsiteCache();
     }
     setStep(nextStep);
-  }, []);
+  }, [step, websiteCrawling]);
 
   const handleWebsiteEmbed = useCallback(
     async (urls: string[]) => {
@@ -166,7 +181,7 @@ const UploadFiles: React.FC = () => {
           created_at: new Date().toISOString(),
         });
       } catch (err) {
-        setWebsiteEmbedError(`Failed to start website embedding: ${String(err)}`);
+        setWebsiteEmbedError(`Failed to start website embedding: ${errorMessage(err)}`);
       }
     },
     [websiteUrl, websiteRenderJavascript, websiteChunkSize, websiteChunkOverlap, trackQueuedJob],
@@ -174,11 +189,11 @@ const UploadFiles: React.FC = () => {
 
   // Fetch repo names when codebase is selected
   useEffect(() => {
-    if (collection !== "codebase") return;
+    if (!backendReady || collection !== "codebase") return;
     getMetadataValues("codebase", "repo_name")
       .then((res) => setRepoOptions(res.values ?? []))
       .catch(() => setRepoOptions([]));
-  }, [collection]);
+  }, [backendReady, collection]);
 
   // Fetch group names once per collection change. The mode is read through a
   // ref so typing a new group name does not refetch on every keystroke.
@@ -187,7 +202,7 @@ const UploadFiles: React.FC = () => {
     groupModeRef.current = groupMode;
   }, [groupMode]);
   useEffect(() => {
-    if (collection !== "general") return;
+    if (!backendReady || collection !== "general") return;
     getMetadataValues("general", "group")
       .then((res) => {
         const vals: string[] = res.values ?? [];
@@ -198,7 +213,7 @@ const UploadFiles: React.FC = () => {
         }
       })
       .catch(() => setGroupOptions(["default"]));
-  }, [collection]);
+  }, [backendReady, collection]);
 
   const uploadProps = useLocalUpload({
     collection: collection === "" ? "general" : collection === "website" ? "general" : collection,
@@ -208,7 +223,6 @@ const UploadFiles: React.FC = () => {
     filterTestFiles,
     codeFilesOnly,
     maxFiles: 10,
-    maxFileSize: Number.POSITIVE_INFINITY,
     onSuccess: handleUploadSuccess,
   });
 
@@ -240,6 +254,9 @@ const UploadFiles: React.FC = () => {
 
   const resetWebsiteState = () => {
     crawlSessionRef.current += 1;
+    if (websiteCrawling) {
+      void cancelWebsiteCrawl();
+    }
     if (!websiteEmbedJobIdRef.current) {
       void clearWebsiteCache();
     }
@@ -373,8 +390,6 @@ const UploadFiles: React.FC = () => {
             disableUpload={disableUpload}
             disableReason={disableReason}
             mixWarning={mixWarning}
-            lastSubmittedCount={lastSubmittedCount}
-            onDismissSubmitted={() => setLastSubmittedCount(0)}
             onBack={() => setStep(2)}
           />
         )}

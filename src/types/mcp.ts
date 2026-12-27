@@ -82,18 +82,22 @@ export const toolFormToPayload = (form: ToolFormData): ToolPayload => {
   };
 };
 
-export const toolToFormData = (tool: ToolDefinition, knownWebsiteGroups: string[] = []): ToolFormData => {
+export const toolToFormData = (
+  tool: ToolDefinition,
+  knownWebsiteGroups: string[] = [],
+  knownDocumentGroups?: string[],
+): ToolFormData => {
   const repos = new Set<string>();
   tool.code_search_scopes.forEach((s) => s.repo_names.forEach((r) => repos.add(r)));
   const groups = new Set<string>();
   const websites = new Set<string>();
   const websiteSet = new Set(knownWebsiteGroups);
+  const documentSet = knownDocumentGroups ? new Set(knownDocumentGroups) : null;
   tool.document_search_scopes.forEach((s) => s.group_ids.forEach((g) => {
-    if (websiteSet.has(g)) {
-      websites.add(g);
-    } else {
-      groups.add(g);
-    }
+    const isWebsite = websiteSet.has(g);
+    const isDocument = documentSet ? documentSet.has(g) || !isWebsite : !isWebsite;
+    if (isWebsite) websites.add(g);
+    if (isDocument) groups.add(g);
   }));
   return {
     name: tool.name,

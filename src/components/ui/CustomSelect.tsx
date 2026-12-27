@@ -4,7 +4,6 @@ export interface SelectOption {
   value: string;
   label: string;
   disabled?: boolean;
-  style?: React.CSSProperties;
 }
 
 interface CustomSelectProps {
@@ -31,8 +30,9 @@ const CustomSelect: React.FC<CustomSelectProps> = ({
   const selectedOption = options.find((o) => o.value === value);
   const displayLabel = selectedOption?.label ?? placeholder ?? "";
 
-  // Close on outside click
+  // Close on outside click only while open
   useEffect(() => {
+    if (!open) return;
     const handler = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -40,7 +40,7 @@ const CustomSelect: React.FC<CustomSelectProps> = ({
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, []);
+  }, [open]);
 
   // Scroll highlighted item into view
   useEffect(() => {

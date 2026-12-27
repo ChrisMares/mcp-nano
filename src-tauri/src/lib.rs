@@ -8,14 +8,90 @@ pub mod services;
 pub mod worker;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use services::{EmbedderState, IngestionService, QdrantService, RagService};
+use services::graph::GraphService;
 use tauri::{Manager, RunEvent};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use controllers::{data, graph, jobs, mcpconfig, rag, website};
 use mcp::{McpAppState, McpState};
+
+const STAGE_PENDING: u8 = 0;
+const STAGE_READY: u8 = 1;
+const STAGE_FAILED: u8 = 2;
+
+#[derive(Clone)]
+struct StartupSignals {
+    db: watch::Sender<u8>,
+    qdrant: watch::Sender<u8>,
+    embedders: watch::Sender<u8>,
+}
+
+impl StartupSignals {
+    fn new() -> Self {
+        let (db, _) = watch::channel(STAGE_PENDING);
+        let (qdrant, _) = watch::channel(STAGE_PENDING);
+        let (embedders, _) = watch::channel(STAGE_PENDING);
+        Self {
+            db,
+            qdrant,
+            embedders,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BackgroundTasks {
+    worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    mcp: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl BackgroundTasks {
+    fn set_worker(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.worker.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    fn set_mcp(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.mcp.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    fn shutdown(&self) {
+        let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
+        let mcp = self.mcp.lock().ok().and_then(|mut slot| slot.take());
+        tauri::async_runtime::block_on(async move {
+            if let Some(handle) = mcp {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+            if let Some(handle) = worker {
+                let _ = tokio::time::timeout(Duration::from_secs(7), handle).await;
+            }
+        });
+    }
+}
+
+fn set_stage(app: &tauri::AppHandle, stage: fn(&StartupSignals) -> &watch::Sender<u8>, value: u8) {
+    if let Some(signals) = app.try_state::<StartupSignals>() {
+        stage(&signals).send_replace(value);
+    }
+}
+
+fn db_stage(s: &StartupSignals) -> &watch::Sender<u8> {
+    &s.db
+}
+fn qdrant_stage(s: &StartupSignals) -> &watch::Sender<u8> {
+    &s.qdrant
+}
+fn embedders_stage(s: &StartupSignals) -> &watch::Sender<u8> {
+    &s.embedders
+}
 
 // ---------------------------------------------------------------------------
 // Logging: debug builds → stderr + rotating file under app data `logs/`;
@@ -359,6 +435,8 @@ pub fn run() {
             app.manage(qdrant::BackendStatusState(std::sync::RwLock::new(
                 qdrant::BackendStatus::default(),
             )));
+            app.manage(StartupSignals::new());
+            app.manage(BackgroundTasks::default());
             app.manage(website::WebsiteCrawlState::default());
             app.manage(graph::GraphViewerState::default());
 
@@ -379,13 +457,16 @@ pub fn run() {
                     ))));
                     let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        if let Err(error) = qdrant::init(handle.clone(), http_port, grpc_port).await
-                        {
-                            error!("Qdrant initialization failed: {error}");
-                            qdrant::publish_status(&handle, |s| {
-                                s.qdrant_ready = false;
-                                s.qdrant_error = Some(error);
-                            });
+                        match qdrant::init(handle.clone(), http_port, grpc_port).await {
+                            Ok(()) => set_stage(&handle, qdrant_stage, STAGE_READY),
+                            Err(error) => {
+                                error!("Qdrant initialization failed: {error}");
+                                qdrant::publish_status(&handle, |s| {
+                                    s.qdrant_ready = false;
+                                    s.qdrant_error = Some(error);
+                                });
+                                set_stage(&handle, qdrant_stage, STAGE_FAILED);
+                            }
                         }
                     });
                 }
@@ -401,13 +482,24 @@ pub fn run() {
                             "Qdrant failed to start: {summary}. See the app logs for details."
                         ));
                     });
+                    set_stage(app.handle(), qdrant_stage, STAGE_FAILED);
                 }
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 match db::init(handle.clone()).await {
-                    Ok(()) => qdrant::publish_status(&handle, |s| s.db_ready = true),
-                    Err(error) => error!("SQLite initialization failed: {error}"),
+                    Ok(()) => {
+                        qdrant::publish_status(&handle, |s| s.db_ready = true);
+                        set_stage(&handle, db_stage, STAGE_READY);
+                    }
+                    Err(error) => {
+                        error!("SQLite initialization failed: {error}");
+                        qdrant::publish_status(&handle, |s| {
+                            s.startup_error =
+                                Some(format!("SQLite initialization failed: {error}"));
+                        });
+                        set_stage(&handle, db_stage, STAGE_FAILED);
+                    }
                 }
             });
             match EmbedderState::models_dir(app.handle()) {
@@ -444,20 +536,40 @@ pub fn run() {
                                     s.embedding_device = Some(device_mode);
                                     s.model_statuses = model_statuses;
                                 });
+                                set_stage(&app_handle, embedders_stage, STAGE_READY);
                             }
                             Ok(Err(error)) => {
                                 error!(
                                     "Embedder model load failed from {}: {error:#}",
                                     dir.display()
                                 );
+                                qdrant::publish_status(&app_handle, |s| {
+                                    s.startup_error = Some(format!(
+                                        "Embedder model load failed from {}: {error:#}",
+                                        dir.display()
+                                    ));
+                                });
+                                set_stage(&app_handle, embedders_stage, STAGE_FAILED);
                             }
                             Err(error) => {
                                 error!("Embedder model loading task failed: {error}");
+                                qdrant::publish_status(&app_handle, |s| {
+                                    s.startup_error =
+                                        Some(format!("Embedder model loading task failed: {error}"));
+                                });
+                                set_stage(&app_handle, embedders_stage, STAGE_FAILED);
                             }
                         }
                     });
                 }
-                Err(error) => error!("Embedder models_dir resolution failed: {error}"),
+                Err(error) => {
+                    error!("Embedder models_dir resolution failed: {error}");
+                    qdrant::publish_status(app.handle(), |s| {
+                        s.startup_error =
+                            Some(format!("Embedder models_dir resolution failed: {error}"));
+                    });
+                    set_stage(app.handle(), embedders_stage, STAGE_FAILED);
+                }
             }
 
             let cancel = CancellationToken::new();
@@ -472,6 +584,12 @@ pub fn run() {
                     (Some(p), Some(q)) => (p, q),
                     _ => {
                         error!("Worker/MCP not started: missing required state (db/qdrant)");
+                        qdrant::publish_status(&app_handle, |s| {
+                            s.startup_error = Some(
+                                "Worker and MCP did not start: database or Qdrant unavailable"
+                                    .to_string(),
+                            );
+                        });
                         return;
                     }
                 };
@@ -479,6 +597,12 @@ pub fn run() {
                     Some(s) => s,
                     None => {
                         error!("Worker/MCP not started: EmbedderState not registered");
+                        qdrant::publish_status(&app_handle, |s| {
+                            s.startup_error = Some(
+                                "Worker and MCP did not start: embedder models unavailable"
+                                    .to_string(),
+                            );
+                        });
                         return;
                     }
                 };
@@ -486,23 +610,45 @@ pub fn run() {
                     Ok(d) => d,
                     Err(e) => {
                         error!("Worker/MCP not started: models_dir resolution failed: {e}");
+                        qdrant::publish_status(&app_handle, |s| {
+                            s.startup_error = Some(format!(
+                                "Worker and MCP did not start: models_dir resolution failed: {e}"
+                            ));
+                        });
                         return;
                     }
                 };
                 let qdrant_service = QdrantService::new(qdrant_client);
-                let rag = Arc::new(RagService::new(embedders.clone(), qdrant_service.clone()));
+                // Best-effort one-time backfill for zips uploaded before the
+                // default repo_name payload key existed.
+                if let Err(e) = qdrant_service.repair_empty_repo_names_from_zip("codebase").await {
+                    warn!("startup: repo_name repair failed: {e:#}");
+                }
+                let rag = Arc::new(
+                    RagService::new(embedders.clone(), qdrant_service.clone())
+                        .with_graph(GraphService::new(pool.clone())),
+                );
                 app_handle.manage(rag.clone());
 
                 let mcp_state = Arc::new(McpAppState::new(pool.clone(), rag));
                 match mcp::start(mcp_state, cancel.child_token()).await {
-                    Ok((port, _handle)) => {
+                    Ok((port, handle)) => {
+                        if let Some(tasks) = app_handle.try_state::<BackgroundTasks>() {
+                            tasks.set_mcp(handle);
+                        }
                         app_handle.manage(McpState {
                             port,
                             cancel: cancel.child_token(),
                         });
                         info!("MCP endpoint started on port {port}");
                     }
-                    Err(e) => error!("MCP endpoint failed to start: {e}"),
+                    Err(e) => {
+                        error!("MCP endpoint failed to start: {e}");
+                        qdrant::publish_status(&app_handle, |s| {
+                            s.startup_error =
+                                Some(format!("MCP endpoint failed to start: {e}"));
+                        });
+                    }
                 }
 
                 let ingestion = match IngestionService::new(
@@ -514,6 +660,10 @@ pub fn run() {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
                         error!("Worker not started: IngestionService init failed: {e:#}");
+                        qdrant::publish_status(&app_handle, |s| {
+                            s.startup_error =
+                                Some(format!("Worker did not start: {e:#}"));
+                        });
                         return;
                     }
                 };
@@ -522,13 +672,16 @@ pub fn run() {
                     "Starting background worker: tasks={} concurrency=2",
                     registry.names().join(", "),
                 );
-                let _join = worker::start(
+                let join = worker::start(
                     pool,
                     registry,
                     cancel,
                     Some(app_handle.clone()),
                     job_cancellations,
                 );
+                if let Some(tasks) = app_handle.try_state::<BackgroundTasks>() {
+                    tasks.set_worker(join);
+                }
                 qdrant::publish_status(&app_handle, |s| s.worker_ready = true);
             });
 
@@ -578,6 +731,16 @@ pub fn run() {
                 RunEvent::Exit => {
                     if let Some(cancel) = app.try_state::<CancellationToken>() {
                         cancel.cancel();
+                    }
+                    if let Some(tasks) = app.try_state::<BackgroundTasks>() {
+                        tasks.shutdown();
+                    }
+                    // The worker resets RUNNING jobs to PENDING before it
+                    // cancels per-job tokens; only fire any remaining tokens
+                    // after the worker has finished its shutdown sequence so
+                    // in-flight jobs are never marked CANCELLED by exit.
+                    if let Some(cancellations) = app.try_state::<worker::JobCancellation>() {
+                        cancellations.cancel_all();
                     }
                     graph::shutdown_graph_viewer(app);
                     qdrant::shutdown(app);
@@ -642,6 +805,7 @@ fn start_splash_watcher(app: &tauri::AppHandle) {
                     state.0.read().ok().map(|s| {
                         (s.qdrant_ready && s.db_ready && s.embedders_ready)
                             || s.qdrant_error.is_some()
+                            || s.startup_error.is_some()
                     })
                 })
                 .unwrap_or(false);
@@ -666,37 +830,63 @@ fn start_splash_watcher(app: &tauri::AppHandle) {
     });
 }
 
-/// Poll `app.try_state::<DbState>()` up to 6 seconds, returning the pool
-/// once DB init completes. Returns `None` if the DB never comes online.
-async fn wait_for_pool(app: &tauri::AppHandle) -> Option<sqlx::SqlitePool> {
-    for _ in 0..60 {
-        if let Some(state) = app.try_state::<db::DbState>() {
-            return Some(state.pool.clone());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+async fn wait_for_stage(
+    app: &tauri::AppHandle,
+    stage: fn(&StartupSignals) -> &watch::Sender<u8>,
+    timeout: Duration,
+    label: &str,
+) -> bool {
+    let Some(signals) = app.try_state::<StartupSignals>() else {
+        return false;
+    };
+    let mut rx = stage(&signals).subscribe();
+    let current = *rx.borrow_and_update();
+    if current != STAGE_PENDING {
+        return current == STAGE_READY;
     }
-    None
+    let waited = tokio::time::timeout(timeout, async {
+        loop {
+            if rx.changed().await.is_err() {
+                return false;
+            }
+            let value = *rx.borrow_and_update();
+            if value != STAGE_PENDING {
+                return value == STAGE_READY;
+            }
+        }
+    })
+    .await;
+    match waited {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(_) => {
+            warn!("Timed out waiting for {label} during startup");
+            false
+        }
+    }
 }
 
-/// Poll `app.try_state::<QdrantState>()` up to 30 seconds, returning the
-/// Qdrant client once init completes. Returns `None` if Qdrant never comes
-/// online.
-async fn wait_for_qdrant_client(app: &tauri::AppHandle) -> Option<qdrant_client::Qdrant> {
-    for _ in 0..300 {
-        if let Some(state) = app.try_state::<qdrant::QdrantState>() {
-            return Some(state.client.clone());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+/// Wait up to 6 seconds for DB init, returning the pool once ready.
+async fn wait_for_pool(app: &tauri::AppHandle) -> Option<sqlx::SqlitePool> {
+    if !wait_for_stage(app, db_stage, Duration::from_secs(6), "SQLite").await {
+        return None;
     }
-    None
+    app.try_state::<db::DbState>().map(|state| state.pool.clone())
+}
+
+/// Wait up to 30 seconds for Qdrant init, returning the client once ready.
+async fn wait_for_qdrant_client(app: &tauri::AppHandle) -> Option<qdrant_client::Qdrant> {
+    if !wait_for_stage(app, qdrant_stage, Duration::from_secs(30), "Qdrant").await {
+        return None;
+    }
+    app.try_state::<qdrant::QdrantState>()
+        .map(|state| state.client.clone())
 }
 
 async fn wait_for_embedders(app: &tauri::AppHandle) -> Option<Arc<EmbedderState>> {
-    for _ in 0..600 {
-        if let Some(state) = app.try_state::<Arc<EmbedderState>>() {
-            return Some(state.inner().clone());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    if !wait_for_stage(app, embedders_stage, Duration::from_secs(60), "embedders").await {
+        return None;
     }
-    None
+    app.try_state::<Arc<EmbedderState>>()
+        .map(|state| state.inner().clone())
 }

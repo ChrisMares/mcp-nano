@@ -34,6 +34,7 @@ pub struct MetadataValuesResponse {
 pub struct BackendStatusResponse {
     pub qdrant_ready: bool,
     pub qdrant_error: Option<String>,
+    pub startup_error: Option<String>,
     pub http_port: Option<u16>,
     pub grpc_port: Option<u16>,
     pub db_ready: bool,

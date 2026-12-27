@@ -75,4 +75,5 @@ export interface BackendStatus {
   logs_path: string | null;
   logs_size_bytes: number | null;
   worker_ready: boolean;
+  startup_error?: string | null;
 }

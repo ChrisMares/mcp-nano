@@ -6,6 +6,7 @@ use std::{
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tracing::info;
 
@@ -53,8 +54,17 @@ fn backup_existing_database(path: &Path) -> Result<(), String> {
         let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
         if sidecar.exists() {
             let backup_sidecar = PathBuf::from(format!("{}{}", backup_path.display(), suffix));
-            fs::copy(&sidecar, backup_sidecar)
-                .map_err(|error| format!("failed to back up SQLite {suffix} file: {error}"))?;
+            if let Err(error) = fs::copy(&sidecar, &backup_sidecar) {
+                let _ = fs::remove_file(&backup_path);
+                for cleanup_suffix in ["-wal", "-shm"] {
+                    let copied =
+                        PathBuf::from(format!("{}{}", backup_path.display(), cleanup_suffix));
+                    let _ = fs::remove_file(copied);
+                }
+                return Err(format!(
+                    "failed to back up SQLite {suffix} file: {error}"
+                ));
+            }
         }
     }
 
@@ -94,10 +104,20 @@ fn backup_existing_database(path: &Path) -> Result<(), String> {
 /// change it, apply migrations, and register [`DbState`].
 pub async fn init(app: AppHandle) -> Result<(), String> {
     let path = db_path(&app)?;
+    // Check and back up before opening the long-lived pool: `open_pool`
+    // creates the file when missing, and copying a live WAL database is not a
+    // reliable snapshot.
     if has_pending_migrations(&path).await {
-        backup_existing_database(&path)?;
+        let backup_path = path.clone();
+        tokio::task::spawn_blocking(move || backup_existing_database(&backup_path))
+            .await
+            .map_err(|error| format!("database backup task failed: {error}"))??;
     }
-    let pool = connect(&path).await?;
+    let pool = open_pool(&path).await?;
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .map_err(|error| format!("failed to run SQLite migrations: {error}"))?;
     app.manage(DbState { pool });
     info!("SQLite initialized at {}", path.display());
     Ok(())
@@ -110,19 +130,19 @@ async fn has_pending_migrations(path: &Path) -> bool {
     if !path.exists() {
         return false;
     }
-    let options = SqliteConnectOptions::new().filename(path);
-    let Ok(pool) = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-    else {
+    let Ok(pool) = open_pool(path).await else {
         return true;
     };
+    let pending = has_pending_migrations_pool(&pool).await;
+    pool.close().await;
+    pending
+}
+
+async fn has_pending_migrations_pool(pool: &SqlitePool) -> bool {
     let applied: Result<Vec<i64>, sqlx::Error> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
-            .fetch_all(&pool)
+            .fetch_all(pool)
             .await;
-    pool.close().await;
     let Ok(applied) = applied else {
         return true;
     };
@@ -134,7 +154,7 @@ async fn has_pending_migrations(path: &Path) -> bool {
     false
 }
 
-async fn connect(path: &PathBuf) -> Result<SqlitePool, String> {
+async fn open_pool(path: &Path) -> Result<SqlitePool, String> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -142,11 +162,20 @@ async fn connect(path: &PathBuf) -> Result<SqlitePool, String> {
         // WAL keeps readers (get_active_jobs, the UI) from blocking on the
         // worker's progress writes, and NORMAL avoids an fsync per commit.
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal);
-    let pool = SqlitePoolOptions::new()
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("cache_size", "-32000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("mmap_size", "268435456");
+    SqlitePoolOptions::new()
         .connect_with(options)
         .await
-        .map_err(|error| format!("failed to open SQLite database {}: {error}", path.display()))?;
+        .map_err(|error| format!("failed to open SQLite database {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+async fn connect(path: &PathBuf) -> Result<SqlitePool, String> {
+    let pool = open_pool(path).await?;
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
@@ -218,7 +247,9 @@ mod tests {
                 "graph_files",
                 "graph_imports",
                 "graph_node_metrics",
+                "graph_node_semantics",
                 "graph_nodes",
+                "graph_semantic_edges",
                 "graph_unresolved_refs",
                 "job_status",
                 "mcp_servers",
@@ -240,6 +271,9 @@ mod tests {
         assert_eq!(
             indexes,
             vec![
+                "idx_file_metadata_collection",
+                "idx_file_metadata_group_id",
+                "idx_file_metadata_repo_name",
                 "idx_file_metadata_status_collection_created_at",
                 "idx_graph_edges_provenance",
                 "idx_graph_edges_repo_kind",
@@ -251,15 +285,18 @@ mod tests {
                 "idx_graph_node_metrics_repo_cycle",
                 "idx_graph_node_metrics_repo_hotspot",
                 "idx_graph_node_metrics_repo_impact",
+                "idx_graph_node_semantics_repo_cluster",
                 "idx_graph_nodes_repo_file_line",
                 "idx_graph_nodes_repo_kind",
                 "idx_graph_nodes_repo_lower_name",
                 "idx_graph_nodes_repo_name",
                 "idx_graph_nodes_repo_qualified_name",
+                "idx_graph_semantic_edges_repo_source",
                 "idx_graph_unresolved_failed_tail",
                 "idx_graph_unresolved_from_node",
                 "idx_graph_unresolved_repo_file",
                 "idx_graph_unresolved_repo_status",
+                "idx_job_status_status_created_at",
                 "ix_file_metadata_status",
                 "ix_tool_code_search_tool_definition_id",
                 "ix_tool_definitions_mcp_server_id",

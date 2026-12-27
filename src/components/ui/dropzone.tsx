@@ -5,16 +5,7 @@ import { type PropsWithChildren, useCallback } from 'react'
 import { successIconBox, fileIconBox, fileRow } from '@/styles/classes'
 import { DropzoneContext, type DropzoneProps } from '@/contexts/DropzoneContext'
 import { useDropzoneContext } from '@/hooks/use-dropzone-context'
-
-const BYTE_UNITS = ['bytes', 'KB', 'MB', 'GB', 'TB'] as const
-
-export const formatBytes = (bytes: number, decimals = 2) => {
-  if (bytes === 0) return '0 bytes'
-  const k = 1024
-  const dm = decimals < 0 ? 0 : decimals
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${BYTE_UNITS[i]}`
-}
+import { localUploadFileKey } from '@/hooks/use-local-upload'
 
 const Dropzone = ({
   className,
@@ -64,7 +55,6 @@ const DropzoneContent = ({ className }: { className?: string }) => {
     setSuccesses,
     errors,
     setErrors,
-    maxFileSize,
     maxFiles,
     isSuccess,
     disableUpload,
@@ -74,8 +64,8 @@ const DropzoneContent = ({ className }: { className?: string }) => {
   const exceedMaxFiles = files.length > maxFiles
 
   const handleRemoveFile = useCallback(
-    (fileName: string) => {
-      setFiles(files.filter((file) => file.name !== fileName))
+    (key: string) => {
+      setFiles(files.filter((file) => localUploadFileKey(file) !== key))
     },
     [files, setFiles]
   )
@@ -90,7 +80,7 @@ const DropzoneContent = ({ className }: { className?: string }) => {
     return (
       <div className={cn('flex flex-col', className)}>
         {files.map((file, idx) => (
-          <div key={`${file.name}-${idx}`} className={fileRow}>
+          <div key={`${localUploadFileKey(file)}-${idx}`} className={fileRow}>
             <div className={successIconBox}>
                 <CheckCircle size={18} className="text-success" />
             </div>
@@ -119,18 +109,15 @@ const DropzoneContent = ({ className }: { className?: string }) => {
   return (
     <div className={cn('flex flex-col', className)}>
       {files.map((file, idx) => {
-        const fileError = errors.find((e) => e.name === file.name)
-        const isUploaded = !!successes.find((e) => e === file.name)
+        const key = localUploadFileKey(file)
+        const fileError = errors.find((e) => e.name === key)
+        const isUploaded = !!successes.find((e) => e === key)
 
         return (
-          <div key={`${file.name}-${idx}`} className={fileRow}>
+          <div key={`${key}-${idx}`} className={fileRow}>
             {isUploaded ? (
               <div className={successIconBox}>
               <CheckCircle size={18} className="text-success" />
-              </div>
-            ) : file.type.startsWith('image/') ? (
-              <div className={`${fileIconBox} overflow-hidden`}>
-                <img src={file.preview} alt={file.name} className="object-cover" />
               </div>
             ) : (
               <div className={fileIconBox}>
@@ -144,13 +131,7 @@ const DropzoneContent = ({ className }: { className?: string }) => {
               </p>
               {file.errors.length > 0 ? (
                 <p className="text-xs text-destructive">
-                  {file.errors
-                    .map((e) =>
-                      e.message.startsWith('File is larger than')
-                        ? `File is larger than ${formatBytes(maxFileSize, 2)} (Size: ${formatBytes(file.size, 2)})`
-                        : e.message
-                    )
-                    .join(', ')}
+                  {file.errors.map((e) => e.message).join(', ')}
                 </p>
               ) : loading && !isUploaded ? (
                 <p className="text-xs text-muted-foreground">Uploading file...</p>
@@ -169,7 +150,7 @@ const DropzoneContent = ({ className }: { className?: string }) => {
                 onClick={(event) => {
                   event.preventDefault()
                   event.stopPropagation()
-                  handleRemoveFile(file.name)
+                  handleRemoveFile(key)
                 }}
               >
                 <X />
@@ -214,7 +195,7 @@ const DropzoneContent = ({ className }: { className?: string }) => {
 }
 
 const DropzoneEmptyState = ({ className }: { className?: string }) => {
-  const { maxFiles, maxFileSize, inputRef, isSuccess } = useDropzoneContext()
+  const { maxFiles, inputRef, isSuccess } = useDropzoneContext()
 
   if (isSuccess) {
     return null
@@ -244,11 +225,6 @@ const DropzoneEmptyState = ({ className }: { className?: string }) => {
           </a>{' '}
           to upload
         </p>
-        {maxFileSize !== Number.POSITIVE_INFINITY && (
-          <p className="text-xs text-muted-foreground/70">
-            Maximum file size: {formatBytes(maxFileSize, 2)}
-          </p>
-        )}
       </div>
     </div>
   )

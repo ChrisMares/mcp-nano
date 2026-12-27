@@ -43,12 +43,6 @@ async fn delete_vectors(
 #[tauri::command]
 pub async fn get_files(app: AppHandle) -> Result<UserFilesResponse, String> {
     let svc = qdrant_svc(&app)?;
-
-    // Best-effort backfill for zips uploaded before default repo_name existed.
-    if let Err(e) = svc.repair_empty_repo_names_from_zip("codebase").await {
-        error!("get_files: repo_name repair failed: {e:#}");
-    }
-
     let mut repo_names: std::collections::BTreeSet<String> = match svc
         .get_metadata_values_by_key("codebase", "repo_name", None)
         .await
@@ -68,7 +62,7 @@ pub async fn get_files(app: AppHandle) -> Result<UserFilesResponse, String> {
 
     let pool = pool(&app)?;
     let completed_codebase = sqlx::query_as::<_, FileMetadata>(
-        "SELECT * FROM file_metadata WHERE status = 'completed' AND collection = 'codebase'",
+        "SELECT * FROM file_metadata WHERE status = 'completed' AND collection = 'codebase' ORDER BY created_at DESC",
     )
     .fetch_all(&pool)
     .await
@@ -105,7 +99,7 @@ pub async fn get_files(app: AppHandle) -> Result<UserFilesResponse, String> {
     enriched_repos.sort_by(|a, b| a.repo_name.cmp(&b.repo_name));
 
     let completed_docs = sqlx::query_as::<_, FileMetadata>(
-        "SELECT * FROM file_metadata WHERE status = 'completed' AND collection = 'general'",
+        "SELECT * FROM file_metadata WHERE status = 'completed' AND collection = 'general' ORDER BY created_at DESC",
     )
     .fetch_all(&pool)
     .await
@@ -172,16 +166,24 @@ pub async fn delete_document(
     };
 
     if let Some(file_name) = row.filename() {
+        let collection = row.collection.as_deref().unwrap_or("general");
+        let repo = row
+            .repo_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(STANDALONE_REPO);
         let mut name_matches = vec![Condition::matches("file_name", file_name.to_string())];
         if let Ok(job_id) = uuid::Uuid::parse_str(&row.storage_object_id) {
             let legacy_name = format!("{}_{file_name}", job_id.simple());
             name_matches.push(Condition::matches("file_name", legacy_name));
         }
         let mut must = vec![Condition::from(Filter::should(name_matches))];
+        if collection == "codebase" {
+            must.push(Condition::matches("repo_name", repo.to_string()));
+        }
         if let Some(group) = row.group_id.as_deref().filter(|g| !g.is_empty()) {
             must.push(Condition::matches("group", group.to_string()));
         }
-        let collection = row.collection.as_deref().unwrap_or("general");
         delete_vectors(
             &app,
             collection,
@@ -192,11 +194,6 @@ pub async fn delete_document(
 
         if collection == "codebase" {
             let graph = GraphService::new(pool.clone());
-            let repo = row
-                .repo_name
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(STANDALONE_REPO);
             let resolved_path = graph
                 .resolve_existing_file_path(repo, file_name)
                 .await
@@ -248,6 +245,20 @@ pub async fn clear_user_collection(
         return Err(format!("collection_name must be one of {:?}", allowed));
     }
 
+    let pool = pool(&app)?;
+    let active_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_status WHERE status IN ('PENDING', 'RUNNING')",
+    )
+    .fetch_one(&pool)
+    .await
+    .map_err(|e| format!("checking active jobs: {e}"))?;
+    if active_jobs > 0 {
+        return Err(
+            "Cannot clear a collection while jobs are pending or running. Cancel active jobs first."
+                .to_string(),
+        );
+    }
+
     if collection_name == "codebase" {
         let state = app
             .try_state::<QdrantState>()
@@ -261,7 +272,6 @@ pub async fn clear_user_collection(
         delete_vectors(&app, &collection_name, filter, "clear collection vectors").await?;
     }
 
-    let pool = pool(&app)?;
     sqlx::query("DELETE FROM file_metadata WHERE collection = ?")
         .bind(&collection_name)
         .execute(&pool)

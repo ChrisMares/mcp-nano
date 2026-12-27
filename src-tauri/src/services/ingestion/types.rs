@@ -197,6 +197,9 @@ pub struct CodeChunk {
     pub created_at: String,
     pub kind: CodeChunkKind,
     pub keep_whole: bool,
+    /// 1-based source line span for this chunk (`0` when unknown).
+    pub start_line: i64,
+    pub end_line: i64,
 }
 
 impl CodeChunk {
@@ -217,12 +220,9 @@ impl CodeChunk {
             created_at: now_iso(),
             kind: CodeChunkKind::Generic,
             keep_whole: false,
+            start_line: 0,
+            end_line: 0,
         }
-    }
-
-    /// Returns `true` if this chunk is the file remainder.
-    pub fn is_file_remainder(&self) -> bool {
-        self.r#type == "file_remainder"
     }
 
     /// Replace `id` and `code`, preserving every other field (used by the
@@ -686,7 +686,14 @@ impl DocumentChunk {
     /// header; everything else gets file name, type, and page.
     pub fn chunk_embedding_text(&self) -> String {
         if let Some(header) = &self.code_header {
-            return format!("{header}\nCode:\n{}", self.content);
+            let max_chars = crate::services::embedders::dense::MAX_TOKENIZE_CHARS;
+            let header: String = header.chars().take(800).collect();
+            let separator = "\nCode:\n";
+            let code_budget = max_chars
+                .saturating_sub(header.chars().count() + separator.len())
+                .max(1);
+            let code: String = self.content.chars().take(code_budget).collect();
+            return format!("{header}{separator}{code}");
         }
         let mut parts: Vec<String> = Vec::new();
         parts.push(format!("File_name: {}", self.file_name));
@@ -901,6 +908,8 @@ mod tests {
             dependencies: Vec::new(),
             created_at: now_iso(),
             keep_whole: false,
+            start_line: 0,
+            end_line: 0,
             kind: CodeChunkKind::Python(PythonFields {
                 function_name: Some("describe".into()),
                 parameters: vec![
@@ -940,6 +949,8 @@ mod tests {
             dependencies: Vec::new(),
             created_at: now_iso(),
             keep_whole: false,
+            start_line: 0,
+            end_line: 0,
             kind: CodeChunkKind::Python(PythonFields {
                 function_name: Some("describe".into()),
                 return_type: Some("dict[str, object]".into()),

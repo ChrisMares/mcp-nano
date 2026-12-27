@@ -150,6 +150,26 @@ pub fn resolve_by_name<'a>(
     let kinds = allowed_target_kinds(uref.reference_kind);
     let raw = uref.reference_name.as_str();
 
+    for candidate in &uref.candidates {
+        if candidate == crate::services::graph::extract::JSX_RENDER_MARKER || candidate.is_empty() {
+            continue;
+        }
+        if let Some(indices) = idx.nodes_by_qname.get(candidate) {
+            let filtered: Vec<&GraphNode> = indices
+                .iter()
+                .map(|&i| &idx.nodes[i])
+                .filter(|n| {
+                    n.id != uref.from_node_id
+                        && kinds.contains(&n.kind)
+                        && same_language_family(&n.language, &uref.language)
+                })
+                .collect();
+            if let Some(best) = pick_best(&filtered, uref) {
+                return Some((best, EdgeProvenance::Heuristic));
+            }
+        }
+    }
+
     if let Some(indices) = idx.nodes_by_qname.get(raw) {
         let filtered: Vec<&GraphNode> = indices
             .iter()
@@ -195,13 +215,11 @@ pub fn resolve_by_name<'a>(
         return None;
     }
 
+    // Dotted member calls (`obj.get()`, `logger.info()`) must resolve via
+    // imports/same-file/qname matches above; falling back to a global bare-tail
+    // Method lookup invents cross-file edges to unrelated methods.
     if raw.contains('.') {
-        if uref.reference_kind != EdgeKind::Calls {
-            return None;
-        }
-        let tail = reference_name_tail(raw);
-        return find_best_candidate(uref, tail, &[NodeKind::Method], idx)
-            .map(|n| (n, EdgeProvenance::Heuristic));
+        return None;
     }
 
     let tail = reference_name_tail(raw);

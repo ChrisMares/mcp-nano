@@ -9,8 +9,10 @@ import {
   deleteWebsite,
   deleteWebsiteGroup,
   clearWebsites,
+  openGraphViewer,
 } from "@/utils/apicalls";
 import { Trash } from "@/icons";
+import { Network } from "lucide-react";
 import PageHead from "@/components/shared/PageHead";
 import type { UserFiles, WebsiteItem } from "@/types/embed";
 import {
@@ -19,6 +21,7 @@ import {
   btnIconDelete,
   btnCancel,
   btnConfirm,
+  btnCopy,
   modalOverlay,
   modalPanel,
   confirmInput,
@@ -27,6 +30,8 @@ import {
   alertError,
 } from "@/styles/classes";
 import { formatBytes } from "@/utils/format-bytes";
+import { errorMessage, isBackendReady } from "@/lib/utils";
+import { useBackendStatus } from "@/hooks/use-backend-status";
 
 interface ItemDeleteTarget {
   type: "repo" | "document" | "website";
@@ -74,15 +79,15 @@ const DataManagement: React.FC = () => {
   const [typeConfirmText, setTypeConfirmText] = useState("");
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+  const backendStatus = useBackendStatus();
+  const backendReady = isBackendReady(backendStatus);
 
   const fetchFiles = useCallback(async () => {
     try {
       const res = await getFiles();
       setUserFiles(res);
     } catch (err) {
-      setError(`Failed to load files: ${String(err)}`);
-    } finally {
-      setLoading(false);
+      setError(`Failed to load files: ${errorMessage(err)}`);
     }
   }, []);
 
@@ -91,14 +96,30 @@ const DataManagement: React.FC = () => {
       const res = await getWebsites();
       setWebsites(res.websites ?? []);
     } catch (err) {
-      setError(`Failed to load websites: ${String(err)}`);
+      setError(`Failed to load websites: ${errorMessage(err)}`);
     }
   }, []);
 
   useEffect(() => {
-    fetchFiles();
-    fetchWebsites();
-  }, [fetchFiles, fetchWebsites]);
+    if (!backendReady) return;
+    let cancelled = false;
+    setLoading(true);
+    void Promise.all([fetchFiles(), fetchWebsites()]).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [backendReady, fetchFiles, fetchWebsites]);
+
+  const handleOpenGraph = async (repoName: string) => {
+    setError(null);
+    try {
+      await openGraphViewer({ repo: repoName });
+    } catch (err) {
+      setError(errorMessage(err, "Failed to open graph viewer"));
+    }
+  };
 
   const runDelete = async (
     key: string,
@@ -113,7 +134,7 @@ const DataManagement: React.FC = () => {
       await deleteAction();
       succeeded = true;
     } catch (err) {
-      setError(`Delete failed: ${String(err)}`);
+      setError(`Delete failed: ${errorMessage(err)}`);
     } finally {
       setDeletingKey(null);
       close();
@@ -165,7 +186,10 @@ const DataManagement: React.FC = () => {
       kind: "collection",
       key: collection,
       title: `Delete All ${label}`,
-      message: "You are about to delete your entire collection.",
+      message:
+        collection === "general"
+          ? "You are about to delete all documents in the general collection. Websites are stored separately and are preserved."
+          : "You are about to delete your entire codebase collection, including all repositories and their embeddings.",
     });
 
   const openGroupDelete = (groupName: string) =>
@@ -259,13 +283,24 @@ const DataManagement: React.FC = () => {
                         </td>
                         <td className={`${cellBase} text-muted-foreground whitespace-nowrap`}>{formatDate(repo.created_at ?? "")}</td>
                         <td className={`${cellBase} text-right`}>
-                          <button
-                            onClick={() => setItemDeleteTarget({ type: "repo", id: repo.repo_name, displayName: repo.repo_name })}
-                            disabled={deletingKey === `repo:${repo.repo_name}`}
-                            className={btnIconDelete}
-                          >
-                            {deletingKey === `repo:${repo.repo_name}` ? "..." : <Trash />}
-                          </button>
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenGraph(repo.repo_name)}
+                              className={btnCopy}
+                              title={`Open ${repo.repo_name} in Code Graph viewer`}
+                            >
+                              <Network size={14} />
+                              Graph
+                            </button>
+                            <button
+                              onClick={() => setItemDeleteTarget({ type: "repo", id: repo.repo_name, displayName: repo.repo_name })}
+                              disabled={deletingKey === `repo:${repo.repo_name}`}
+                              className={btnIconDelete}
+                            >
+                              {deletingKey === `repo:${repo.repo_name}` ? "..." : <Trash />}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}

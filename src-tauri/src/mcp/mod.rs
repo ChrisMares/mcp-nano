@@ -21,6 +21,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
+use crate::services::graph::GraphService;
 use crate::services::rag::RagService;
 
 pub const DEFAULT_MCP_PORT: u16 = 18651;
@@ -89,6 +90,7 @@ fn pick_port() -> Result<u16, String> {
 
 impl McpAppState {
     pub fn new(pool: sqlx::SqlitePool, rag: Arc<RagService>) -> Self {
-        Self { pool, rag }
+        let graph = Arc::new(GraphService::new(pool.clone()));
+        Self { pool, rag, graph }
     }
 }

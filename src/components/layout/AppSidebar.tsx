@@ -4,6 +4,7 @@ import { ExternalLink, LayoutDashboard, Network } from "lucide-react";
 import { FolderIcon, ChatIcon, PlugIn } from "@/icons";
 import BlockLogo from "@/components/shared/BlockLogo";
 import { openGraphViewer } from "@/utils/apicalls";
+import { errorMessage } from "@/lib/utils";
 
 type NavItem = {
   name: string;
@@ -57,7 +58,7 @@ const AppSidebar: React.FC = () => {
     try {
       await openGraphViewer();
     } catch (err) {
-      setGraphError(err instanceof Error ? err.message : String(err));
+      setGraphError(errorMessage(err, "Failed to open graph viewer"));
     }
   };
 
@@ -89,14 +90,7 @@ const AppSidebar: React.FC = () => {
                     <span className="menu-item-icon-size menu-item-icon-active">{nav.icon}</span>
                     <span className="menu-item-text">{nav.name}</span>
                   </div>
-                ) : (
-                  nav.path && (
-                    <Link to={nav.path} className={`menu-item group ${isActive(nav.path) ? "menu-item-active" : "menu-item-inactive"}`}>
-                      <span className={`menu-item-icon-size ${isActive(nav.path) ? "menu-item-icon-active" : "menu-item-icon-inactive"}`}>{nav.icon}</span>
-                      <span className="menu-item-text">{nav.name}</span>
-                    </Link>
-                  )
-                )}
+                ) : null}
                 {nav.subItems && (
                   <ul className="mt-2 space-y-1 ml-8">
                     {nav.subItems.map((sub) => (

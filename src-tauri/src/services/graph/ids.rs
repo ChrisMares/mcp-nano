@@ -2,8 +2,25 @@ use sha2::{Digest, Sha256};
 
 use super::types::NodeKind;
 
+fn escape_component(value: &str) -> String {
+    value.replace('%', "%25").replace(':', "%3A")
+}
+
 pub fn file_node_id(repo_name: &str, file_path: &str) -> String {
-    format!("file:{repo_name}:{file_path}")
+    if repo_name.contains(':') || file_path.contains(':') {
+        format!(
+            "file:{}:{}",
+            escape_component(repo_name),
+            escape_component(file_path)
+        )
+    } else {
+        format!("file:{repo_name}:{file_path}")
+    }
+}
+
+fn hash_component(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
 }
 
 pub fn node_id(
@@ -14,16 +31,26 @@ pub fn node_id(
     line: i64,
 ) -> String {
     let kind_str = kind.as_str();
+    let line_str = line.to_string();
     let mut hasher = Sha256::new();
-    hasher.update(repo_name.as_bytes());
-    hasher.update(b":");
-    hasher.update(file_path.as_bytes());
-    hasher.update(b":");
-    hasher.update(kind_str.as_bytes());
-    hasher.update(b":");
-    hasher.update(name.as_bytes());
-    hasher.update(b":");
-    hasher.update(line.to_string().as_bytes());
+    if [repo_name, file_path, kind_str, name, line_str.as_str()]
+        .iter()
+        .any(|part| part.contains(':'))
+    {
+        for part in [repo_name, file_path, kind_str, name, line_str.as_str()] {
+            hash_component(&mut hasher, part);
+        }
+    } else {
+        hasher.update(repo_name.as_bytes());
+        hasher.update(b":");
+        hasher.update(file_path.as_bytes());
+        hasher.update(b":");
+        hasher.update(kind_str.as_bytes());
+        hasher.update(b":");
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        hasher.update(line_str.as_bytes());
+    }
     let digest = hasher.finalize();
 
     let mut out = String::with_capacity(kind_str.len() + 1 + 32);
@@ -63,5 +90,23 @@ mod tests {
         assert_ne!(a, d);
         assert!(a.starts_with("function:"));
         assert_eq!(a.len(), "function:".len() + 32);
+    }
+
+    #[test]
+    fn delimiter_components_do_not_collide() {
+        assert_ne!(
+            file_node_id("a:b", "src/c.rs"),
+            file_node_id("a", "b:src/c.rs")
+        );
+        assert_eq!(
+            file_node_id("plain", "src/c.rs"),
+            "file:plain:src/c.rs"
+        );
+        let one = node_id("a:b", "src/c.rs", NodeKind::Function, "f", 1);
+        let two = node_id("a", "b:src/c.rs", NodeKind::Function, "f", 1);
+        assert_ne!(one, two);
+        let colon_name = node_id("repo", "src/c.rs", NodeKind::Function, "ns::f", 1);
+        let other = node_id("repo", "src/c.rs", NodeKind::Function, "ns:", 1);
+        assert_ne!(colon_name, other);
     }
 }

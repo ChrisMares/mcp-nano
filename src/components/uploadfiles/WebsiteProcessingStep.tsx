@@ -1,13 +1,22 @@
-import React, { useState, useMemo, useEffect, useCallback } from "react";
+import React, { useState, useMemo, useCallback } from "react";
 import { Globe, RefreshCw, AlertTriangle, Loader2, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown } from "lucide-react";
 import { btnPrimary, btnSecondary } from "@/styles/classes";
 import type { UrlTreeNode } from "@/types/embed";
 import PathTreeList from "@/components/uploadfiles/PathTreeList";
 
+interface ParsedUrlEntry {
+  url: string;
+  parsed: URL;
+}
+
 interface UrlGroup {
   hostname: string;
   isBaseDomain: boolean;
   urls: string[];
+}
+
+interface ParsedUrlGroup extends UrlGroup {
+  entries: ParsedUrlEntry[];
 }
 
 const MAX_PATH_SEGMENTS = 64;
@@ -21,14 +30,16 @@ interface Props {
   onStartAnother: () => void;
 }
 
-function sortUrls(urls: string[]): string[] {
-  return [...urls].sort((a, b) => {
-    const pa = new URL(a).pathname.replace(/\/$/, "");
-    const pb = new URL(b).pathname.replace(/\/$/, "");
-    const da = pa.split("/").filter(Boolean).length;
-    const db = pb.split("/").filter(Boolean).length;
+function pathDepth(pathname: string): number {
+  return pathname.replace(/\/$/, "").split("/").filter(Boolean).length;
+}
+
+function sortUrlEntries(entries: ParsedUrlEntry[]): ParsedUrlEntry[] {
+  return [...entries].sort((a, b) => {
+    const da = pathDepth(a.parsed.pathname);
+    const db = pathDepth(b.parsed.pathname);
     if (da !== db) return da - db;
-    return a.localeCompare(b);
+    return a.url.localeCompare(b.url);
   });
 }
 
@@ -45,44 +56,44 @@ function tryParseUrl(raw: string): URL | null {
   }
 }
 
-function buildUrlGroups(urls: string[], baseUrl: string): UrlGroup[] {
-  const parsedUrls = urls.flatMap((url) => {
-    const parsed = tryParseUrl(url);
-    return parsed ? [{ url, hostname: parsed.hostname }] : [];
-  });
-  if (parsedUrls.length === 0) return [];
-  const baseHostname = tryParseUrl(baseUrl)?.hostname ?? parsedUrls[0].hostname;
+function buildUrlGroups(entries: ParsedUrlEntry[], baseUrl: string): ParsedUrlGroup[] {
+  if (entries.length === 0) return [];
+  const baseHostname = tryParseUrl(baseUrl)?.hostname ?? entries[0].parsed.hostname;
 
-  const groups = new Map<string, string[]>();
-  for (const { url, hostname } of parsedUrls) {
+  const groups = new Map<string, ParsedUrlEntry[]>();
+  for (const entry of entries) {
+    const { hostname } = entry.parsed;
     if (!groups.has(hostname)) groups.set(hostname, []);
-    groups.get(hostname)!.push(url);
+    groups.get(hostname)!.push(entry);
   }
 
-  const result: UrlGroup[] = [];
+  const toGroup = (hostname: string, isBaseDomain: boolean): ParsedUrlGroup => {
+    const sorted = sortUrlEntries(groups.get(hostname) ?? []);
+    return {
+      hostname,
+      isBaseDomain,
+      entries: sorted,
+      urls: sorted.map((entry) => entry.url),
+    };
+  };
 
+  const result: ParsedUrlGroup[] = [];
   if (groups.has(baseHostname)) {
-    result.push({ hostname: baseHostname, isBaseDomain: true, urls: sortUrls(groups.get(baseHostname)!) });
+    result.push(toGroup(baseHostname, true));
     groups.delete(baseHostname);
   }
-
   for (const hostname of [...groups.keys()].sort()) {
-    result.push({ hostname, isBaseDomain: false, urls: sortUrls(groups.get(hostname)!) });
+    result.push(toGroup(hostname, false));
   }
-
   return result;
 }
 
-function buildPathTree(urls: string[]): UrlTreeNode[] {
-  const root: UrlTreeNode = { segment: "", fullPath: "/", depth: 0, children: [], url: null };
+function buildPathTree(entries: ParsedUrlEntry[]): UrlTreeNode[] {
+  const root: UrlTreeNode = { segment: "", fullPath: "", depth: 0, children: [], url: null };
 
-  for (const url of urls) {
-    let pathname: string;
-    try {
-      pathname = new URL(url).pathname.replace(/\/$/, "") || "/";
-    } catch {
-      continue;
-    }
+  for (const { url, parsed } of entries) {
+    const origin = parsed.origin;
+    const pathname = parsed.pathname.replace(/\/$/, "") || "/";
     const segments = pathname === "/" ? [] : pathname.slice(1).split("/");
     const capped = segments.length > MAX_PATH_SEGMENTS
       ? [...segments.slice(0, MAX_PATH_SEGMENTS - 1), segments.slice(MAX_PATH_SEGMENTS - 1).join("/")]
@@ -90,10 +101,16 @@ function buildPathTree(urls: string[]): UrlTreeNode[] {
 
     let node = root;
     for (let i = 0; i < capped.length; i++) {
-      let child = node.children.find(c => c.segment === capped[i]);
+      let child = node.children.find((c) => c.segment === capped[i]);
       if (!child) {
         const childPath = "/" + capped.slice(0, i + 1).join("/");
-        child = { segment: capped[i], fullPath: childPath, depth: node.depth + 1, children: [], url: null };
+        child = {
+          segment: capped[i],
+          fullPath: `${origin}${childPath}`,
+          depth: node.depth + 1,
+          children: [],
+          url: null,
+        };
         node.children.push(child);
       }
       node = child;
@@ -104,85 +121,86 @@ function buildPathTree(urls: string[]): UrlTreeNode[] {
   return root.children;
 }
 
-function collectLeafUrls(nodes: UrlTreeNode[]): string[] {
-  const urls: string[] = [];
-  for (const node of nodes) {
-    if (node.url) urls.push(node.url);
-    if (node.children.length > 0) urls.push(...collectLeafUrls(node.children));
-  }
-  return urls;
-}
-
-function collectBranchPaths(nodes: UrlTreeNode[]): string[] {
-  const paths: string[] = [];
+function collectBranchData(
+  nodes: UrlTreeNode[],
+  branchLeaves: Map<string, string[]>,
+  allBranchPaths: string[],
+  defaultCollapsedPaths: string[],
+): string[] {
+  const leaves: string[] = [];
   for (const node of nodes) {
     if (node.children.length > 0) {
-      paths.push(node.fullPath);
-      paths.push(...collectBranchPaths(node.children));
+      allBranchPaths.push(node.fullPath);
+      if (node.depth >= 2) defaultCollapsedPaths.push(node.fullPath);
+      const childLeaves = collectBranchData(
+        node.children,
+        branchLeaves,
+        allBranchPaths,
+        defaultCollapsedPaths,
+      );
+      branchLeaves.set(node.fullPath, childLeaves);
+      if (node.url) leaves.push(node.url);
+      for (const leaf of childLeaves) leaves.push(leaf);
+    } else if (node.url) {
+      leaves.push(node.url);
     }
   }
-  return paths;
-}
-
-function findNode(nodes: UrlTreeNode[], fullPath: string): UrlTreeNode | null {
-  for (const node of nodes) {
-    if (node.fullPath === fullPath) return node;
-    if (node.children.length > 0) {
-      const found = findNode(node.children, fullPath);
-      if (found) return found;
-    }
-  }
-  return null;
+  return leaves;
 }
 
 const WebsiteProcessingStep: React.FC<Props> = ({
   websiteUrl, crawledUrls, crawlError, embedJobId,
   onEmbed, onStartAnother,
 }) => {
-  const [checked, setChecked] = useState<Set<string>>(new Set());
-  const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(new Set());
-  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(new Set());
-
-  const validUrls = useMemo(
-    () => crawledUrls.filter((url) => tryParseUrl(url) !== null),
+  const parsedUrls = useMemo(
+    () =>
+      crawledUrls.flatMap((url) => {
+        const parsed = tryParseUrl(url);
+        return parsed ? [{ url, parsed }] : [];
+      }),
     [crawledUrls],
   );
+  const validUrls = useMemo(() => parsedUrls.map((entry) => entry.url), [parsedUrls]);
 
-  const urlGroups = useMemo(() => buildUrlGroups(validUrls, websiteUrl), [validUrls, websiteUrl]);
-
-  const { pathTrees, branchLeaves, allBranchPaths } = useMemo(() => {
+  const { urlGroups, pathTrees, branchLeaves, allBranchPaths, defaultCollapsedPaths } = useMemo(() => {
+    const groups = buildUrlGroups(parsedUrls, websiteUrl);
     const treeMap = new Map<string, UrlTreeNode[]>();
-    for (const group of urlGroups) {
-      treeMap.set(group.hostname, buildPathTree(group.urls));
-    }
-
     const leafMap = new Map<string, string[]>();
     const branchPaths: string[] = [];
-    for (const [, nodes] of treeMap) {
-      for (const bp of collectBranchPaths(nodes)) {
-        branchPaths.push(bp);
-        const node = findNode(nodes, bp);
-        if (node) leafMap.set(bp, collectLeafUrls(node.children));
-      }
+    const defaultCollapsed: string[] = [];
+
+    for (const group of groups) {
+      const tree = buildPathTree(group.entries);
+      treeMap.set(group.hostname, tree);
+      collectBranchData(tree, leafMap, branchPaths, defaultCollapsed);
     }
 
-    return { pathTrees: treeMap, branchLeaves: leafMap, allBranchPaths: branchPaths };
+    return {
+      urlGroups: groups.map(({ hostname, isBaseDomain, urls }) => ({ hostname, isBaseDomain, urls })),
+      pathTrees: treeMap,
+      branchLeaves: leafMap,
+      allBranchPaths: branchPaths,
+      defaultCollapsedPaths: defaultCollapsed,
+    };
+  }, [parsedUrls, websiteUrl]);
+
+  const initialCollapsedHosts = useMemo(() => {
+    if (urlGroups.length === 0) return new Set<string>();
+    const base = urlGroups[0].hostname;
+    return new Set(urlGroups.filter((group) => group.hostname !== base).map((group) => group.hostname));
   }, [urlGroups]);
 
-  useEffect(() => {
-    setChecked(new Set(validUrls));
-  }, [validUrls]);
+  const [checked, setChecked] = useState<Set<string>>(() => new Set(validUrls));
+  const [collapsedHosts, setCollapsedHosts] = useState<Set<string>>(() => new Set(initialCollapsedHosts));
+  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(() => new Set(defaultCollapsedPaths));
+  const [prevInput, setPrevInput] = useState({ crawledUrls, websiteUrl });
 
-  useEffect(() => {
-    if (urlGroups.length > 0) {
-      const base = urlGroups[0].hostname;
-      setCollapsedHosts(new Set(urlGroups.filter(g => g.hostname !== base).map(g => g.hostname)));
-    }
-    setCollapsedPaths(new Set(allBranchPaths.filter(p => {
-      const parts = p.split("/").filter(Boolean);
-      return parts.length >= 2;
-    })));
-  }, [urlGroups, allBranchPaths]);
+  if (prevInput.crawledUrls !== crawledUrls || prevInput.websiteUrl !== websiteUrl) {
+    setPrevInput({ crawledUrls, websiteUrl });
+    setChecked(new Set(validUrls));
+    setCollapsedHosts(new Set(initialCollapsedHosts));
+    setCollapsedPaths(new Set(defaultCollapsedPaths));
+  }
 
   const totalChecked = checked.size;
 
@@ -195,20 +213,19 @@ const WebsiteProcessingStep: React.FC<Props> = ({
   }, []);
 
   const toggleUrlSet = useCallback((urls: string[]) => {
-    const allChecked = urls.every(u => checked.has(u));
     setChecked(prev => {
+      const allChecked = urls.every(u => prev.has(u));
       const next = new Set(prev);
       for (const url of urls) {
         if (allChecked) next.delete(url); else next.add(url);
       }
       return next;
     });
-  }, [checked]);
+  }, []);
 
   const toggleAll = useCallback(() => {
-    const allChecked = checked.size === validUrls.length;
-    setChecked(allChecked ? new Set() : new Set(validUrls));
-  }, [checked, validUrls]);
+    setChecked(prev => (prev.size === validUrls.length ? new Set() : new Set(validUrls)));
+  }, [validUrls]);
 
   const toggleHostCollapse = useCallback((hostname: string) => {
     setCollapsedHosts(prev => {

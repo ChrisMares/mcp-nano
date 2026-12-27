@@ -129,14 +129,14 @@ impl RerankerModel {
         for chunk in pair_texts.chunks(batch_size.max(1)) {
             batch_idx += 1;
             let tok_start = Instant::now();
-            let mut encodings = Vec::with_capacity(chunk.len());
-            for doc in chunk {
-                let pair = self
-                    .tokenizer
-                    .encode((query_clipped.as_str(), doc.as_str()), true)
-                    .map_err(|e| anyhow!("tokenizer encode_pair failed: {e}"))?;
-                encodings.push(pair);
-            }
+            let pairs: Vec<(String, String)> = chunk
+                .iter()
+                .map(|doc| (query_clipped.clone(), doc.clone()))
+                .collect();
+            let encodings = self
+                .tokenizer
+                .encode_batch(pairs, true)
+                .map_err(|e| anyhow!("tokenizer encode_pair failed: {e}"))?;
             let seq_len = encodings
                 .iter()
                 .map(|e| e.get_ids().len().min(MAX_SEQ_LEN))

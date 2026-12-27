@@ -59,7 +59,7 @@ pub struct ResolutionIndex {
 impl ResolutionIndex {
     pub async fn load(store: &GraphStore, repo_name: &str) -> Result<Self> {
         let all_files = store.get_all_file_paths(repo_name).await?;
-        let nodes = store.get_all_nodes_by_repo(repo_name).await?;
+        let nodes = store.get_resolution_nodes_by_repo(repo_name).await?;
         let all_imports = store.get_all_imports_by_repo(repo_name).await?;
         Ok(Self::from_parts(all_files, nodes, all_imports))
     }
@@ -249,11 +249,26 @@ impl ResolutionIndex {
                 .clone();
 
             let Some(target_file) = target_file else {
-                if !is_wildcard && !imp.local_name.is_empty() {
+                if !imp.local_name.is_empty()
+                    && imp.local_name != "*"
+                    && imp.local_name != "**"
+                {
                     external_imports_by_file
                         .entry(imp.file_path.clone())
                         .or_default()
                         .insert(imp.local_name.clone());
+                }
+                if is_wildcard && !imp.source_specifier.starts_with('.') {
+                    if let Some(head) = imp
+                        .source_specifier
+                        .split(['/', '.'])
+                        .find(|segment| !segment.is_empty())
+                    {
+                        external_imports_by_file
+                            .entry(imp.file_path.clone())
+                            .or_default()
+                            .insert(head.to_string());
+                    }
                 }
                 continue;
             };
@@ -307,19 +322,6 @@ impl ResolutionIndex {
         idx.external_imports_by_file = external_imports_by_file;
         idx
     }
-}
-
-pub async fn resolve_repo(store: &GraphStore, repo_name: &str) -> Result<ResolutionSummary> {
-    let t0 = Instant::now();
-    let idx = Arc::new(ResolutionIndex::load(store, repo_name).await?);
-    let pending = store.get_pending_unresolved_refs(repo_name, None).await?;
-    let load_ms = t0.elapsed().as_millis();
-    info!(
-        "graph resolve_repo: repo={repo_name} nodes={} pending_refs={} load_ms={load_ms}",
-        idx.nodes.len(),
-        pending.len()
-    );
-    resolve_ref_list(store, repo_name, idx, pending).await
 }
 
 pub async fn resolve_extractions_in_memory(
@@ -507,24 +509,37 @@ pub async fn resolve_file_incremental(
         .unwrap_or_default();
 
     let mut importer_files: HashSet<String> = HashSet::new();
-    for (src_file, named_map) in &idx.named_imports_by_file {
-        if src_file == file_path {
-            continue;
+    let mut frontier: HashSet<String> = HashSet::from([file_path.to_string()]);
+    for _depth in 0..=4 {
+        let mut next: HashSet<String> = HashSet::new();
+        for (src_file, named_map) in &idx.named_imports_by_file {
+            if src_file == file_path || importer_files.contains(src_file) {
+                continue;
+            }
+            if named_map
+                .values()
+                .any(|list| list.iter().any(|r| frontier.contains(&r.target_file)))
+            {
+                next.insert(src_file.clone());
+            }
         }
-        if named_map
-            .values()
-            .any(|list| list.iter().any(|r| r.target_file == file_path))
-        {
+        for (src_file, wildcards) in &idx.wildcard_imports_by_file {
+            if src_file == file_path || importer_files.contains(src_file) {
+                continue;
+            }
+            if wildcards.iter().any(|r| {
+                r.import.local_name != "**" && frontier.contains(&r.target_file)
+            }) {
+                next.insert(src_file.clone());
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        for src_file in &next {
             importer_files.insert(src_file.clone());
         }
-    }
-    for (src_file, wildcards) in &idx.wildcard_imports_by_file {
-        if src_file == file_path {
-            continue;
-        }
-        if wildcards.iter().any(|r| r.target_file == file_path) {
-            importer_files.insert(src_file.clone());
-        }
+        frontier = next;
     }
 
     let mut retryable: Vec<UnresolvedRef> = Vec::new();
@@ -563,19 +578,6 @@ pub async fn resolve_file_incremental(
     }
 
     Ok(summary)
-}
-
-async fn resolve_ref_list(
-    store: &GraphStore,
-    repo_name: &str,
-    idx: Arc<ResolutionIndex>,
-    refs: Vec<UnresolvedRef>,
-) -> Result<ResolutionSummary> {
-    if refs.is_empty() {
-        return Ok(ResolutionSummary::default());
-    }
-    let mut existing_imports = store.get_existing_file_import_pairs(repo_name).await?;
-    resolve_ref_list_with_imports(store, idx, refs, &mut existing_imports).await
 }
 
 async fn resolve_ref_list_with_imports(

@@ -71,6 +71,8 @@ pub struct LayoutState {
     pub pinned: Vec<bool>,
     pub running: bool,
     pub temperature: f32,
+    degrees: Vec<usize>,
+    forces: Vec<Vec2>,
 }
 
 impl Default for LayoutState {
@@ -81,6 +83,8 @@ impl Default for LayoutState {
             pinned: Vec::new(),
             running: true,
             temperature: 1.0,
+            degrees: Vec::new(),
+            forces: Vec::new(),
         }
     }
 }
@@ -198,33 +202,38 @@ impl LayoutState {
             (0.72_f32, 16usize)
         };
 
-        let mut deg = vec![1usize; n];
+        self.degrees.clear();
+        self.degrees.resize(n, 1);
         for &(u, v) in edges {
             if u < n && v < n && u != v {
-                deg[u] += 1;
-                deg[v] += 1;
+                self.degrees[u] += 1;
+                self.degrees[v] += 1;
             }
         }
 
         let tree = QuadTree::build(&self.positions, max_depth);
         let positions = &self.positions;
-
-        let mut forces: Vec<Vec2> = (0..n)
-            .into_par_iter()
-            .map(|i| {
+        self.forces.clear();
+        self.forces.resize(n, Vec2::ZERO);
+        self.forces
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| {
                 let p = positions[i];
                 let mut f = tree.repulsion_force(p, repulsion_k, theta, softening_sq);
                 f -= p * gravity_k;
-                f
-            })
-            .collect();
+                *out = f;
+            });
 
         let hub_len_scale = 3.5_f32.powf(t);
+        let deg = &self.degrees;
+        let positions = &self.positions;
+        let forces = &mut self.forces;
         for &(u, v) in edges {
             if u == v || u >= n || v >= n {
                 continue;
             }
-            let delta = self.positions[v] - self.positions[u];
+            let delta = positions[v] - positions[u];
             let dist = delta.length().max(1.0);
             let dir = delta / dist;
             let hub_scale = (deg[u].max(deg[v]) as f32).sqrt();
@@ -239,19 +248,23 @@ impl LayoutState {
         }
 
         let mut max_move = 0.0_f32;
-        for (i, force) in forces.iter().enumerate().take(n) {
+        for i in 0..n {
             if self.pinned[i] {
                 self.velocities[i] = Vec2::ZERO;
                 continue;
             }
-            let mut vel = (self.velocities[i] + *force * 0.45) * damping;
+            let force = self.forces[i];
+            let mut vel = (self.velocities[i] + force * 0.45) * damping;
             let speed = vel.length();
-            if speed > max_step {
+            let step_len = if speed > max_step {
                 vel *= max_step / speed;
-            }
+                max_step
+            } else {
+                speed
+            };
             self.velocities[i] = vel;
             self.positions[i] += vel;
-            max_move = max_move.max(vel.length());
+            max_move = max_move.max(step_len);
         }
 
         self.temperature *= if n > 4000 { 0.96 } else { 0.988 };
@@ -378,10 +391,20 @@ impl QuadTree {
 
     fn repulsion_force(&self, target: Vec2, k: f32, theta: f32, softening_sq: f32) -> Vec2 {
         let mut force = Vec2::ZERO;
-        let mut stack = Vec::with_capacity(32);
-        stack.push(0usize);
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        let mut spill: Vec<usize> = Vec::new();
 
-        while let Some(idx) = stack.pop() {
+        while sp > 0 || !spill.is_empty() {
+            let idx = if sp > 0 {
+                sp -= 1;
+                stack[sp]
+            } else {
+                match spill.pop() {
+                    Some(i) => i,
+                    None => break,
+                }
+            };
             let node = &self.nodes[idx];
             if node.mass == 0.0 {
                 continue;
@@ -404,7 +427,12 @@ impl QuadTree {
                 force.y += (dy / dist) * mag;
             } else {
                 for child in node.children.into_iter().flatten() {
-                    stack.push(child);
+                    if sp < stack.len() {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        spill.push(child);
+                    }
                 }
             }
         }

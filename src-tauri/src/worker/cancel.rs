@@ -56,6 +56,18 @@ impl JobCancellation {
             None => false,
         }
     }
+
+    /// Fire every registered token (used during application shutdown).
+    pub fn cancel_all(&self) {
+        let tokens: Vec<CancellationToken> = self
+            .0
+            .lock()
+            .map(|map| map.values().cloned().collect())
+            .unwrap_or_default();
+        for token in tokens {
+            token.cancel();
+        }
+    }
 }
 
 /// Error returned by a task that stopped early because its job was cancelled.

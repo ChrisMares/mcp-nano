@@ -118,21 +118,24 @@ const RUST_TYPE_BUILTINS: &[&str] = &[
 
 pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
     let file_id: Rc<str> = Rc::from(ctx.file_id.as_str());
+    let var_types = collect_rust_var_types(ctx, root);
     let mut type_ids_by_scope: HashMap<(String, String), String> = HashMap::new();
     let mut type_ids_by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let mut deferred_impls: Vec<(Node<'_>, Rc<str>)> = Vec::new();
-    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>)> = vec![(root, file_id, None)];
+    let mut deferred_impls: Vec<(Node<'_>, Rc<str>, usize)> = Vec::new();
+    let mut stack: Vec<(Node<'_>, Rc<str>, Option<Rc<str>>, usize)> =
+        vec![(root, file_id, None, root.id())];
     let mut child_buf: Vec<Node<'_>> = Vec::new();
 
     for pass in 0..2 {
         if pass == 1 {
-            for (impl_node, scope_id) in deferred_impls.drain(..).rev() {
-                stack.push((impl_node, scope_id, None));
+            for (impl_node, scope_id, scope_key) in deferred_impls.drain(..).rev() {
+                stack.push((impl_node, scope_id, None, scope_key));
             }
         }
-        while let Some((node, scope_id, enclosing_type)) = stack.pop() {
+        while let Some((node, scope_id, enclosing_type, scope_key)) = stack.pop() {
             let mut next_scope = scope_id;
             let mut next_enclosing = enclosing_type;
+            let mut next_scope_key = scope_key;
             let mut children_parent: Option<Node<'_>> = Some(node);
 
             match node.kind() {
@@ -279,7 +282,7 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                 }
                 "impl_item" => {
                     if pass == 0 {
-                        deferred_impls.push((node, Rc::clone(&next_scope)));
+                        deferred_impls.push((node, Rc::clone(&next_scope), next_scope_key));
                         continue;
                     }
                     let target_type = node
@@ -375,6 +378,7 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                             extract_where_clauses(ctx, node, &fn_id, &name);
                             next_scope = Rc::from(fn_id);
                             next_enclosing = None;
+                            next_scope_key = node.id();
                             children_parent = node.child_by_field_name("body");
                         }
                     }
@@ -387,13 +391,19 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                                 || ref_name.contains("::");
                             let tail = ref_name.rsplit(['.', ':']).next().unwrap_or(&ref_name);
                             if is_self_or_path || !RUST_COMMON_CALLS.contains(&tail) {
+                                let mut candidates = Vec::new();
+                                if let Some((recv, member)) = ref_name.split_once('.') {
+                                    if let Some(ty) = var_types.get(next_scope_key, recv) {
+                                        candidates.push(format!("{ty}::{member}"));
+                                    }
+                                }
                                 ctx.add_ref(
                                     &next_scope,
                                     &ref_name,
                                     EdgeKind::Calls,
                                     ctx.line_of(&node),
                                     ctx.col_of(&node),
-                                    Vec::new(),
+                                    candidates,
                                 );
                             }
                         }
@@ -422,7 +432,12 @@ pub fn extract(ctx: &mut ExtractContext<'_>, root: Node<'_>) {
                 let mut cursor = parent.walk();
                 child_buf.extend(parent.named_children(&mut cursor));
                 for child in child_buf.drain(..).rev() {
-                    stack.push((child, Rc::clone(&next_scope), next_enclosing.clone()));
+                    stack.push((
+                        child,
+                        Rc::clone(&next_scope),
+                        next_enclosing.clone(),
+                        next_scope_key,
+                    ));
                 }
             }
         }
@@ -604,6 +619,127 @@ fn strip_rust_generics(raw: &str) -> String {
         rest.strip_prefix("mut ").unwrap_or(rest).trim().to_string()
     } else {
         stripped.to_string()
+    }
+}
+
+struct ScopedVarTypes {
+    by_scope: HashMap<usize, HashMap<String, String>>,
+    parent: HashMap<usize, usize>,
+}
+
+impl ScopedVarTypes {
+    fn get(&self, scope: usize, name: &str) -> Option<&str> {
+        let mut current = Some(scope);
+        while let Some(key) = current {
+            if let Some(vars) = self.by_scope.get(&key) {
+                if let Some(ty) = vars.get(name) {
+                    return Some(ty.as_str());
+                }
+            }
+            current = self.parent.get(&key).copied();
+        }
+        None
+    }
+}
+
+fn collect_rust_var_types(
+    ctx: &ExtractContext<'_>,
+    root: Node<'_>,
+) -> ScopedVarTypes {
+    let mut result = ScopedVarTypes {
+        by_scope: HashMap::new(),
+        parent: HashMap::new(),
+    };
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(root, root.id())];
+    while let Some((node, scope)) = stack.pop() {
+        let mut current_scope = scope;
+        if matches!(node.kind(), "function_item" | "function_signature_item") {
+            let key = node.id();
+            if key != scope {
+                result.parent.insert(key, scope);
+            }
+            current_scope = key;
+        }
+        match node.kind() {
+            "let_declaration" => {
+                if let Some(pattern) = node.child_by_field_name("pattern") {
+                    if pattern.kind() == "identifier" {
+                        let var = ctx.text(&pattern).to_string();
+                        if var != "_" {
+                            let ty = node
+                                .child_by_field_name("type")
+                                .map(|t| strip_rust_generics(&ctx.text(&t)))
+                                .or_else(|| {
+                                    node.child_by_field_name("value")
+                                        .and_then(|v| infer_rust_expr_type(ctx, v))
+                                });
+                            if let Some(ty) = ty.filter(|t| !t.is_empty()) {
+                                result
+                                    .by_scope
+                                    .entry(current_scope)
+                                    .or_default()
+                                    .insert(var, ty);
+                            }
+                        }
+                    }
+                }
+            }
+            "parameter" => {
+                if let (Some(pattern), Some(ty)) = (
+                    node.child_by_field_name("pattern"),
+                    node.child_by_field_name("type"),
+                ) {
+                    if pattern.kind() == "identifier" {
+                        let var = ctx.text(&pattern).to_string();
+                        let ty = strip_rust_generics(&ctx.text(&ty));
+                        if !var.is_empty() && !ty.is_empty() {
+                            result
+                                .by_scope
+                                .entry(current_scope)
+                                .or_default()
+                                .insert(var, ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, current_scope));
+        }
+    }
+    result
+}
+
+fn infer_rust_expr_type(ctx: &ExtractContext<'_>, expr: Node<'_>) -> Option<String> {
+    match expr.kind() {
+        "identifier" => {
+            let name = ctx.text(&expr);
+            if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        }
+        "struct_expression" => expr
+            .child_by_field_name("name")
+            .map(|n| strip_rust_generics(&ctx.text(&n)))
+            .filter(|s| !s.is_empty()),
+        "call_expression" => {
+            let func = expr.child_by_field_name("function")?;
+            let raw = strip_rust_generics(&ctx.text(&func));
+            let parts: Vec<&str> = raw
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() >= 2 && matches!(*parts.last()?, "new" | "default") {
+                Some(parts[parts.len() - 2].to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 

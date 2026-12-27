@@ -1,8 +1,9 @@
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { Copy, Check, ChevronsDownUp, ChevronsUpDown, Network } from "lucide-react";
 import { JsonView, collapseAllNested, allExpanded, darkStyles, defaultStyles } from "react-json-view-lite";
 import "react-json-view-lite/dist/index.css";
 import { btnCopy } from "@/styles/classes";
+import { errorMessage } from "@/lib/utils";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { openGraphViewer } from "@/utils/apicalls";
 import type { RagResponse } from "@/types/rag";
@@ -15,6 +16,7 @@ interface Props {
 const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [graphError, setGraphError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const copyTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -31,13 +33,29 @@ const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
     if (next) setTimeout(() => scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }), 50);
   };
 
-  const topGraphTarget = data?.results
-    .map((item) => {
+  const topGraphTarget = useMemo(() => {
+    const candidates = [...(data?.results ?? []), ...(data?.related ?? [])];
+    for (const item of candidates) {
       const nodeId = typeof item.metadata?.node_id === "string" ? item.metadata.node_id : "";
+      if (!nodeId) continue;
       const repo = typeof item.metadata?.repo_name === "string" ? item.metadata.repo_name : undefined;
-      return nodeId ? { nodeId, repo } : null;
-    })
-    .find((entry) => entry !== null);
+      return { nodeId, repo };
+    }
+    return null;
+  }, [data]);
+
+  const handleOpenGraph = async () => {
+    if (!topGraphTarget) return;
+    setGraphError(null);
+    try {
+      await openGraphViewer({
+        repo: topGraphTarget.repo,
+        nodeId: topGraphTarget.nodeId,
+      });
+    } catch (err) {
+      setGraphError(errorMessage(err, "Failed to open graph viewer"));
+    }
+  };
 
   return (
     <div>
@@ -47,12 +65,7 @@ const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
           <div className="flex items-center gap-2">
             {topGraphTarget && (
               <button
-                onClick={() =>
-                  void openGraphViewer({
-                    repo: topGraphTarget.repo,
-                    nodeId: topGraphTarget.nodeId,
-                  })
-                }
+                onClick={() => void handleOpenGraph()}
                 className={btnCopy}
                 title="Open top result in native Code Graph viewer"
               >
@@ -71,6 +84,11 @@ const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
           </div>
         )}
       </div>
+      {graphError && (
+        <p className="mb-2 text-xs text-destructive" role="alert">
+          {graphError}
+        </p>
+      )}
       <div ref={scrollRef} className="border border-border rounded-lg bg-muted/30 max-h-[500px] overflow-y-auto">
         {data ? (
           <div className="p-4 text-sm font-mono">

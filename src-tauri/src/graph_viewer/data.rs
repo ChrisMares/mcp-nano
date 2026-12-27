@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -146,7 +146,7 @@ impl DataBridge {
         std::thread::Builder::new()
             .name("graph-viewer-data".into())
             .spawn(move || {
-                let mut backlog: Vec<DataRequest> = Vec::new();
+                let mut backlog: VecDeque<DataRequest> = VecDeque::new();
                 loop {
                     let next_req = if backlog.is_empty() {
                         match req_rx.recv() {
@@ -154,11 +154,14 @@ impl DataBridge {
                             Err(_) => break,
                         }
                     } else {
-                        backlog.remove(0)
+                        match backlog.pop_front() {
+                            Some(r) => r,
+                            None => continue,
+                        }
                     };
 
                     while let Ok(more) = req_rx.try_recv() {
-                        backlog.push(more);
+                        backlog.push_back(more);
                     }
 
                     let req = if matches!(next_req, DataRequest::LoadFiltered { .. }) {
@@ -166,7 +169,7 @@ impl DataBridge {
                             .iter()
                             .rposition(|r| matches!(r, DataRequest::LoadFiltered { .. }))
                         {
-                            let latest = backlog.remove(last_pos);
+                            let latest = backlog.remove(last_pos).unwrap();
                             backlog.retain(|r| !matches!(r, DataRequest::LoadFiltered { .. }));
                             latest
                         } else {
@@ -177,8 +180,19 @@ impl DataBridge {
                             .iter()
                             .rposition(|r| matches!(r, DataRequest::LoadRepoCounts { .. }))
                         {
-                            let latest = backlog.remove(last_pos);
+                            let latest = backlog.remove(last_pos).unwrap();
                             backlog.retain(|r| !matches!(r, DataRequest::LoadRepoCounts { .. }));
+                            latest
+                        } else {
+                            next_req
+                        }
+                    } else if matches!(next_req, DataRequest::LoadNodeDetails { .. }) {
+                        if let Some(last_pos) = backlog
+                            .iter()
+                            .rposition(|r| matches!(r, DataRequest::LoadNodeDetails { .. }))
+                        {
+                            let latest = backlog.remove(last_pos).unwrap();
+                            backlog.retain(|r| !matches!(r, DataRequest::LoadNodeDetails { .. }));
                             latest
                         } else {
                             next_req
@@ -209,7 +223,11 @@ impl DataBridge {
 pub async fn open_readonly_graph(db_path: &Path) -> Result<GraphService> {
     let options = SqliteConnectOptions::new()
         .filename(db_path)
-        .read_only(true);
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .pragma("cache_size", "-32000")
+        .pragma("temp_store", "MEMORY")
+        .pragma("mmap_size", "268435456");
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(options)
@@ -331,7 +349,11 @@ pub async fn handle_request(
             };
 
             match res {
-                Ok(subgraph) => {
+                Ok(mut subgraph) => {
+                    let _ = graph
+                        .store()
+                        .attach_semantics_to_map(&mut subgraph.nodes)
+                        .await;
                     let title = if trimmed.is_empty() {
                         repo.clone()
                     } else {
@@ -355,14 +377,20 @@ pub async fn handle_request(
             depth,
             seq,
         } => match load_neighborhood(graph, &node_id, mode, depth).await {
-            Ok((repo, title, subgraph)) => DataResponse::GraphLoaded {
-                repo,
-                title,
-                subgraph,
-                focus_node: Some(node_id),
-                is_overview: false,
-                seq,
-            },
+            Ok((repo, title, mut subgraph)) => {
+                let _ = graph
+                    .store()
+                    .attach_semantics_to_map(&mut subgraph.nodes)
+                    .await;
+                DataResponse::GraphLoaded {
+                    repo,
+                    title,
+                    subgraph,
+                    focus_node: Some(node_id),
+                    is_overview: false,
+                    seq,
+                }
+            }
             Err(e) => DataResponse::Error(format!("Failed to traverse node: {e:#}")),
         },
         DataRequest::LoadPath {
@@ -606,27 +634,41 @@ pub fn fuzzy_match_node(query: &str, node: &GraphNode) -> Option<i32> {
         return Some(0);
     }
 
+    let name_lower = node.name.to_lowercase();
+    let qname_lower = if node.kind != NodeKind::File {
+        Some(node.qualified_name.to_lowercase())
+    } else {
+        None
+    };
+    let path_lower = node.file_path.to_lowercase();
+    let segments: Vec<(&str, String)> = node
+        .file_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| (s, s.to_lowercase()))
+        .collect();
+
     let mut total = 0i32;
     for tok in &tokens {
         let mut best: Option<i32> = None;
-        if let Some(s) = fuzzy_score_token(tok, &node.name) {
+        if let Some(s) = fuzzy_score_lower(tok, &node.name, &name_lower) {
             best = Some(best.map_or(s + 220, |cur| cur.max(s + 220)));
         }
         if tok.contains('/') {
-            if let Some(s) = fuzzy_score_token(tok, &node.file_path) {
+            if let Some(s) = fuzzy_score_lower(tok, &node.file_path, &path_lower) {
                 best = Some(best.map_or(s + 80, |cur| cur.max(s + 80)));
             }
         } else {
-            if node.kind != NodeKind::File {
-                if let Some(s) = fuzzy_score_token(tok, &node.qualified_name) {
+            if let Some(qn_lower) = qname_lower.as_deref() {
+                if let Some(s) =
+                    fuzzy_score_lower(tok, &node.qualified_name, qn_lower)
+                {
                     best = Some(best.map_or(s + 120, |cur| cur.max(s + 120)));
                 }
             }
-            for seg in node.file_path.split('/') {
-                if !seg.is_empty() {
-                    if let Some(s) = fuzzy_score_token(tok, seg) {
-                        best = Some(best.map_or(s + 40, |cur| cur.max(s + 40)));
-                    }
+            for (seg, seg_lower) in &segments {
+                if let Some(s) = fuzzy_score_lower(tok, seg, seg_lower) {
+                    best = Some(best.map_or(s + 40, |cur| cur.max(s + 40)));
                 }
             }
         }
@@ -636,10 +678,14 @@ pub fn fuzzy_match_node(query: &str, node: &GraphNode) -> Option<i32> {
 }
 
 pub fn fuzzy_score_token(token_lower: &str, candidate: &str) -> Option<i32> {
+    let cand_lower = candidate.to_lowercase();
+    fuzzy_score_lower(token_lower, candidate, &cand_lower)
+}
+
+fn fuzzy_score_lower(token_lower: &str, candidate: &str, cand_lower: &str) -> Option<i32> {
     if token_lower.is_empty() {
         return Some(0);
     }
-    let cand_lower = candidate.to_lowercase();
     if cand_lower == token_lower {
         return Some(1000);
     }
@@ -907,6 +953,10 @@ mod tests {
             return_type: None,
             updated_at: 0,
             metrics: crate::services::graph::NodeMetrics::default(),
+            semantic_cluster: None,
+            semantic_label: None,
+            semantic_x: None,
+            semantic_y: None,
         }
     }
 

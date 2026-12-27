@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use qdrant_client::qdrant::{
@@ -44,6 +45,7 @@ impl Include {
 #[derive(Clone)]
 pub struct QdrantService {
     client: Qdrant,
+    ensured_collections: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Remove the legacy `document` key from a point payload and return the
@@ -98,7 +100,10 @@ fn single_row(
 
 impl QdrantService {
     pub fn new(client: Qdrant) -> Self {
-        Self { client }
+        Self {
+            client,
+            ensured_collections: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     /// List all collection names.
@@ -120,17 +125,27 @@ impl QdrantService {
                 "collection '{name}' is not allowed for auto-create; allowed: {ALLOWED_COLLECTIONS:?}"
             ));
         }
-        let existing = self.list_collections().await?;
-        if existing.iter().any(|c| c == name) {
+        if self
+            .ensured_collections
+            .lock()
+            .map(|set| set.contains(name))
+            .unwrap_or(false)
+        {
             return Ok(true);
         }
-        self.client
-            .create_collection(crate::qdrant::hybrid_collection_builder(
-                name,
-                crate::qdrant::EMBEDDING_DIM,
-            ))
-            .await
-            .with_context(|| format!("create_collection({name})"))?;
+        let existing = self.list_collections().await?;
+        if !existing.iter().any(|c| c == name) {
+            self.client
+                .create_collection(crate::qdrant::hybrid_collection_builder(
+                    name,
+                    crate::qdrant::EMBEDDING_DIM,
+                ))
+                .await
+                .with_context(|| format!("create_collection({name})"))?;
+        }
+        if let Ok(mut set) = self.ensured_collections.lock() {
+            set.insert(name.to_string());
+        }
         Ok(true)
     }
 
@@ -152,7 +167,7 @@ impl QdrantService {
     /// same length. Sparse vectors are computed from `documents` via the
     /// supplied `Bm25Embedder`. The payload is the metadata only: chunk text
     /// already lives in `metadata.content` (documents) or `metadata.code`
-    /// (code), so it is not stored a second time.
+    /// (code); the text is not stored a second time.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_items(
         &self,

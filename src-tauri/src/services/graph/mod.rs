@@ -2,6 +2,7 @@ pub mod extract;
 pub mod ids;
 pub mod metrics;
 pub mod resolve;
+pub mod semantics;
 pub mod store;
 pub mod traverse;
 pub mod types;
@@ -170,11 +171,6 @@ impl GraphService {
         Ok(summary)
     }
 
-    pub async fn recompute_repo_metrics(&self, repo_name: &str) -> Result<()> {
-        let _write_guard = Self::write_lock().lock().await;
-        self.recompute_repo_metrics_unlocked(repo_name).await
-    }
-
     async fn recompute_repo_metrics_unlocked(&self, repo_name: &str) -> Result<()> {
         let nodes = self.store.get_all_nodes_by_repo(repo_name).await?;
         if nodes.is_empty() {
@@ -205,6 +201,7 @@ impl GraphService {
         Ok(file_name.to_string())
     }
 
+    #[cfg(test)]
     pub async fn replace_repo_extraction(
         &self,
         repo_name: &str,
@@ -215,6 +212,7 @@ impl GraphService {
             .await
     }
 
+    #[cfg(test)]
     pub async fn replace_file_extraction(
         &self,
         repo_name: &str,
@@ -233,7 +231,8 @@ impl GraphService {
 
     pub async fn delete_file(&self, repo_name: &str, file_path: &str) -> Result<()> {
         let _write_guard = Self::write_lock().lock().await;
-        self.store.delete_file(repo_name, file_path).await
+        self.store.delete_file(repo_name, file_path).await?;
+        self.recompute_repo_metrics_unlocked(repo_name).await
     }
 
     pub async fn clear_all(&self) -> Result<()> {
@@ -249,14 +248,17 @@ impl GraphService {
         self.store.list_repos().await
     }
 
+    #[cfg(test)]
     pub async fn load_file_graph(&self, repo_name: &str, max_nodes: usize) -> Result<Subgraph> {
         self.store.load_file_graph(repo_name, max_nodes).await
     }
 
+    #[cfg(test)]
     pub async fn load_symbol_graph(&self, repo_name: &str, max_nodes: usize) -> Result<Subgraph> {
         self.store.load_symbol_graph(repo_name, max_nodes).await
     }
 
+    #[cfg(test)]
     pub async fn search_nodes(
         &self,
         repo_name: &str,
@@ -264,16 +266,6 @@ impl GraphService {
         limit: usize,
     ) -> Result<Vec<GraphNode>> {
         self.store.search_nodes(repo_name, query, limit).await
-    }
-
-    pub async fn get_repo_kind_counts(
-        &self,
-        repo_name: &str,
-    ) -> Result<(
-        std::collections::HashMap<NodeKind, i64>,
-        std::collections::HashMap<EdgeKind, i64>,
-    )> {
-        self.store.get_repo_kind_counts(repo_name).await
     }
 
     pub async fn get_repo_kind_counts_filtered(
@@ -309,31 +301,6 @@ impl GraphService {
     ) -> Result<(Vec<GraphNode>, Vec<GraphEdge>)> {
         self.store
             .load_direct_connections(node_id, allowed_node_kinds, allowed_edge_kinds, depth)
-            .await
-    }
-
-    pub async fn load_filtered_graph(
-        &self,
-        repo_name: &str,
-        node_kind_groups: &[Vec<NodeKind>],
-        edge_kinds: &[EdgeKind],
-        max_nodes: usize,
-    ) -> Result<Subgraph> {
-        self.store
-            .load_filtered_graph(repo_name, node_kind_groups, edge_kinds, max_nodes)
-            .await
-    }
-
-    pub async fn load_filtered_graph_sorted(
-        &self,
-        repo_name: &str,
-        node_kind_groups: &[Vec<NodeKind>],
-        edge_kinds: &[EdgeKind],
-        max_nodes: usize,
-        sort_by: NodeSortBy,
-    ) -> Result<Subgraph> {
-        self.store
-            .load_filtered_graph_sorted(repo_name, node_kind_groups, edge_kinds, max_nodes, sort_by)
             .await
     }
 
@@ -426,6 +393,13 @@ impl GraphService {
         self.store.get_node_degree_summary(node_id).await
     }
 
+    pub async fn get_node_degree_summaries(
+        &self,
+        node_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, NodeDegreeSummary>> {
+        self.store.get_node_degree_summaries(node_ids).await
+    }
+
     pub async fn find_nodes_by_target(
         &self,
         allowed_repos: &[String],
@@ -450,16 +424,8 @@ impl GraphService {
         self.traverser.get_callees(node_id, max_depth).await
     }
 
-    pub async fn get_call_graph(&self, node_id: &str, depth: usize) -> Result<Subgraph> {
-        self.traverser.get_call_graph(node_id, depth).await
-    }
-
     pub async fn get_type_hierarchy(&self, node_id: &str) -> Result<Subgraph> {
         self.traverser.get_type_hierarchy(node_id).await
-    }
-
-    pub async fn find_usages(&self, node_id: &str) -> Result<Vec<RelatedNode>> {
-        self.traverser.find_usages(node_id).await
     }
 
     pub async fn get_impact_radius(&self, node_id: &str, max_depth: usize) -> Result<Subgraph> {
@@ -678,6 +644,10 @@ mod tests {
             return_type: None,
             updated_at: 1_700_000_000,
             metrics: NodeMetrics::default(),
+            semantic_cluster: None,
+            semantic_label: None,
+            semantic_x: None,
+            semantic_y: None,
         }
     }
 

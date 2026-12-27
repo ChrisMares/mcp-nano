@@ -4,17 +4,19 @@ pub mod tasks;
 
 pub use cancel::{is_job_cancelled, JobCancellation, JobCancelled};
 pub use progress::{
-    emit_job_cancelled, emit_job_event, noop_progress, progress_for_job, progress_for_job_with_app,
-    set_job_status, update_job_progress, JobProgressEvent, ProgressCallback, CANCELLED_MESSAGE,
+    emit_job_cancelled, emit_job_event, emit_job_finished, finish_job_running, noop_progress,
+    progress_for_job, progress_for_job_with_app, set_job_status, update_job_progress,
+    JobProgressEvent, ProgressCallback, CANCELLED_MESSAGE,
 };
 pub use tasks::{BoxedTaskFuture, TaskFn, TaskRegistry};
 
-use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Manager};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -35,6 +37,21 @@ const STALE_TIMEOUT_MINUTES: i64 = 15;
 
 /// Error message stored on jobs reclaimed by the stale timeout.
 const STALE_MESSAGE: &str = "Timed out: no progress update for 15 minutes";
+
+/// Maximum time shutdown waits for in-flight jobs to finish after their
+/// cancellation tokens fire.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn worker_notify() -> &'static Notify {
+    static WORKER_NOTIFY: OnceLock<Notify> = OnceLock::new();
+    WORKER_NOTIFY.get_or_init(Notify::new)
+}
+
+/// Wake the worker loop immediately after a job is enqueued or completes,
+/// avoiding the full poll-interval wait.
+pub fn notify_worker() {
+    worker_notify().notify_one();
+}
 
 /// Start the worker poll loop. Returns the `JoinHandle` of the loop task so
 /// the caller can `.await` it if desired (typically just left running until
@@ -69,8 +86,6 @@ async fn run_loop(
     app: Option<AppHandle>,
     cancellations: JobCancellation,
 ) {
-    use tokio::sync::Semaphore;
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS));
     let mut inflight: Vec<JoinHandle<()>> = Vec::new();
 
     loop {
@@ -109,11 +124,9 @@ async fn run_loop(
                     for job in jobs {
                         let pool = pool.clone();
                         let registry = registry.clone();
-                        let sem = sem.clone();
                         let app = app.clone();
                         let cancellations = cancellations.clone();
                         let task = tokio::spawn(async move {
-                            let _permit = sem.acquire_owned().await.expect("sem closed");
                             let job_id = job.job_id.clone();
                             info!(
                                 "worker starting job_id={job_id} task={:?} file={:?}",
@@ -160,17 +173,23 @@ async fn run_loop(
                                     "job_panic",
                                     &format!("job_id={job_id} {msg}"),
                                 );
-                                let _ = set_job_status(&pool, &job_id, "FAILED", None, Some(&msg))
-                                    .await;
-                                finish_failed_job(
-                                    &pool,
-                                    app.as_ref(),
-                                    &job,
-                                    &job_params(&job),
-                                    &msg,
+                                let transitioned = set_job_status(
+                                    &pool, &job_id, "FAILED", None, Some(&msg),
                                 )
-                                .await;
+                                .await
+                                .unwrap_or(false);
+                                if transitioned {
+                                    finish_failed_job(
+                                        &pool,
+                                        app.as_ref(),
+                                        &job,
+                                        &job_params(&job),
+                                        &msg,
+                                    )
+                                    .await;
+                                }
                             }
+                            notify_worker();
                         });
                         inflight.push(task);
                     }
@@ -179,21 +198,35 @@ async fn run_loop(
             }
         }
 
-        // Wait for the next poll interval or shutdown.
+        // Wait for the next poll interval, a wake signal, or shutdown.
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = worker_notify().notified() => {},
             _ = tokio::time::sleep(POLL_INTERVAL) => {},
         }
     }
 
-    // Graceful shutdown: reset any still-RUNNING jobs to PENDING so the next
-    // launch can pick them up.
+    // Graceful shutdown: flag running rows as pending so the next launch can
+    // pick them up, cancel per-job tokens so tasks stop early, and bound the
+    // drain wait so exit cannot hang forever.
     warn!(
-        "worker shutting down: awaiting {} inflight tasks",
+        "worker shutting down: stopping {} inflight tasks",
         inflight.len()
     );
-    for h in inflight {
-        let _ = h.await;
+    if let Err(e) = reset_running_to_pending(&pool).await {
+        error!("reset_running_to_pending before shutdown failed: {e:#}");
+    }
+    cancellations.cancel_all();
+    let drain = async {
+        for h in inflight {
+            let _ = h.await;
+        }
+    };
+    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain).await.is_err() {
+        warn!(
+            "worker shutdown drain timed out after {}s; remaining tasks were detached",
+            SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+        );
     }
     if let Err(e) = reset_running_to_pending(&pool).await {
         error!("reset_running_to_pending failed: {e:#}");
@@ -270,8 +303,10 @@ async fn run_job(
     // not overwrite it.
     if cancel.is_cancelled() || result.as_ref().err().is_some_and(is_job_cancelled) {
         // The stale-job reclaim cancels the token after marking the row
-        // FAILED and cleaning up; keep that outcome.
-        if job_row_status(pool, &job_id).await.as_deref() == Some("FAILED") {
+        // FAILED and cleaning up; shutdown resets the row to PENDING. Keep
+        // both outcomes instead of overwriting them with CANCELLED.
+        let status = job_row_status(pool, &job_id).await;
+        if matches!(status.as_deref(), Some("FAILED") | Some("PENDING")) {
             return;
         }
         finish_cancelled_job(pool, app.as_ref(), &job_id, &task_name, &file_name, &params).await;
@@ -281,32 +316,42 @@ async fn run_job(
     match result {
         Ok(msg) => {
             info!("worker: job {job_id} finished: {msg}");
-            if let Err(e) = update_job_progress(pool, &job_id, 100, None).await {
-                error!("final progress update failed for {job_id}: {e:#}");
-            }
-            if let Some(app) = app.as_ref() {
-                progress::emit_job_event(
-                    app,
-                    "job_finished",
-                    &progress::JobProgressEvent::new(
-                        job_id.clone(),
-                        100,
-                        "FINISHED",
-                        file_name.clone(),
-                        Some(msg.clone()),
-                    ),
+            let transitioned = match finish_job_running(pool, &job_id, Some(&msg)).await {
+                Ok(done) => done,
+                Err(e) => {
+                    error!("finishing job {job_id} failed: {e:#}");
+                    false
+                }
+            };
+            if !transitioned {
+                let status = job_row_status(pool, &job_id).await;
+                warn!(
+                    "worker: job {job_id} finished but row was no longer RUNNING (status={status:?})"
                 );
+                return;
             }
-            let _ = set_job_status(pool, &job_id, "FINISHED", Some(&msg), None).await;
             if let Err(e) = post_process_file_status(pool, &params, "completed", None).await {
                 error!("file_metadata status update failed for {job_id}: {e:#}");
+            }
+            if let Some(app) = app.as_ref() {
+                progress::emit_job_finished(app, &job_id, file_name.clone(), Some(msg));
             }
         }
         Err(e) => {
             let msg = format!("{e:#}");
             error!("worker: job {job_id} failed: {msg}");
-            let _ = set_job_status(pool, &job_id, "FAILED", None, Some(&msg)).await;
-            finish_failed_job(pool, app.as_ref(), &job, &params, &msg).await;
+            let transitioned =
+                set_job_status(pool, &job_id, "FAILED", None, Some(&msg))
+                    .await
+                    .unwrap_or(false);
+            if transitioned {
+                finish_failed_job(pool, app.as_ref(), &job, &params, &msg).await;
+            } else {
+                let status = job_row_status(pool, &job_id).await;
+                warn!(
+                    "worker: job {job_id} failed but row was no longer RUNNING (status={status:?})"
+                );
+            }
         }
     }
 }
@@ -416,8 +461,8 @@ async fn finish_cancelled_job(
     if let Some(app) = app {
         emit_job_cancelled(app, job_id, file_name.clone());
     }
-    info!("worker: job {job_id} cancelled and cleaned up");
     crate::write_ingest_breadcrumb("job_cancelled", &format!("job_id={job_id}"));
+    notify_worker();
 }
 
 /// Update `file_metadata.status` (and optionally `error_message`) for the
@@ -452,10 +497,9 @@ async fn post_process_file_status(
     Ok(())
 }
 
-/// Atomically claim up to `limit` PENDING jobs using `BEGIN IMMEDIATE` +
-/// `UPDATE ... RETURNING`. SQLite (3.35+) supports the `RETURNING` clause.
-/// Claimed jobs are set to RUNNING with `progress_percentage = 0` and
-/// `updated_at = now`.
+/// Atomically claim up to `limit` PENDING jobs with `UPDATE ... RETURNING`.
+/// SQLite (3.35+) supports the `RETURNING` clause. Claimed jobs are set to
+/// RUNNING with `progress_percentage = 0` and `updated_at = now`.
 async fn claim_jobs(pool: &SqlitePool, limit: usize) -> Result<Vec<JobStatus>> {
     if limit == 0 {
         return Ok(Vec::new());

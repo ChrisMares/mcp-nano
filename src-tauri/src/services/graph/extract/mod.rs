@@ -8,14 +8,14 @@ pub mod ts_js_react;
 use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::ids::{file_node_id, node_id};
 use super::types::{
     reference_name_tail, EdgeKind, EdgeProvenance, FileExtraction, GraphEdge, GraphFile,
     GraphImport, GraphNode, NodeKind, RefStatus, UnresolvedRef,
 };
-use crate::services::ingestion::code_chunker::Language;
+use crate::services::ingestion::code_chunker::{parse_source, Language};
 
 pub const JSX_RENDER_MARKER: &str = "jsx-render";
 
@@ -55,17 +55,25 @@ pub fn extract_file(
     if lang == Language::Sql || source.is_empty() {
         return FileExtraction::default();
     }
+    let Some(tree) = parse_source(lang, source) else {
+        return FileExtraction::default();
+    };
+    extract_file_from_tree(repo_name, file_path, lang, source, &tree)
+}
 
-    let mut parser = Parser::new();
-    if parser.set_language(&lang.tree_sitter_language()).is_err() {
+/// Extract graph nodes/edges from a tree already parsed with `lang`.
+pub fn extract_file_from_tree(
+    repo_name: &str,
+    file_path: &str,
+    lang: Language,
+    source: &str,
+    tree: &tree_sitter::Tree,
+) -> FileExtraction {
+    if lang == Language::Sql || source.is_empty() {
         return FileExtraction::default();
     }
 
     let bytes = source.as_bytes();
-    let Some(tree) = parser.parse(bytes, None) else {
-        return FileExtraction::default();
-    };
-
     let lang_str = language_label(lang, file_path);
     let mut ctx = ExtractContext::new(repo_name, file_path, lang_str, bytes);
     let root = tree.root_node();
@@ -150,6 +158,10 @@ impl<'a> ExtractContext<'a> {
             return_type: None,
             updated_at: now_ms,
             metrics: super::types::NodeMetrics::default(),
+            semantic_cluster: None,
+            semantic_label: None,
+            semantic_x: None,
+            semantic_y: None,
         };
 
         let mut seen_nodes = HashSet::new();
@@ -201,6 +213,78 @@ impl<'a> ExtractContext<'a> {
         Some(capped)
     }
 
+    pub fn docstring_of(&self, ts_node: &Node<'_>) -> Option<String> {
+        let text = std::str::from_utf8(self.source).ok()?;
+        let before = text.get(..ts_node.start_byte())?;
+        let mut collected: Vec<&str> = Vec::new();
+        for line in before.lines().rev().take(10) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if collected.is_empty() {
+                    continue;
+                }
+                break;
+            }
+            let is_doc = trimmed.starts_with("///")
+                || trimmed.starts_with("//!")
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/**")
+                || trimmed.starts_with('*')
+                || (trimmed.starts_with('#')
+                    && !trimmed.starts_with("#[")
+                    && !trimmed.starts_with("#!"));
+            let is_attribute = trimmed.starts_with("#[")
+                || trimmed.starts_with('@')
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+            if is_attribute {
+                continue;
+            }
+            if is_doc {
+                collected.push(
+                    trimmed
+                        .trim_start_matches(['/', '*', '#', ' '])
+                        .trim_end_matches("*/")
+                        .trim(),
+                );
+            } else {
+                break;
+            }
+        }
+        if collected.is_empty() {
+            return None;
+        }
+        collected.reverse();
+        let joined = collected.join(" ");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined.chars().take(300).collect())
+        }
+    }
+
+    pub fn type_parameters_of(&self, ts_node: &Node<'_>) -> Vec<String> {
+        let tp = ts_node
+            .child_by_field_name("type_parameters")
+            .or_else(|| ts_node.child_by_field_name("type_parameter_list"));
+        let Some(tp) = tp else {
+            return Vec::new();
+        };
+        let raw = self.text(&tp);
+        let inner = raw
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
+        if inner.is_empty() {
+            return Vec::new();
+        }
+        inner
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn add_node(
         &mut self,
@@ -231,6 +315,12 @@ impl<'a> ExtractContext<'a> {
         if self.seen_nodes.insert(id.clone()) {
             let node_metrics =
                 metrics::compute_node_ast_metrics(kind, name, ts_node, self.source);
+            let raw_text = self.text(ts_node);
+            let is_abstract = raw_text
+                .split_whitespace()
+                .take(4)
+                .any(|token| token == "abstract")
+                || raw_text.trim_start().starts_with("abstract ");
             self.nodes.push(GraphNode {
                 id: id.clone(),
                 repo_name: self.repo_name.clone(),
@@ -243,19 +333,23 @@ impl<'a> ExtractContext<'a> {
                 end_line: self.end_line_of(ts_node),
                 start_column: start_col,
                 end_column: self.end_col_of(ts_node),
-                docstring: None,
+                docstring: self.docstring_of(ts_node),
                 signature: self.signature_of(ts_node),
-                visibility: None,
+                visibility: Some(if is_exported { "public" } else { "private" }.to_string()),
                 is_exported,
                 is_default_export: false,
                 is_async,
                 is_static,
-                is_abstract: false,
+                is_abstract,
                 decorators,
-                type_parameters: Vec::new(),
+                type_parameters: self.type_parameters_of(ts_node),
                 return_type,
                 updated_at: self.now_ms,
                 metrics: node_metrics,
+                semantic_cluster: None,
+                semantic_label: None,
+                semantic_x: None,
+                semantic_y: None,
             });
             self.add_contains(parent_id, &id);
         }

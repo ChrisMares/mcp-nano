@@ -11,9 +11,11 @@
 //! The shared entry point is [`chunk_single_code_file`]: parse one file,
 //! dispatch by extension.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
-use tree_sitter::{Language as TsLanguage, Node, Parser};
+use tree_sitter::{Language as TsLanguage, Node, Parser, Tree};
 
 use super::types::{CodeChunk, DocumentChunk};
 
@@ -34,7 +36,7 @@ pub mod ts;
 /// Per-language dispatch enum. Avoids the higher-ranked trait-bound
 /// explosion that comes with `fn(Node<'_>, &[u8]) -> Vec<String>` function
 /// pointers; we dispatch on this enum via a match instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
     C,
     Cpp,
@@ -107,6 +109,29 @@ impl Language {
             Language::Sql => sql::extract_chunks(root, source, file_path, deps, database_name),
         }
     }
+}
+
+thread_local! {
+    static PARSERS: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
+}
+
+fn with_parser<R>(lang: Language, f: impl FnOnce(&mut Parser) -> R) -> R {
+    PARSERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let parser = map.entry(lang).or_insert_with(|| {
+            let mut parser = Parser::new();
+            if let Err(e) = parser.set_language(&lang.tree_sitter_language()) {
+                tracing::error!("tree-sitter parser init failed for {lang:?}: {e}");
+            }
+            parser
+        });
+        f(parser)
+    })
+}
+
+/// Parse `source` with a reusable per-thread parser for `lang`.
+pub fn parse_source(lang: Language, source: &str) -> Option<Tree> {
+    with_parser(lang, |parser| parser.parse(source.as_bytes(), None))
 }
 
 /// Map a file extension to its chunker `Language`. Returns `None` for
@@ -227,8 +252,30 @@ fn chunk_single_code_source(
     splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
     max_chunk_tokens: usize,
 ) -> Vec<CodeChunk> {
+    chunk_single_code_source_with_tree(
+        file_path,
+        source,
+        lang,
+        repo_name,
+        file_name_override,
+        splitter,
+        max_chunk_tokens,
+        None,
+    )
+}
+
+fn chunk_single_code_source_with_tree(
+    file_path: &Path,
+    source: &str,
+    lang: Option<Language>,
+    repo_name: &str,
+    file_name_override: Option<&str>,
+    splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
+    max_chunk_tokens: usize,
+    tree: Option<&Tree>,
+) -> Vec<CodeChunk> {
     let mut chunks: Vec<CodeChunk> = if let Some(lang) = lang {
-        chunk_with_language(file_path, source, lang)
+        chunk_with_language(file_path, source, lang, tree)
     } else {
         Vec::new()
     };
@@ -236,6 +283,8 @@ fn chunk_single_code_source(
     if chunks.is_empty() {
         chunks = chunk_generic_source(file_path, source, repo_name, splitter, max_chunk_tokens);
     }
+
+    assign_chunk_line_spans(&mut chunks, source);
 
     let final_name = file_name_override
         .map(|s| s.to_string())
@@ -254,7 +303,201 @@ fn chunk_single_code_source(
     chunks
 }
 
-fn chunk_with_language(file_path: &Path, source: &str, lang: Language) -> Vec<CodeChunk> {
+fn line_starts(source: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in source.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn line_for_byte(starts: &[usize], byte: usize) -> i64 {
+    match starts.binary_search(&byte) {
+        Ok(i) => i as i64 + 1,
+        Err(i) => i.max(1) as i64,
+    }
+}
+
+fn normalize_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') {
+        std::borrow::Cow::Owned(
+            text.replace("\r\n", "\n").replace('\r', "\n"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Leading synthetic `package`/`namespace` line (plus blank separator) that a
+/// chunker prepends to a chunk but that is not part of the node's source span.
+fn synthetic_prefix_lines(code: &str) -> (usize, &str) {
+    let mut offset = 0usize;
+    let mut lines_removed = 0usize;
+    let mut in_prefix = false;
+    for line in code.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_decl = (trimmed.starts_with("package ") || trimmed.starts_with("namespace "))
+            && trimmed.trim_end().ends_with(';');
+        if is_decl {
+            in_prefix = true;
+            offset += line.len();
+            lines_removed += 1;
+            continue;
+        }
+        if in_prefix && trimmed.trim().is_empty() {
+            offset += line.len();
+            lines_removed += 1;
+            continue;
+        }
+        break;
+    }
+    (lines_removed, &code[offset..])
+}
+
+fn assign_chunk_line_spans(chunks: &mut [CodeChunk], source: &str) {
+    let source_norm = normalize_newlines(source);
+    let source_norm = source_norm.as_ref();
+    let starts = line_starts(source_norm);
+    let source_lines: Vec<&str> = source_norm.split('\n').collect();
+    let trimmed_source_lines: Vec<&str> = source_lines.iter().map(|l| l.trim()).collect();
+    let mut line_index: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, line) in trimmed_source_lines.iter().enumerate() {
+        if !line.is_empty() {
+            line_index.entry(*line).or_default().push(i);
+        }
+    }
+    let mut cursor = 0usize;
+
+    for chunk in chunks.iter_mut() {
+        if chunk.code.is_empty() {
+            continue;
+        }
+        let code_norm = normalize_newlines(&chunk.code);
+        let code_norm = code_norm.as_ref();
+        let (prefix_lines, body) = synthetic_prefix_lines(code_norm);
+        let body = if prefix_lines > 0 && !body.trim().is_empty() {
+            body
+        } else {
+            code_norm
+        };
+
+        let find_exact = |needle: &str| {
+            source_norm
+                .get(cursor..)
+                .and_then(|rest| {
+                    rest.find(needle)
+                        .map(|p| (cursor + p, cursor + p + needle.len()))
+                })
+                .or_else(|| {
+                    source_norm
+                        .find(needle)
+                        .map(|p| (p, p + needle.len()))
+                })
+        };
+
+        if let Some((start, end)) = find_exact(body) {
+            chunk.start_line = line_for_byte(&starts, start);
+            let last = end.saturating_sub(1).max(start);
+            chunk.end_line = line_for_byte(&starts, last);
+            cursor = end;
+            continue;
+        }
+
+        // Fallback for chunks whose code was normalized, trimmed, or wrapped
+        // with synthetic headers: align a line sequence against the source.
+        let body_lines: Vec<&str> = body.split('\n').collect();
+        let trimmed_body: Vec<&str> = body_lines.iter().map(|l| l.trim()).collect();
+        let cursor_line = if starts.len() <= 1 {
+            0
+        } else {
+            (line_for_byte(&starts, cursor.min(source_norm.len())) as usize).saturating_sub(1)
+        };
+        let body_line_count = body
+            .trim_end_matches('\n')
+            .split('\n')
+            .count()
+            .max(1);
+        // (in_order, score, chunk_line_idx, source_line_idx)
+        let mut best: Option<(bool, usize, usize, usize)> = None;
+        for (ci, line) in trimmed_body.iter().enumerate() {
+            let line = *line;
+            if line.len() < 2 {
+                continue;
+            }
+            let Some(candidates) = line_index.get(line) else {
+                continue;
+            };
+            let after_cursor = candidates
+                .iter()
+                .copied()
+                .filter(|&si| si >= cursor_line)
+                .take(8);
+            let before_cursor = candidates
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&si| si < cursor_line)
+                .take(4);
+            for si in after_cursor.chain(before_cursor) {
+                let in_order = si >= cursor_line;
+                let mut score = 1usize;
+                let mut sj = si + 1;
+                for cl in trimmed_body.iter().skip(ci + 1) {
+                    if cl.is_empty() {
+                        continue;
+                    }
+                    while sj < trimmed_source_lines.len()
+                        && trimmed_source_lines[sj].is_empty()
+                    {
+                        sj += 1;
+                    }
+                    if sj < trimmed_source_lines.len() && trimmed_source_lines[sj] == *cl {
+                        score += 1;
+                        sj += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let better = match best {
+                    None => true,
+                    Some((best_in_order, best_score, best_ci, best_si)) => {
+                        score > best_score
+                            || (score == best_score
+                                && (in_order > best_in_order
+                                    || (in_order == best_in_order
+                                        && (si < best_si
+                                            || (si == best_si && ci < best_ci)))))
+                    }
+                };
+                if better {
+                    best = Some((in_order, score, ci, si));
+                }
+            }
+        }
+        if let Some((_in_order, _score, ci, si)) = best {
+            let start_line = si.saturating_sub(ci) as i64 + 1;
+            let start_line = start_line.max(1).min(source_lines.len() as i64);
+            let end_line = (start_line + body_line_count as i64 - 1)
+                .max(start_line)
+                .min(source_lines.len() as i64);
+            chunk.start_line = start_line;
+            chunk.end_line = end_line;
+            cursor = starts
+                .get(end_line as usize)
+                .copied()
+                .unwrap_or(source_norm.len());
+        }
+    }
+}
+
+fn chunk_with_language(
+    file_path: &Path,
+    source: &str,
+    lang: Language,
+    tree: Option<&Tree>,
+) -> Vec<CodeChunk> {
     let mut database_name: Option<String> = None;
     let processed_source: std::borrow::Cow<'_, str> = if lang == Language::Sql {
         let (clean, db) = helpers::sql_boilerplate(source, true);
@@ -264,27 +507,27 @@ fn chunk_with_language(file_path: &Path, source: &str, lang: Language) -> Vec<Co
         std::borrow::Cow::Borrowed(source)
     };
 
-    let mut parser = Parser::new();
-    if let Err(e) = parser.set_language(&lang.tree_sitter_language()) {
-        tracing::error!(
-            "tree-sitter parser init failed for {}: {e}",
-            file_path.display()
-        );
-        return Vec::new();
-    }
     if lang == Language::Sql {
-        return sql::parse_script(
-            &mut parser,
-            &processed_source,
-            file_path.to_str().unwrap_or(""),
-            database_name.as_deref(),
-        );
+        return with_parser(lang, |parser| {
+            sql::parse_script(
+                parser,
+                &processed_source,
+                file_path.to_str().unwrap_or(""),
+                database_name.as_deref(),
+            )
+        });
     }
     let source_bytes = processed_source.as_bytes();
-    let Some(tree) = parser.parse(source_bytes, None) else {
-        return Vec::new();
+    let owned_tree = if tree.is_none() {
+        match parse_source(lang, &processed_source) {
+            Some(parsed) => Some(parsed),
+            None => return Vec::new(),
+        }
+    } else {
+        None
     };
-    let root = tree.root_node();
+    let parsed_tree = tree.or(owned_tree.as_ref()).expect("tree or owned tree");
+    let root = parsed_tree.root_node();
     let deps = lang.extract_dependencies(root, source_bytes);
     lang.extract_chunks(
         root,
@@ -314,12 +557,11 @@ fn chunk_generic_source(
     splitter
         .chunks(code)
         .map(|c| {
-            CodeChunk::generic(
-                uuid::Uuid::new_v4().to_string(),
-                repo_name,
-                &file_name,
-                c.to_string(),
-            )
+            let id = super::code_chunker::helpers::generate_chunk_id(
+                file_path.to_str().unwrap_or(&file_name),
+                &format!("generic-{}", super::code_chunker::helpers::stable_hash8(c)),
+            );
+            CodeChunk::generic(id, repo_name, &file_name, c.to_string())
         })
         .collect()
 }
@@ -378,6 +620,37 @@ pub fn code_chunks_to_document_chunks(
     code_chunks: Vec<CodeChunk>,
     lang: Option<Language>,
 ) -> Vec<DocumentChunk> {
+    build_code_documents(code_chunks, lang, None)
+}
+
+/// Same as [`code_chunks_to_document_chunks`], but reuses one file-level parse
+/// tree and call-site list instead of re-parsing every chunk.
+pub fn code_chunks_to_document_chunks_with_tree(
+    code_chunks: Vec<CodeChunk>,
+    lang: Option<Language>,
+    source: &str,
+    tree: Option<&Tree>,
+) -> Vec<DocumentChunk> {
+    let call_sites = lang.and_then(|lang| {
+        if lang == Language::Sql || source.is_empty() {
+            return None;
+        }
+        let owned_tree = if tree.is_none() {
+            parse_source(lang, source)
+        } else {
+            None
+        };
+        let parsed = tree.or(owned_tree.as_ref())?;
+        Some(calls::extract_call_sites(lang, source, parsed.root_node()))
+    });
+    build_code_documents(code_chunks, lang, call_sites.as_deref())
+}
+
+fn build_code_documents(
+    code_chunks: Vec<CodeChunk>,
+    lang: Option<Language>,
+    call_sites: Option<&[(i64, String)]>,
+) -> Vec<DocumentChunk> {
     let mut out = Vec::with_capacity(code_chunks.len());
     for (chunk_index, cc) in code_chunks.into_iter().enumerate() {
         let ext = Path::new(&cc.file_name)
@@ -387,8 +660,20 @@ pub fn code_chunks_to_document_chunks(
             .to_lowercase();
         let mut metadata = cc.chunk_metadata();
         metadata.remove("code");
+        if cc.start_line > 0 && cc.end_line >= cc.start_line {
+            metadata.insert(
+                "start_line".into(),
+                serde_json::Value::from(cc.start_line),
+            );
+            metadata.insert("end_line".into(), serde_json::Value::from(cc.end_line));
+        }
         if let Some(lang) = lang {
-            let calls = calls::extract_calls(lang, &cc.code);
+            let calls = match call_sites {
+                Some(sites) if cc.start_line > 0 && cc.end_line >= cc.start_line => {
+                    calls::names_for_span(sites, cc.start_line, cc.end_line)
+                }
+                _ => calls::extract_calls(lang, &cc.code),
+            };
             if !calls.is_empty() {
                 let values = calls.into_iter().map(serde_json::Value::String).collect();
                 metadata.insert("calls".into(), serde_json::Value::Array(values));
@@ -442,9 +727,14 @@ pub fn chunk_source_to_documents(
     splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
     max_chunk_tokens: usize,
 ) -> Vec<DocumentChunk> {
-    let path_s = file_path.display().to_string();
-    let t0 = std::time::Instant::now();
-    let chunks = chunk_single_code_source(
+    let tree = lang.and_then(|lang| {
+        if lang == Language::Sql {
+            None
+        } else {
+            parse_source(lang, source)
+        }
+    });
+    chunk_source_to_documents_with_tree(
         file_path,
         source,
         lang,
@@ -452,6 +742,31 @@ pub fn chunk_source_to_documents(
         file_name_override,
         splitter,
         max_chunk_tokens,
+        tree.as_ref(),
+    )
+}
+
+pub fn chunk_source_to_documents_with_tree(
+    file_path: &Path,
+    source: &str,
+    lang: Option<Language>,
+    repo_name: &str,
+    file_name_override: Option<&str>,
+    splitter: &text_splitter::TextSplitter<tokenizers::Tokenizer>,
+    max_chunk_tokens: usize,
+    tree: Option<&Tree>,
+) -> Vec<DocumentChunk> {
+    let path_s = file_path.display().to_string();
+    let t0 = std::time::Instant::now();
+    let chunks = chunk_single_code_source_with_tree(
+        file_path,
+        source,
+        lang,
+        repo_name,
+        file_name_override,
+        splitter,
+        max_chunk_tokens,
+        tree,
     );
     let parse_ms = t0.elapsed().as_millis();
     let t1 = std::time::Instant::now();
@@ -461,7 +776,7 @@ pub fn chunk_source_to_documents(
         "code chunk {path_s}: parse_ms={parse_ms} split_ms={split_ms} chunks={}",
         split.len()
     );
-    code_chunks_to_document_chunks(split, lang)
+    code_chunks_to_document_chunks_with_tree(split, lang, source, tree)
 }
 
 #[cfg(test)]
@@ -535,5 +850,35 @@ mod tests {
         let documents = code_chunks_to_document_chunks(chunks, None);
         assert_eq!(documents[0].chunk_index, 0);
         assert_eq!(documents[1].chunk_index, 1);
+    }
+
+    #[test]
+    fn line_spans_handle_crlf_and_synthetic_prefixes() {
+        let source =
+            "package demo;\r\n\r\nclass A {\r\n  void run() {\r\n    work();\r\n  }\r\n}\r\n";
+        let mut chunks = vec![
+            CodeChunk::generic(
+                "a",
+                "repo",
+                "A.java",
+                "class A {\r\n  void run() {\r\n    work();\r\n  }\r\n}",
+            ),
+            CodeChunk::generic(
+                "b",
+                "repo",
+                "A.java",
+                "package demo;\r\n\r\nvoid run() {\r\n    work();\r\n  }",
+            ),
+            CodeChunk::generic(
+                "c",
+                "repo",
+                "A.java",
+                "void run() {\n  work();\n}",
+            ),
+        ];
+        assign_chunk_line_spans(&mut chunks, source);
+        assert_eq!((chunks[0].start_line, chunks[0].end_line), (3, 7));
+        assert_eq!((chunks[1].start_line, chunks[1].end_line), (4, 6));
+        assert_eq!((chunks[2].start_line, chunks[2].end_line), (4, 6));
     }
 }

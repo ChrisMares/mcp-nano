@@ -49,18 +49,25 @@ where
     let mut initial_repo: Option<String> = None;
     let mut initial_node_id: Option<String> = None;
 
+    fn next_arg<'a>(items: &'a [String], i: &mut usize) -> Option<&'a str> {
+        let value = items.get(*i + 1)?;
+        if value.starts_with("--") {
+            return None;
+        }
+        *i += 1;
+        Some(value.as_str())
+    }
+
     let mut i = 0;
     while i < items.len() {
         match items[i].as_str() {
             "--db" => {
-                i += 1;
-                if let Some(val) = items.get(i) {
+                if let Some(val) = next_arg(&items, &mut i) {
                     db_path = Some(PathBuf::from(val));
                 }
             }
             "--qdrant-grpc" => {
-                i += 1;
-                if let Some(val) = items.get(i) {
+                if let Some(val) = next_arg(&items, &mut i) {
                     match val.parse::<u16>() {
                         Ok(p) => qdrant_grpc_port = Some(p),
                         Err(_) => {
@@ -70,18 +77,16 @@ where
                 }
             }
             "--repo" => {
-                i += 1;
-                if let Some(val) = items.get(i) {
+                if let Some(val) = next_arg(&items, &mut i) {
                     if !val.trim().is_empty() {
-                        initial_repo = Some(val.clone());
+                        initial_repo = Some(val.to_string());
                     }
                 }
             }
             "--node" => {
-                i += 1;
-                if let Some(val) = items.get(i) {
+                if let Some(val) = next_arg(&items, &mut i) {
                     if !val.trim().is_empty() {
-                        initial_node_id = Some(val.clone());
+                        initial_node_id = Some(val.to_string());
                     }
                 }
             }
@@ -109,6 +114,19 @@ mod tests {
     #[test]
     fn ignores_invocations_without_graph_viewer_flag() {
         assert!(parse_launch_args(["mcp-nano", "--other"]).is_none());
+    }
+
+    #[test]
+    fn missing_flag_value_does_not_swallow_next_flag() {
+        let parsed = parse_launch_args([
+            "mcp-nano",
+            "--graph-viewer",
+            "--db",
+            "--repo",
+            "my-repo",
+        ])
+        .unwrap();
+        assert!(parsed.is_err());
     }
 
     #[test]

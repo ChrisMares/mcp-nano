@@ -11,7 +11,6 @@ interface Props {
   emptyMessage: string;
   emptyPlaceholder?: string;
   newPlaceholder: string;
-  defaultOption?: string;
   createLabel?: string;
 }
 
@@ -26,10 +25,9 @@ const NamePicker: React.FC<Props> = ({
   emptyMessage,
   emptyPlaceholder,
   newPlaceholder,
-  defaultOption,
   createLabel = "-- Create new --",
 }) => {
-  if (options.length === 0 && defaultOption === undefined) {
+  if (options.length === 0) {
     return (
       <div>
         <label className="block text-sm font-medium text-foreground mb-2">
@@ -60,12 +58,8 @@ const NamePicker: React.FC<Props> = ({
         }}
         className={selectInput}
       >
-        {defaultOption !== undefined ? (
-          <option value={defaultOption}>{defaultOption}</option>
-        ) : (
-          <option value="" disabled>Select…</option>
-        )}
-        {options.filter((o) => o !== defaultOption).map((name) => (
+        <option value="" disabled>Select…</option>
+        {options.map((name) => (
           <option key={name} value={name}>{name}</option>
         ))}
         <option value="__new__">{createLabel}</option>

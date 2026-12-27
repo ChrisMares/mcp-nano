@@ -67,7 +67,7 @@ impl EmbedderState {
             reranker.device().label()
         );
 
-        let mut state = Self {
+        let state = Self {
             dense,
             reranker,
             bm25: Bm25Embedder::new(),
@@ -75,7 +75,6 @@ impl EmbedderState {
             cpu_reason,
             reranker_cpu_reason,
         };
-        state.on_device_change(Arc::new(|| {}));
         Ok(state)
     }
 

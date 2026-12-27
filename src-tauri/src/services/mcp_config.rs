@@ -27,15 +27,23 @@ fn normalize_max_chunk_limit(value: Option<i32>) -> i32 {
         .clamp(MIN_MAX_CHUNK_LIMIT, MAX_MAX_CHUNK_LIMIT)
 }
 
-fn validate_server_name(name: &str) -> Result<String, String> {
+fn validate_name(kind: &str, name: &str) -> Result<String, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
-        return Err("Server name is required".into());
+        return Err(format!("{kind} name is required"));
     }
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err("Only letters, numbers, and underscores allowed".into());
     }
     Ok(name)
+}
+
+fn validate_server_name(name: &str) -> Result<String, String> {
+    validate_name("Server", name)
+}
+
+fn validate_tool_name(name: &str) -> Result<String, String> {
+    validate_name("Tool", name)
 }
 
 async fn ensure_unique_server_name(pool: &SqlitePool, name: &str) -> Result<(), String> {
@@ -60,8 +68,26 @@ pub async fn list_servers(pool: &SqlitePool) -> Result<ServersResponse, String> 
     .await
     .map_err(|e| format!("listing mcp servers: {e}"))?;
 
+    let mut tools = sqlx::query_as::<_, ToolDefinition>(
+        "SELECT id, mcp_server_id, name, description, active, created_at, updated_at, max_chunk_limit \
+         FROM tool_definitions ORDER BY created_at ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("listing mcp tools: {e}"))?;
+    let (code_scopes, doc_scopes) = load_all_scopes(pool).await?;
+    attach_scopes(&mut tools, code_scopes, doc_scopes);
+
+    let mut tools_by_server: std::collections::HashMap<String, Vec<ToolDefinition>> =
+        std::collections::HashMap::new();
+    for tool in tools {
+        tools_by_server
+            .entry(tool.mcp_server_id.clone())
+            .or_default()
+            .push(tool);
+    }
     for server in &mut servers {
-        server.tools = Some(load_tools_for_server(pool, &server.id).await?);
+        server.tools = Some(tools_by_server.remove(&server.id).unwrap_or_default());
     }
     Ok(ServersResponse { servers })
 }
@@ -107,30 +133,47 @@ pub async fn get_server(pool: &SqlitePool, server_id: &str) -> Result<ServerResp
 }
 
 pub async fn delete_server(pool: &SqlitePool, server_id: &str) -> Result<MessageResponse, String> {
-    let _ = get_server_row(pool, server_id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("beginning delete server transaction: {e}"))?;
+    let server_exists = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM mcp_servers WHERE id = ? LIMIT 1",
+    )
+    .bind(server_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("fetching mcp server: {e}"))?;
+    if server_exists.is_none() {
+        return Err(format!("Server not found: {server_id}"));
+    }
+
     let tools = sqlx::query_as::<_, ToolDefinition>(
         "SELECT id, mcp_server_id, name, description, active, created_at, updated_at, max_chunk_limit \
          FROM tool_definitions WHERE mcp_server_id = ?",
     )
     .bind(server_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| format!("listing tools for delete: {e}"))?;
 
     for tool in &tools {
-        delete_tool_scopes(pool, &tool.id).await?;
+        delete_tool_scopes_tx(&mut tx, &tool.id).await?;
         sqlx::query("DELETE FROM tool_definitions WHERE id = ?")
             .bind(&tool.id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("deleting tool: {e}"))?;
     }
 
     sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
         .bind(server_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("deleting mcp server: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("committing delete server transaction: {e}"))?;
 
     Ok(MessageResponse {
         message: format!("Server {server_id} deleted"),
@@ -142,14 +185,24 @@ pub async fn create_tool(
     server_id: &str,
     tool_data: ToolPayload,
 ) -> Result<ToolResponse, String> {
-    let _ = get_server_row(pool, server_id).await?;
-    let name = tool_data.name.trim().to_string();
-    if name.is_empty() {
-        return Err("Tool name is required".into());
-    }
+    let name = validate_tool_name(&tool_data.name)?;
     let id = Uuid::new_v4().to_string();
     let now = now_iso();
     let max_chunk_limit = normalize_max_chunk_limit(tool_data.max_chunk_limit);
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("beginning create tool transaction: {e}"))?;
+    let server_exists = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM mcp_servers WHERE id = ? LIMIT 1",
+    )
+    .bind(server_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("fetching mcp server: {e}"))?;
+    if server_exists.is_none() {
+        return Err(format!("Server not found: {server_id}"));
+    }
     sqlx::query(
         "INSERT INTO tool_definitions (id, name, description, active, mcp_server_id, created_at, updated_at, max_chunk_limit) \
          VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
@@ -161,11 +214,15 @@ pub async fn create_tool(
     .bind(&now)
     .bind(&now)
     .bind(max_chunk_limit)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("creating tool: {e}"))?;
 
-    let (code_scopes, doc_scopes) = replace_tool_scopes(pool, &id, &tool_data).await?;
+    let (code_scopes, doc_scopes) =
+        replace_tool_scopes_tx(&mut tx, &id, &tool_data).await?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("committing create tool transaction: {e}"))?;
     Ok(ToolResponse {
         tool: ToolDefinition {
             id,
@@ -188,13 +245,23 @@ pub async fn update_tool(
     tool_id: &str,
     tool_data: ToolPayload,
 ) -> Result<ToolResponse, String> {
-    let mut tool = get_tool_row(pool, server_id, tool_id).await?;
-    let name = tool_data.name.trim().to_string();
-    if name.is_empty() {
-        return Err("Tool name is required".into());
-    }
+    let name = validate_tool_name(&tool_data.name)?;
     let now = now_iso();
     let max_chunk_limit = normalize_max_chunk_limit(tool_data.max_chunk_limit);
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("beginning update tool transaction: {e}"))?;
+    let mut tool = sqlx::query_as::<_, ToolDefinition>(
+        "SELECT id, mcp_server_id, name, description, active, created_at, updated_at, max_chunk_limit \
+         FROM tool_definitions WHERE id = ? AND mcp_server_id = ?",
+    )
+    .bind(tool_id)
+    .bind(server_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("fetching tool: {e}"))?
+    .ok_or_else(|| format!("Tool not found: {tool_id}"))?;
     sqlx::query(
         "UPDATE tool_definitions SET name = ?, description = ?, updated_at = ?, max_chunk_limit = ? WHERE id = ?",
     )
@@ -203,11 +270,15 @@ pub async fn update_tool(
     .bind(&now)
     .bind(max_chunk_limit)
     .bind(tool_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("updating tool: {e}"))?;
 
-    let (code_scopes, doc_scopes) = replace_tool_scopes(pool, tool_id, &tool_data).await?;
+    let (code_scopes, doc_scopes) =
+        replace_tool_scopes_tx(&mut tx, tool_id, &tool_data).await?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("committing update tool transaction: {e}"))?;
     tool.name = name;
     tool.description = tool_data.description;
     tool.updated_at = Some(now);
@@ -222,13 +293,30 @@ pub async fn delete_tool(
     server_id: &str,
     tool_id: &str,
 ) -> Result<MessageResponse, String> {
-    let _ = get_tool_row(pool, server_id, tool_id).await?;
-    delete_tool_scopes(pool, tool_id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("beginning delete tool transaction: {e}"))?;
+    let exists = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM tool_definitions WHERE id = ? AND mcp_server_id = ? LIMIT 1",
+    )
+    .bind(tool_id)
+    .bind(server_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("fetching tool: {e}"))?;
+    if exists.is_none() {
+        return Err(format!("Tool not found: {tool_id}"));
+    }
+    delete_tool_scopes_tx(&mut tx, tool_id).await?;
     sqlx::query("DELETE FROM tool_definitions WHERE id = ?")
         .bind(tool_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("deleting tool: {e}"))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("committing delete tool transaction: {e}"))?;
     Ok(MessageResponse {
         message: format!("Tool {tool_id} deleted"),
     })
@@ -285,7 +373,7 @@ pub async fn list_active_tools(
     pool: &SqlitePool,
     server_name: Option<&str>,
 ) -> Result<Vec<ToolDefinition>, String> {
-    let tools = if let Some(name) = server_name {
+    let mut tools = if let Some(name) = server_name {
         sqlx::query_as::<_, ToolDefinition>(
             "SELECT t.id, t.mcp_server_id, t.name, t.description, t.active, t.created_at, t.updated_at, t.max_chunk_limit \
              FROM tool_definitions t \
@@ -309,14 +397,10 @@ pub async fn list_active_tools(
     }
     .map_err(|e| format!("listing active tools: {e}"))?;
 
-    let mut out = Vec::with_capacity(tools.len());
-    for mut tool in tools {
-        let (code, doc) = load_scopes(pool, &tool.id).await?;
-        tool.code_search_scopes = code;
-        tool.document_search_scopes = doc;
-        out.push(tool);
-    }
-    Ok(out)
+    let ids: Vec<&str> = tools.iter().map(|t| t.id.as_str()).collect();
+    let (code_scopes, doc_scopes) = load_scopes_for_tools(pool, &ids).await?;
+    attach_scopes(&mut tools, code_scopes, doc_scopes);
+    Ok(tools)
 }
 
 pub async fn find_active_tool_by_name(
@@ -324,8 +408,38 @@ pub async fn find_active_tool_by_name(
     server_name: Option<&str>,
     name: &str,
 ) -> Result<Option<ToolDefinition>, String> {
-    let tools = list_active_tools(pool, server_name).await?;
-    Ok(tools.into_iter().find(|t| t.name == name))
+    let tool = if let Some(server) = server_name {
+        sqlx::query_as::<_, ToolDefinition>(
+            "SELECT t.id, t.mcp_server_id, t.name, t.description, t.active, t.created_at, t.updated_at, t.max_chunk_limit \
+             FROM tool_definitions t \
+             JOIN mcp_servers s ON s.id = t.mcp_server_id \
+             WHERE t.active = 1 AND s.active = 1 AND s.name = ? AND t.name = ? \
+             LIMIT 1",
+        )
+        .bind(server)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+    } else {
+        sqlx::query_as::<_, ToolDefinition>(
+            "SELECT t.id, t.mcp_server_id, t.name, t.description, t.active, t.created_at, t.updated_at, t.max_chunk_limit \
+             FROM tool_definitions t \
+             JOIN mcp_servers s ON s.id = t.mcp_server_id \
+             WHERE t.active = 1 AND s.active = 1 AND t.name = ? \
+             LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+    }
+    .map_err(|e| format!("finding active tool: {e}"))?;
+    let Some(mut tool) = tool else {
+        return Ok(None);
+    };
+    let (code, doc) = load_scopes(pool, &tool.id).await?;
+    tool.code_search_scopes = code;
+    tool.document_search_scopes = doc;
+    Ok(Some(tool))
 }
 
 /// Build one RAG request payload for a scope: equality filter for a single
@@ -406,7 +520,7 @@ async fn load_tools_for_server(
     pool: &SqlitePool,
     server_id: &str,
 ) -> Result<Vec<ToolDefinition>, String> {
-    let tools = sqlx::query_as::<_, ToolDefinition>(
+    let mut tools = sqlx::query_as::<_, ToolDefinition>(
         "SELECT id, mcp_server_id, name, description, active, created_at, updated_at, max_chunk_limit \
          FROM tool_definitions WHERE mcp_server_id = ? ORDER BY created_at ASC",
     )
@@ -415,14 +529,83 @@ async fn load_tools_for_server(
     .await
     .map_err(|e| format!("listing tools: {e}"))?;
 
-    let mut out = Vec::with_capacity(tools.len());
-    for mut tool in tools {
-        let (code, doc) = load_scopes(pool, &tool.id).await?;
-        tool.code_search_scopes = code;
-        tool.document_search_scopes = doc;
-        out.push(tool);
+    let ids: Vec<&str> = tools.iter().map(|t| t.id.as_str()).collect();
+    let (code_scopes, doc_scopes) = load_scopes_for_tools(pool, &ids).await?;
+    attach_scopes(&mut tools, code_scopes, doc_scopes);
+    Ok(tools)
+}
+
+fn attach_scopes(
+    tools: &mut [ToolDefinition],
+    code_scopes: Vec<ToolCodeSearchScope>,
+    doc_scopes: Vec<ToolDocumentSearchScope>,
+) {
+    let mut code_by_tool: std::collections::HashMap<String, Vec<ToolCodeSearchScope>> =
+        std::collections::HashMap::new();
+    for scope in code_scopes {
+        code_by_tool
+            .entry(scope.tool_definition_id.clone())
+            .or_default()
+            .push(scope);
     }
-    Ok(out)
+    let mut doc_by_tool: std::collections::HashMap<String, Vec<ToolDocumentSearchScope>> =
+        std::collections::HashMap::new();
+    for scope in doc_scopes {
+        doc_by_tool
+            .entry(scope.tool_definition_id.clone())
+            .or_default()
+            .push(scope);
+    }
+    for tool in tools {
+        tool.code_search_scopes = code_by_tool.remove(&tool.id).unwrap_or_default();
+        tool.document_search_scopes = doc_by_tool.remove(&tool.id).unwrap_or_default();
+    }
+}
+
+async fn load_all_scopes(
+    pool: &SqlitePool,
+) -> Result<(Vec<ToolCodeSearchScope>, Vec<ToolDocumentSearchScope>), String> {
+    let code = sqlx::query_as::<_, ToolCodeSearchScope>(
+        "SELECT id, tool_definition_id, collection, repo_names FROM tool_code_search",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("loading code scopes: {e}"))?;
+    let doc = sqlx::query_as::<_, ToolDocumentSearchScope>(
+        "SELECT id, tool_definition_id, collection, group_ids FROM tool_document_search",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("loading document scopes: {e}"))?;
+    Ok((code, doc))
+}
+
+async fn load_scopes_for_tools(
+    pool: &SqlitePool,
+    tool_ids: &[&str],
+) -> Result<(Vec<ToolCodeSearchScope>, Vec<ToolDocumentSearchScope>), String> {
+    if tool_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let ids_json =
+        serde_json::to_string(tool_ids).map_err(|e| format!("serialize tool ids: {e}"))?;
+    let code = sqlx::query_as::<_, ToolCodeSearchScope>(
+        "SELECT id, tool_definition_id, collection, repo_names FROM tool_code_search \
+         WHERE tool_definition_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids_json)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("loading code scopes: {e}"))?;
+    let doc = sqlx::query_as::<_, ToolDocumentSearchScope>(
+        "SELECT id, tool_definition_id, collection, group_ids FROM tool_document_search \
+         WHERE tool_definition_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids_json)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("loading document scopes: {e}"))?;
+    Ok((code, doc))
 }
 
 async fn load_scopes(
@@ -448,26 +631,29 @@ async fn load_scopes(
     Ok((code, doc))
 }
 
-async fn delete_tool_scopes(pool: &SqlitePool, tool_id: &str) -> Result<(), String> {
+async fn delete_tool_scopes_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tool_id: &str,
+) -> Result<(), String> {
     sqlx::query("DELETE FROM tool_code_search WHERE tool_definition_id = ?")
         .bind(tool_id)
-        .execute(pool)
+        .execute(&mut **tx)
         .await
         .map_err(|e| format!("deleting code scopes: {e}"))?;
     sqlx::query("DELETE FROM tool_document_search WHERE tool_definition_id = ?")
         .bind(tool_id)
-        .execute(pool)
+        .execute(&mut **tx)
         .await
         .map_err(|e| format!("deleting document scopes: {e}"))?;
     Ok(())
 }
 
-async fn replace_tool_scopes(
-    pool: &SqlitePool,
+async fn replace_tool_scopes_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     tool_id: &str,
     payload: &ToolPayload,
 ) -> Result<(Vec<ToolCodeSearchScope>, Vec<ToolDocumentSearchScope>), String> {
-    delete_tool_scopes(pool, tool_id).await?;
+    delete_tool_scopes_tx(tx, tool_id).await?;
     let now = now_iso();
     let mut code_scopes = Vec::new();
     for scope in &payload.code_search_scopes {
@@ -485,7 +671,7 @@ async fn replace_tool_scopes(
         .bind(&repo_json)
         .bind(&now)
         .bind(&now)
-        .execute(pool)
+        .execute(&mut **tx)
         .await
         .map_err(|e| format!("inserting code scope: {e}"))?;
         code_scopes.push(ToolCodeSearchScope {
@@ -512,7 +698,7 @@ async fn replace_tool_scopes(
         .bind(&group_json)
         .bind(&now)
         .bind(&now)
-        .execute(pool)
+        .execute(&mut **tx)
         .await
         .map_err(|e| format!("inserting document scope: {e}"))?;
         doc_scopes.push(ToolDocumentSearchScope {

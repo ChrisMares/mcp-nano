@@ -311,7 +311,8 @@ fn resolve_fqn_import(spec: &str, language: &str, idx: &ResolutionIndex) -> Opti
         if len >= 2 && candidates.len() == 1 {
             let pkg_seg = prefix[len - 2].to_lowercase();
             let fp_lower = candidates[0].to_lowercase();
-            if fp_lower.contains(&format!("/{pkg_seg}/")) || fp_lower.starts_with(&format!("{pkg_seg}/")) {
+            let dir = parent_dir(&fp_lower);
+            if dir.split('/').any(|segment| segment == pkg_seg) {
                 return Some(candidates[0].clone());
             }
         }
@@ -781,6 +782,9 @@ fn find_exported_in_file_inner<'a>(
                 }
             }) {
                 for resolved in reexports {
+                    if search.budget == 0 {
+                        break;
+                    }
                     let is_default_reexport = resolved.import.is_default
                         || resolved.import.imported_name == "default";
                     let next_sym = if resolved.import.imported_name == "*" || is_default_reexport {

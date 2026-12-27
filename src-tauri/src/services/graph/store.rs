@@ -191,9 +191,8 @@ impl GraphStore {
                 if cancel.is_cancelled() {
                     return Err(JobCancelled.into());
                 }
-                for f in file_buf.drain(..) {
-                    upsert_file_tx(&mut tx, f).await?;
-                }
+                let files: Vec<&GraphFile> = file_buf.drain(..).collect();
+                upsert_files_tx(&mut tx, &files).await?;
                 upsert_node_refs_tx(&mut tx, &node_buf).await?;
                 node_buf.clear();
             }
@@ -202,9 +201,8 @@ impl GraphStore {
             if cancel.is_cancelled() {
                 return Err(JobCancelled.into());
             }
-            for f in file_buf.drain(..) {
-                upsert_file_tx(&mut tx, f).await?;
-            }
+            let files: Vec<&GraphFile> = file_buf.drain(..).collect();
+            upsert_files_tx(&mut tx, &files).await?;
             upsert_node_refs_tx(&mut tx, &node_buf).await?;
         }
 
@@ -439,6 +437,14 @@ impl GraphStore {
                 .await
                 .context("clearing graph_node_metrics")?;
         }
+        sqlx::query("DELETE FROM graph_semantic_edges")
+            .execute(&mut *tx)
+            .await
+            .context("clearing graph_semantic_edges")?;
+        sqlx::query("DELETE FROM graph_node_semantics")
+            .execute(&mut *tx)
+            .await
+            .context("clearing graph_node_semantics")?;
         sqlx::query("DELETE FROM graph_edges")
             .execute(&mut *tx)
             .await
@@ -508,6 +514,128 @@ impl GraphStore {
             }
         }
         Ok(())
+    }
+
+    pub async fn attach_semantics_to_map(
+        &self,
+        nodes: &mut HashMap<String, GraphNode>,
+    ) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = nodes.keys().cloned().collect();
+        for chunk in ids.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let ids_json = serde_json::to_string(chunk).context("serialize semantic node_ids")?;
+            let rows = sqlx::query(
+                "SELECT node_id, cluster_id, cluster_label, sem_x, sem_y \
+                 FROM graph_node_semantics \
+                 WHERE node_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&ids_json)
+            .fetch_all(&self.pool)
+            .await
+            .context("attach_semantics_to_map")?;
+            for row in rows {
+                let id: String = row.try_get("node_id")?;
+                if let Some(node) = nodes.get_mut(&id) {
+                    node.semantic_cluster = Some(row.try_get("cluster_id")?);
+                    node.semantic_label = Some(row.try_get("cluster_label")?);
+                    node.semantic_x = Some(row.try_get::<f64, _>("sem_x")? as f32);
+                    node.semantic_y = Some(row.try_get::<f64, _>("sem_y")? as f32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn attach_semantics_to_vec(&self, nodes: &mut [GraphNode]) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut map = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let ids_json = serde_json::to_string(chunk).context("serialize semantic node_ids")?;
+            let rows = sqlx::query(
+                "SELECT node_id, cluster_id, cluster_label, sem_x, sem_y \
+                 FROM graph_node_semantics \
+                 WHERE node_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&ids_json)
+            .fetch_all(&self.pool)
+            .await
+            .context("attach_semantics_to_vec")?;
+            for row in rows {
+                map.insert(
+                    row.try_get::<String, _>("node_id")?,
+                    (
+                        row.try_get::<i64, _>("cluster_id")?,
+                        row.try_get::<String, _>("cluster_label")?,
+                        row.try_get::<f64, _>("sem_x")? as f32,
+                        row.try_get::<f64, _>("sem_y")? as f32,
+                    ),
+                );
+            }
+        }
+        for node in nodes.iter_mut() {
+            if let Some((cid, label, x, y)) = map.get(&node.id) {
+                node.semantic_cluster = Some(*cid);
+                node.semantic_label = Some(label.clone());
+                node.semantic_x = Some(*x);
+                node.semantic_y = Some(*y);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn get_semantic_neighbors(
+        &self,
+        repo_name: &str,
+        node_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let rows = sqlx::query(
+            "SELECT neighbor, score FROM ( \
+                 SELECT target AS neighbor, score FROM graph_semantic_edges \
+                 WHERE repo_name = ? AND source = ? \
+                 UNION \
+                 SELECT source AS neighbor, score FROM graph_semantic_edges \
+                 WHERE repo_name = ? AND target = ? \
+             ) ORDER BY score DESC LIMIT ?",
+        )
+        .bind(repo_name)
+        .bind(node_id)
+        .bind(repo_name)
+        .bind(node_id)
+        .bind(limit.max(1) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_semantic_neighbors")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((row.try_get("neighbor")?, row.try_get("score")?));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_semantic_edges(&self, repo_name: &str) -> Result<Vec<(String, String, f64)>> {
+        let rows = sqlx::query(
+            "SELECT source, target, score FROM graph_semantic_edges \
+             WHERE repo_name = ? ORDER BY score DESC",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_semantic_edges")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.try_get("source")?,
+                row.try_get("target")?,
+                row.try_get("score")?,
+            ));
+        }
+        Ok(out)
     }
 
     async fn fetch_metrics_for_ids(&self, ids: &[&str]) -> Result<HashMap<String, NodeMetrics>> {
@@ -1157,6 +1285,56 @@ impl GraphStore {
         Ok(nodes)
     }
 
+    /// Lean projection of repo nodes for resolution indexes: omits metrics,
+    /// line/column spans, signatures, and JSON columns that resolution never
+    /// reads.
+    pub async fn get_resolution_nodes_by_repo(&self, repo_name: &str) -> Result<Vec<GraphNode>> {
+        let rows = sqlx::query(
+            "SELECT id, repo_name, kind, name, qualified_name, file_path, language, is_exported, is_default_export \
+             FROM graph_nodes WHERE repo_name = ? ORDER BY file_path ASC, start_line ASC",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_resolution_nodes_by_repo")?;
+        let mut nodes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind_str: String = row.try_get("kind")?;
+            let kind = NodeKind::from_str(&kind_str).map_err(anyhow::Error::msg)?;
+            nodes.push(GraphNode {
+                id: row.try_get("id")?,
+                repo_name: row.try_get("repo_name")?,
+                kind,
+                name: row.try_get("name")?,
+                qualified_name: row.try_get("qualified_name")?,
+                file_path: row.try_get("file_path")?,
+                language: row.try_get("language")?,
+                start_line: 0,
+                end_line: 0,
+                start_column: 0,
+                end_column: 0,
+                docstring: None,
+                signature: None,
+                visibility: None,
+                is_exported: row.try_get::<i64, _>("is_exported")? != 0,
+                is_default_export: row.try_get::<i64, _>("is_default_export").unwrap_or(0) != 0,
+                is_async: false,
+                is_static: false,
+                is_abstract: false,
+                decorators: Vec::new(),
+                type_parameters: Vec::new(),
+                return_type: None,
+                updated_at: 0,
+                metrics: NodeMetrics::default(),
+                semantic_cluster: None,
+                semantic_label: None,
+                semantic_x: None,
+                semantic_y: None,
+            });
+        }
+        Ok(nodes)
+    }
+
     pub async fn get_all_edges_by_repo(&self, repo_name: &str) -> Result<Vec<GraphEdge>> {
         let rows = sqlx::query("SELECT * FROM graph_edges WHERE repo_name = ?")
             .bind(repo_name)
@@ -1236,6 +1414,103 @@ impl GraphStore {
             importers,
             imports,
         })
+    }
+
+    pub async fn get_node_degree_summaries(
+        &self,
+        node_ids: &[String],
+    ) -> Result<HashMap<String, NodeDegreeSummary>> {
+        let mut out: HashMap<String, NodeDegreeSummary> = node_ids
+            .iter()
+            .cloned()
+            .map(|id| (id, NodeDegreeSummary::default()))
+            .collect();
+        if node_ids.is_empty() {
+            return Ok(out);
+        }
+        let ids_json = serde_json::to_string(node_ids).context("serialize node_ids json")?;
+
+        let row = sqlx::query(
+            "SELECT target, COUNT(DISTINCT source) AS cnt FROM graph_edges \
+             WHERE target IN (SELECT value FROM json_each(?)) \
+               AND kind IN ('calls', 'references', 'imports', 'instantiates') \
+             GROUP BY target",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .context("degree callers batch")?;
+        let mut callers: HashMap<String, i64> = HashMap::new();
+        for r in row {
+            callers.insert(r.try_get("target")?, r.try_get("cnt")?);
+        }
+
+        let row = sqlx::query(
+            "SELECT source, COUNT(DISTINCT target) AS cnt FROM graph_edges \
+             WHERE source IN (SELECT value FROM json_each(?)) \
+               AND kind IN ('calls', 'references', 'imports', 'instantiates') \
+             GROUP BY source",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .context("degree callees batch")?;
+        let mut callees: HashMap<String, i64> = HashMap::new();
+        for r in row {
+            callees.insert(r.try_get("source")?, r.try_get("cnt")?);
+        }
+
+        let row = sqlx::query(
+            "WITH req(id, repo_name, file_path) AS ( \
+                 SELECT id, repo_name, file_path FROM graph_nodes \
+                 WHERE id IN (SELECT value FROM json_each(?)) \
+             ) \
+             SELECT r.id AS id, COUNT(DISTINCT src.file_path) AS cnt \
+             FROM req r \
+             JOIN graph_nodes tgt ON tgt.repo_name = r.repo_name AND tgt.file_path = r.file_path \
+             JOIN graph_edges e ON e.target = tgt.id AND e.repo_name = r.repo_name \
+             JOIN graph_nodes src ON src.id = e.source \
+             WHERE e.kind != 'contains' AND src.file_path != r.file_path \
+             GROUP BY r.id",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .context("degree importers batch")?;
+        let mut importers: HashMap<String, i64> = HashMap::new();
+        for r in row {
+            importers.insert(r.try_get("id")?, r.try_get("cnt")?);
+        }
+
+        let row = sqlx::query(
+            "WITH req(id, repo_name, file_path) AS ( \
+                 SELECT id, repo_name, file_path FROM graph_nodes \
+                 WHERE id IN (SELECT value FROM json_each(?)) \
+             ) \
+             SELECT r.id AS id, COUNT(DISTINCT tgt.file_path) AS cnt \
+             FROM req r \
+             JOIN graph_nodes src ON src.repo_name = r.repo_name AND src.file_path = r.file_path \
+             JOIN graph_edges e ON e.source = src.id AND e.repo_name = r.repo_name \
+             JOIN graph_nodes tgt ON tgt.id = e.target \
+             WHERE e.kind != 'contains' AND tgt.file_path != r.file_path \
+             GROUP BY r.id",
+        )
+        .bind(&ids_json)
+        .fetch_all(&self.pool)
+        .await
+        .context("degree imports batch")?;
+        let mut imports: HashMap<String, i64> = HashMap::new();
+        for r in row {
+            imports.insert(r.try_get("id")?, r.try_get("cnt")?);
+        }
+
+        for (id, summary) in out.iter_mut() {
+            summary.callers = callers.get(id).copied().unwrap_or(0);
+            summary.callees = callees.get(id).copied().unwrap_or(0);
+            summary.importers = importers.get(id).copied().unwrap_or(0);
+            summary.imports = imports.get(id).copied().unwrap_or(0);
+        }
+        Ok(out)
     }
 
     pub async fn get_repo_stats(&self, repo_name: &str) -> Result<RepoGraphStats> {
@@ -1590,49 +1865,22 @@ impl GraphStore {
         if node_ids.is_empty() || kinds.is_empty() {
             return Ok(Vec::new());
         }
-        if node_ids.len() <= 2000 {
-            let id_vec: Vec<&String> = node_ids.iter().collect();
-            let ids_json = serde_json::to_string(&id_vec).context("serialize node_ids json")?;
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                "SELECT * FROM graph_edges WHERE repo_name = ",
-            );
-            qb.push_bind(repo_name);
-            qb.push(" AND source != target AND source IN (SELECT value FROM json_each(");
-            qb.push_bind(&ids_json);
-            qb.push(")) AND target IN (SELECT value FROM json_each(");
-            qb.push_bind(&ids_json);
-            qb.push("))");
-            push_edge_kind_filter(&mut qb, kinds);
-            let rows = qb
-                .build()
-                .fetch_all(&self.pool)
-                .await
-                .context("find_edges_in_repo_between")?;
-            return rows.into_iter().map(row_to_edge).collect();
-        }
+        let id_vec: Vec<&String> = node_ids.iter().collect();
+        let ids_json = serde_json::to_string(&id_vec).context("serialize node_ids json")?;
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT * FROM graph_edges WHERE repo_name = ",
+            "WITH ids(id) AS (SELECT value FROM json_each(",
         );
-        qb.push_bind(repo_name);
+        qb.push_bind(&ids_json);
+        qb.push(")) SELECT * FROM graph_edges WHERE repo_name = ");
+        qb.push_bind(repo_name.to_string());
+        qb.push(" AND source != target AND source IN (SELECT id FROM ids) AND target IN (SELECT id FROM ids)");
         push_edge_kind_filter(&mut qb, kinds);
         let rows = qb
             .build()
             .fetch_all(&self.pool)
             .await
             .context("find_edges_in_repo_between")?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            let edge = row_to_edge(row)?;
-            if edge.source == edge.target
-                || !node_ids.contains(&edge.source)
-                || !node_ids.contains(&edge.target)
-            {
-                continue;
-            }
-            out.push(edge);
-        }
-        Ok(out)
+        rows.into_iter().map(row_to_edge).collect()
     }
 
     pub async fn load_direct_connections(
@@ -1929,83 +2177,161 @@ impl GraphStore {
         cycles_only: bool,
         limit: usize,
     ) -> Result<(Vec<GraphNode>, usize, usize)> {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM graph_nodes WHERE 1 = 1");
-        if let Some(repo) = repo_filter {
-            qb.push(" AND repo_name = ");
-            qb.push_bind(repo);
-        } else if !allowed_repos.is_empty() {
-            qb.push(" AND repo_name IN (");
-            let mut sep = qb.separated(", ");
-            for r in allowed_repos {
-                sep.push_bind(r);
+        fn push_scope(
+            qb: &mut QueryBuilder<Sqlite>,
+            repo_filter: Option<&str>,
+            allowed_repos: &[String],
+            kinds: &[NodeKind],
+        ) {
+            if let Some(repo) = repo_filter {
+                qb.push(" AND n.repo_name = ").push_bind(repo.to_string());
+            } else if !allowed_repos.is_empty() {
+                qb.push(" AND n.repo_name IN (");
+                let mut sep = qb.separated(", ");
+                for r in allowed_repos {
+                    sep.push_bind(r.clone());
+                }
+                sep.push_unseparated(")");
             }
-            sep.push_unseparated(")");
-        }
-        if !kinds.is_empty() {
-            qb.push(" AND kind IN (");
-            let mut sep = qb.separated(", ");
-            for k in kinds {
-                sep.push_bind(k.as_str());
+            if !kinds.is_empty() {
+                qb.push(" AND n.kind IN (");
+                let mut sep = qb.separated(", ");
+                for k in kinds {
+                    sep.push_bind(k.as_str());
+                }
+                sep.push_unseparated(")");
             }
-            sep.push_unseparated(")");
         }
+
+        if !self.has_metrics_table().await {
+            let mut count_qb = QueryBuilder::<Sqlite>::new(
+                "SELECT COUNT(*) AS total FROM graph_nodes n WHERE 1 = 1",
+            );
+            push_scope(&mut count_qb, repo_filter, allowed_repos, kinds);
+            let count_row = count_qb
+                .build()
+                .fetch_one(&self.pool)
+                .await
+                .context("get_repo_hotspots totals")?;
+            let total_scanned: i64 = count_row.try_get("total")?;
+            let filtered_out = cycles_only
+                || min_cognitive.unwrap_or(0) > 0
+                || min_cyclomatic.unwrap_or(0) > 0
+                || min_fan_in.unwrap_or(0) > 0;
+            if total_scanned == 0 || filtered_out {
+                return Ok((Vec::new(), total_scanned.max(0) as usize, 0));
+            }
+            let mut qb =
+                QueryBuilder::<Sqlite>::new("SELECT n.* FROM graph_nodes n WHERE 1 = 1");
+            push_scope(&mut qb, repo_filter, allowed_repos, kinds);
+            qb.push(" ORDER BY n.name ASC, n.file_path ASC LIMIT ");
+            qb.push_bind(limit.max(1) as i64);
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .context("get_repo_hotspots nodes")?;
+            let nodes = rows
+                .into_iter()
+                .map(row_to_node)
+                .collect::<Result<Vec<_>>>()?;
+            return Ok((nodes, total_scanned.max(0) as usize, 0));
+        }
+
+        let mut count_qb = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) AS total, \
+             COALESCE(SUM(CASE WHEN m.in_cycle = 1 THEN 1 ELSE 0 END), 0) AS cycles \
+             FROM graph_nodes n \
+             LEFT JOIN graph_node_metrics m ON m.node_id = n.id \
+             WHERE 1 = 1",
+        );
+        push_scope(&mut count_qb, repo_filter, allowed_repos, kinds);
+        let count_row = count_qb
+            .build()
+            .fetch_one(&self.pool)
+            .await
+            .context("get_repo_hotspots totals")?;
+        let total_scanned: i64 = count_row.try_get("total")?;
+        let total_in_cycles: i64 = count_row.try_get("cycles")?;
+        if total_scanned == 0 {
+            return Ok((Vec::new(), 0, 0));
+        }
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT n.*, \
+             COALESCE(m.sloc, 0) AS sloc, \
+             COALESCE(m.cyclomatic, 0) AS cyclomatic, \
+             COALESCE(m.cognitive, 0) AS cognitive, \
+             COALESCE(m.max_nesting, 0) AS max_nesting, \
+             COALESCE(m.param_count, 0) AS param_count, \
+             COALESCE(m.symbol_count, 0) AS symbol_count, \
+             COALESCE(m.total_cyclomatic, 0) AS total_cyclomatic, \
+             COALESCE(m.total_cognitive, 0) AS total_cognitive, \
+             COALESCE(m.fan_in, 0) AS fan_in, \
+             COALESCE(m.fan_out, 0) AS fan_out, \
+             COALESCE(m.impact_count, 0) AS impact_count, \
+             COALESCE(m.pagerank, 0.0) AS pagerank, \
+             COALESCE(m.in_cycle, 0) AS in_cycle, \
+             COALESCE(m.cycle_size, 0) AS cycle_size, \
+             COALESCE(m.hotspot_score, 0.0) AS hotspot_score \
+             FROM graph_nodes n \
+             LEFT JOIN graph_node_metrics m ON m.node_id = n.id \
+             WHERE 1 = 1",
+        );
+        push_scope(&mut qb, repo_filter, allowed_repos, kinds);
+        // Filter and sort directly on the metrics columns (not COALESCE
+        // expressions) so SQLite can use the 0006 metrics indexes.
+        if let Some(min_cog) = min_cognitive.filter(|v| *v > 0) {
+            qb.push(" AND m.cognitive >= ").push_bind(min_cog);
+        }
+        if let Some(min_cyc) = min_cyclomatic.filter(|v| *v > 0) {
+            qb.push(" AND m.cyclomatic >= ").push_bind(min_cyc);
+        }
+        if let Some(min_fi) = min_fan_in.filter(|v| *v > 0) {
+            qb.push(" AND m.fan_in >= ").push_bind(min_fi);
+        }
+        if cycles_only {
+            qb.push(" AND m.in_cycle = 1");
+        }
+        let order = match sort_by {
+            NodeSortBy::Degree => "m.fan_in + m.fan_out DESC",
+            NodeSortBy::Hotspot => {
+                "m.hotspot_score DESC, m.cognitive DESC, m.impact_count DESC"
+            }
+            NodeSortBy::Cognitive => {
+                "m.cognitive DESC, m.cyclomatic DESC, m.max_nesting DESC"
+            }
+            NodeSortBy::Cyclomatic => "m.cyclomatic DESC, m.cognitive DESC",
+            NodeSortBy::Nesting => "m.max_nesting DESC, m.cognitive DESC",
+            NodeSortBy::Impact => "m.impact_count DESC, m.fan_in DESC, m.pagerank DESC",
+            NodeSortBy::FanIn => "m.fan_in DESC, m.impact_count DESC",
+            NodeSortBy::Pagerank => "m.pagerank DESC, m.impact_count DESC",
+            NodeSortBy::Cycles => {
+                "m.in_cycle DESC, m.cycle_size DESC, m.hotspot_score DESC"
+            }
+        };
+        qb.push(" ORDER BY ");
+        qb.push(order);
+        qb.push(" , m.fan_in + m.fan_out DESC, n.name ASC, n.file_path ASC LIMIT ");
+        qb.push_bind(limit.max(1) as i64);
         let rows = qb
             .build()
             .fetch_all(&self.pool)
             .await
             .context("get_repo_hotspots nodes")?;
 
-        let mut nodes: Vec<GraphNode> = rows
-            .into_iter()
-            .map(row_to_node)
-            .collect::<Result<Vec<_>>>()?;
-        if nodes.is_empty() {
-            return Ok((Vec::new(), 0, 0));
+        let mut nodes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let metrics = row_to_metrics(&row)?;
+            let mut node = row_to_node(row)?;
+            node.metrics = metrics;
+            nodes.push(node);
         }
-
-        if let Some(repo) = repo_filter {
-            let map = self.get_repo_metrics_map(repo).await?;
-            for node in &mut nodes {
-                if let Some(m) = map.get(&node.id) {
-                    node.metrics = m.clone();
-                }
-            }
-        } else {
-            self.attach_metrics_to_vec(&mut nodes).await?;
-        }
-
-        let total_scanned = nodes.len();
-        let total_in_cycles = nodes.iter().filter(|n| n.metrics.in_cycle).count();
-
-        nodes.retain(|n| {
-            if let Some(min_cog) = min_cognitive {
-                if n.metrics.cognitive < min_cog {
-                    return false;
-                }
-            }
-            if let Some(min_cyc) = min_cyclomatic {
-                if n.metrics.cyclomatic < min_cyc {
-                    return false;
-                }
-            }
-            if let Some(min_fi) = min_fan_in {
-                if n.metrics.fan_in < min_fi {
-                    return false;
-                }
-            }
-            if cycles_only && !n.metrics.in_cycle {
-                return false;
-            }
-            true
-        });
-
-        nodes.sort_by(|a, b| {
-            let da = (a.metrics.fan_in + a.metrics.fan_out) as usize;
-            let db = (b.metrics.fan_in + b.metrics.fan_out) as usize;
-            compare_nodes_for_sort(a, b, da, db, sort_by)
-        });
-        nodes.truncate(limit.max(1));
-        Ok((nodes, total_scanned, total_in_cycles))
+        Ok((
+            nodes,
+            total_scanned.max(0) as usize,
+            total_in_cycles.max(0) as usize,
+        ))
     }
 
     pub async fn search_nodes_by_kinds(
@@ -2241,6 +2567,16 @@ async fn delete_repo_tx(
             .await
             .context("deleting graph_node_metrics for repo")?;
     }
+    sqlx::query("DELETE FROM graph_semantic_edges WHERE repo_name = ?")
+        .bind(repo_name)
+        .execute(&mut **tx)
+        .await
+        .context("deleting graph_semantic_edges for repo")?;
+    sqlx::query("DELETE FROM graph_node_semantics WHERE repo_name = ?")
+        .bind(repo_name)
+        .execute(&mut **tx)
+        .await
+        .context("deleting graph_node_semantics for repo")?;
     sqlx::query("DELETE FROM graph_edges WHERE repo_name = ?")
         .bind(repo_name)
         .execute(&mut **tx)
@@ -2274,6 +2610,28 @@ async fn delete_file_tx(
     repo_name: &str,
     file_path: &str,
 ) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM graph_semantic_edges WHERE repo_name = ? AND \
+         (source IN (SELECT id FROM graph_nodes WHERE repo_name = ? AND file_path = ?) \
+          OR target IN (SELECT id FROM graph_nodes WHERE repo_name = ? AND file_path = ?))",
+    )
+    .bind(repo_name)
+    .bind(repo_name)
+    .bind(file_path)
+    .bind(repo_name)
+    .bind(file_path)
+    .execute(&mut **tx)
+    .await
+    .context("deleting graph_semantic_edges for file")?;
+    sqlx::query(
+        "DELETE FROM graph_node_semantics WHERE node_id IN \
+         (SELECT id FROM graph_nodes WHERE repo_name = ? AND file_path = ?)",
+    )
+    .bind(repo_name)
+    .bind(file_path)
+    .execute(&mut **tx)
+    .await
+    .context("deleting graph_node_semantics for file")?;
     sqlx::query("DELETE FROM graph_nodes WHERE repo_name = ? AND file_path = ?")
         .bind(repo_name)
         .bind(file_path)
@@ -2296,36 +2654,50 @@ async fn delete_file_tx(
 }
 
 async fn upsert_file_tx(tx: &mut Transaction<'_, Sqlite>, file: &GraphFile) -> Result<()> {
-    let errors_json = if file.errors.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&file.errors)?)
-    };
-    sqlx::query(
-        "INSERT INTO graph_files \
-         (repo_name, path, content_hash, language, size, modified_at, indexed_at, node_count, errors) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(repo_name, path) DO UPDATE SET \
-           content_hash = excluded.content_hash, \
-           language = excluded.language, \
-           size = excluded.size, \
-           modified_at = excluded.modified_at, \
-           indexed_at = excluded.indexed_at, \
-           node_count = excluded.node_count, \
-           errors = excluded.errors",
-    )
-    .bind(&file.repo_name)
-    .bind(&file.path)
-    .bind(&file.content_hash)
-    .bind(&file.language)
-    .bind(file.size)
-    .bind(file.modified_at)
-    .bind(file.indexed_at)
-    .bind(file.node_count)
-    .bind(errors_json)
-    .execute(&mut **tx)
-    .await
-    .context("upsert graph_files")?;
+    upsert_files_tx(tx, &[file]).await
+}
+
+async fn upsert_files_tx(tx: &mut Transaction<'_, Sqlite>, files: &[&GraphFile]) -> Result<()> {
+    for chunk in files.chunks(100) {
+        let mut rows: Vec<(&GraphFile, Option<String>)> = Vec::with_capacity(chunk.len());
+        for &file in chunk {
+            let errors_json = if file.errors.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&file.errors)?)
+            };
+            rows.push((file, errors_json));
+        }
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO graph_files \
+             (repo_name, path, content_hash, language, size, modified_at, indexed_at, node_count, errors) ",
+        );
+        qb.push_values(rows, |mut b, (file, errors_json)| {
+            b.push_bind(&file.repo_name)
+                .push_bind(&file.path)
+                .push_bind(&file.content_hash)
+                .push_bind(&file.language)
+                .push_bind(file.size)
+                .push_bind(file.modified_at)
+                .push_bind(file.indexed_at)
+                .push_bind(file.node_count)
+                .push_bind(errors_json);
+        });
+        qb.push(
+            " ON CONFLICT(repo_name, path) DO UPDATE SET \
+               content_hash = excluded.content_hash, \
+               language = excluded.language, \
+               size = excluded.size, \
+               modified_at = excluded.modified_at, \
+               indexed_at = excluded.indexed_at, \
+               node_count = excluded.node_count, \
+               errors = excluded.errors",
+        );
+        qb.build()
+            .execute(&mut **tx)
+            .await
+            .context("upsert graph_files")?;
+    }
     Ok(())
 }
 
@@ -2625,6 +2997,10 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Result<GraphNode> {
         return_type: row.try_get("return_type")?,
         updated_at: row.try_get("updated_at")?,
         metrics: NodeMetrics::default(),
+        semantic_cluster: None,
+        semantic_label: None,
+        semantic_x: None,
+        semantic_y: None,
     })
 }
 

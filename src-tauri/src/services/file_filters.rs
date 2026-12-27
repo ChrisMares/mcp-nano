@@ -274,21 +274,14 @@ pub const CODE_ONLY_IGNORE_LIST: &[&str] = &[
 ];
 
 /// Whole-filename matches (lowercase) excluded by "Code files only".
+/// Lockfiles and OS metadata already covered by [`JUNK_FILENAMES`] are omitted.
 pub const CODE_ONLY_IGNORE_FILENAMES: &[&str] = &[
-    "package-lock.json",
     "npm-shrinkwrap.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
     "bun.lockb",
-    "cargo.lock",
-    "composer.lock",
     "gemfile.lock",
     "poetry.lock",
     "pipfile.lock",
-    "go.sum",
     "mix.lock",
-    ".ds_store",
-    "thumbs.db",
 ];
 
 /// Directory segments excluded by "Code files only".
@@ -323,8 +316,7 @@ pub const CODE_ONLY_IGNORE_DIRS: &[&str] = &[
 /// binaries / build dirs).
 pub fn is_code_only_ignored(path: &Path) -> bool {
     let name = file_name_lower(path);
-    if is_minified(&name)
-        || CODE_ONLY_IGNORE_FILENAMES.contains(&name.as_str())
+    if CODE_ONLY_IGNORE_FILENAMES.contains(&name.as_str())
         || CODE_ONLY_IGNORE_LIST.contains(&extension_lower(path).as_str())
     {
         return true;
@@ -384,17 +376,32 @@ pub struct DataFileStats {
 /// [`DataFileStats`] of a [`DATA_EXTENSIONS`] file, `None` for other files
 /// or when it cannot be read.
 pub fn data_file_stats(path: &Path) -> Option<DataFileStats> {
+    use std::io::Read;
     if !DATA_EXTENSIONS.contains(&extension_lower(path).as_str()) {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let mut lines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
-    if bytes.last().is_some_and(|&b| b != b'\n') {
+    let file = std::fs::File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = [0u8; 8192];
+    let mut lines = 0u64;
+    let mut last = b'\n';
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        lines += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+        last = buf[n - 1];
+    }
+    if total > 0 && last != b'\n' {
         lines += 1;
     }
     Some(DataFileStats {
         lines,
-        bytes: bytes.len() as u64,
+        bytes: bytes.max(total),
     })
 }
 
@@ -413,7 +420,8 @@ pub fn is_qt_translation_file(path: &Path) -> bool {
         return false;
     };
     let head = String::from_utf8_lossy(&head);
-    head.trim_start().starts_with("<?xml")
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    head.starts_with("<?xml")
         && (head.contains("<!DOCTYPE TS") || head.contains("<TS "))
 }
 
@@ -506,11 +514,11 @@ impl IngestFilter {
 
     /// Whether `path` should be ingested.
     ///
-    /// `path` is used for the junk/extension checks (absolute is fine).
-    /// `relative` is the path within the extraction root and is used for test
-    /// detection so unrelated parent directories never match a test segment.
+    /// `path` is used for checks that stat/read the file. `relative` is the
+    /// path within the extraction root and is used for path-segment rules so
+    /// unrelated parent directories never match junk, build, or test segments.
     pub fn allows(&self, path: &Path, relative: &Path) -> bool {
-        if is_junk(path) {
+        if is_junk(relative) {
             return false;
         }
         if is_oversized_config_file(path)
@@ -519,7 +527,7 @@ impl IngestFilter {
         {
             return false;
         }
-        if self.code_only && is_code_only_ignored(path) {
+        if self.code_only && is_code_only_ignored(relative) {
             return false;
         }
         if self.filter_tests && is_test_path(relative) {
@@ -670,6 +678,35 @@ mod tests {
             let path = Path::new(p);
             assert!(keep_tests.allows(path, path), "{p} should be embedded");
         }
+    }
+
+    #[test]
+    fn ingest_filter_uses_relative_path_for_junk_and_build_segments() {
+        let filter = IngestFilter::new(false, false);
+        let abs = Path::new("/tmp/build/checkout/src/app.ts");
+        let rel = Path::new("src/app.ts");
+        assert!(filter.allows(abs, rel));
+        assert!(!filter.allows(
+            Path::new("/tmp/checkout/node_modules/x/index.js"),
+            Path::new("node_modules/x/index.js")
+        ));
+        let code_only = IngestFilter::new(true, false);
+        assert!(code_only.allows(
+            Path::new("/home/dist/project/src/main.rs"),
+            Path::new("src/main.rs")
+        ));
+    }
+
+    #[test]
+    fn qt_translation_file_detects_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.ts");
+        std::fs::write(
+            &path,
+            "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE TS>\n<TS version=\"2.1\"></TS>",
+        )
+        .unwrap();
+        assert!(is_qt_translation_file(&path));
     }
 
     #[test]

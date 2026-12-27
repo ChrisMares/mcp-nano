@@ -240,18 +240,27 @@ fn unwrap_tsql_brackets(input: &str) -> String {
     out
 }
 
-/// Generate a chunk id of the form `<basename>-<identifier>-<8hex>`. Mirrors
-/// `chunk_helpers.generate_chunk_id`. Uses the first 8 characters of a fresh
-/// UUID v4 (alphanumeric ASCII) as the suffix — same uniqueness guarantees
-/// as the Python `random.choices` 8-char pool, without pulling a new dep.
+/// Stable short (8 hex chars) content fingerprint.
+pub fn stable_hash8(input: &str) -> String {
+    stable_hash32(input).chars().take(8).collect()
+}
+
+/// Stable 32 hex-char SHA-256 prefix.
+pub fn stable_hash32(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Generate a deterministic chunk id of the form `<basename>-<identifier>-<8hex>`.
 pub fn generate_chunk_id(file_path: &str, identifier: &str) -> String {
     let basename = file_basename(file_path);
-    let suffix = uuid::Uuid::new_v4()
-        .simple()
-        .to_string()
-        .chars()
-        .take(8)
-        .collect::<String>();
+    let suffix = stable_hash8(&format!("{file_path}|{identifier}"));
     format!("{basename}-{identifier}-{suffix}")
 }
 
@@ -284,6 +293,8 @@ pub fn new_chunk(
         created_at: now_iso(),
         kind,
         keep_whole: false,
+        start_line: 0,
+        end_line: 0,
     }
 }
 
@@ -482,8 +493,12 @@ pub fn make_remainder_chunk(
     if code.trim().is_empty() || is_boilerplate_only_remainder(&code) {
         return None;
     }
+    let remainder_id = generate_chunk_id(
+        file_path,
+        &format!("file_remainder-{}", stable_hash8(&format!("{file_path}|{code}"))),
+    );
     Some(CodeChunk {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: remainder_id,
         repo_name: String::new(),
         file_name: file_basename(file_path),
         code: normalize_code(&code),
@@ -492,6 +507,8 @@ pub fn make_remainder_chunk(
         created_at: now_iso(),
         kind: CodeChunkKind::Generic,
         keep_whole: false,
+        start_line: 0,
+        end_line: 0,
     })
 }
 
@@ -1044,6 +1061,8 @@ mod tests {
         let id = generate_chunk_id("/a/b/f.txt", "my_func");
         assert!(id.starts_with("f.txt-my_func-"));
         assert_eq!(id.len(), "f.txt-my_func-".len() + 8);
+        assert_eq!(id, generate_chunk_id("/a/b/f.txt", "my_func"));
+        assert_ne!(id, generate_chunk_id("/a/b/f.txt", "other"));
     }
 
     #[test]

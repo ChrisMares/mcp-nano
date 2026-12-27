@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions, TryLockError},
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -127,6 +127,7 @@ pub struct QdrantChild(pub Mutex<Option<Child>>);
 pub struct BackendStatus {
     pub qdrant_ready: bool,
     pub qdrant_error: Option<String>,
+    pub startup_error: Option<String>,
     pub http_port: Option<u16>,
     pub grpc_port: Option<u16>,
     pub db_ready: bool,
@@ -446,8 +447,23 @@ fn tail_log(path: &Path, lines: usize) -> String {
     let Ok(mut f) = File::open(path) else {
         return String::new();
     };
-    let mut content = String::new();
-    let _ = f.read_to_string(&mut content);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let want = (lines as u64)
+        .saturating_mul(256)
+        .clamp(4096, 64 * 1024)
+        .min(len);
+    let start = len.saturating_sub(want);
+    if start > 0 {
+        let _ = f.seek(SeekFrom::Start(start));
+    }
+    let mut bytes = Vec::with_capacity(want as usize);
+    let _ = f.read_to_end(&mut bytes);
+    let mut content = String::from_utf8_lossy(&bytes);
+    if start > 0 {
+        if let Some(nl) = content.find('\n') {
+            content = std::borrow::Cow::Owned(content[nl + 1..].to_string());
+        }
+    }
     content
         .lines()
         .rev()
@@ -594,6 +610,7 @@ pub fn status_response(app: &AppHandle, status: &BackendStatus) -> BackendStatus
     BackendStatusResponse {
         qdrant_ready: status.qdrant_ready,
         qdrant_error: status.qdrant_error.clone(),
+        startup_error: status.startup_error.clone(),
         http_port: status.http_port,
         grpc_port: status.grpc_port,
         db_ready: status.db_ready,
@@ -747,6 +764,7 @@ async fn ensure_payload_indexes(client: &Qdrant, collection: &str) -> Result<(),
         .result
         .ok_or_else(|| format!("collection '{collection}' returned no metadata"))?;
 
+    let mut pending = Vec::new();
     for (index_collection, field, field_type, is_tenant) in PAYLOAD_INDEXES {
         if index_collection != collection {
             continue;
@@ -768,7 +786,17 @@ async fn ensure_payload_indexes(client: &Qdrant, collection: &str) -> Result<(),
             builder =
                 builder.field_index_params(KeywordIndexParamsBuilder::default().is_tenant(true));
         }
-        client.create_field_index(builder).await.map_err(|error| {
+        pending.push((field, is_tenant, client.create_field_index(builder)));
+    }
+
+    let results = futures_util::future::join_all(
+        pending
+            .into_iter()
+            .map(|(field, is_tenant, future)| async move { (field, is_tenant, future.await) }),
+    )
+    .await;
+    for (field, is_tenant, result) in results {
+        result.map_err(|error| {
             format!("failed to create index '{field}' on '{collection}': {error}")
         })?;
         info!("Created index '{field}' on '{collection}' (tenant={is_tenant})");

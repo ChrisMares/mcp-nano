@@ -320,6 +320,14 @@ pub struct GraphNode {
     pub updated_at: i64,
     #[serde(default)]
     pub metrics: NodeMetrics,
+    #[serde(default)]
+    pub semantic_cluster: Option<i64>,
+    #[serde(default)]
+    pub semantic_label: Option<String>,
+    #[serde(default)]
+    pub semantic_x: Option<f32>,
+    #[serde(default)]
+    pub semantic_y: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

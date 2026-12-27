@@ -30,6 +30,7 @@ const DEFAULT_LIMIT: i64 = 5;
 pub struct McpAppState {
     pub pool: SqlitePool,
     pub rag: Arc<RagService>,
+    pub graph: Arc<GraphService>,
 }
 
 /// Dynamic MCP server: tools are loaded from SQLite per server name (`server_id` query).
@@ -117,7 +118,7 @@ impl ServerHandler for McpHandler {
                     "Error: code graph tools are not enabled for this server (no code search scopes configured).",
                 )]));
             };
-            let graph = GraphService::new(self.state.pool.clone());
+            let graph = self.state.graph.clone();
             let result = if name == GRAPH_TRAVERSE_TOOL {
                 execute_traverse(&graph, Some(&self.state.rag), &allowed_repos, &args).await
             } else if name == GRAPH_PATH_TOOL {
@@ -185,7 +186,7 @@ impl ServerHandler for McpHandler {
         match self.state.rag.run_rag_query(&requests).await {
             Ok(result) => {
                 let ranked = call.symbol.is_none() || !call.query.is_empty();
-                let summaries = load_graph_summaries(&self.state.pool, &result).await;
+                let summaries = load_graph_summaries(&self.state.graph, &result).await;
                 let text = format_rag_response_with_graph(
                     &result,
                     &display_query,
@@ -203,7 +204,7 @@ impl ServerHandler for McpHandler {
 }
 
 async fn load_graph_summaries(
-    pool: &SqlitePool,
+    graph: &GraphService,
     response: &crate::models::response::RagResponse,
 ) -> HashMap<String, NodeDegreeSummary> {
     let mut ids: HashSet<String> = HashSet::new();
@@ -214,17 +215,14 @@ async fn load_graph_summaries(
             }
         }
     }
-    let mut summaries = HashMap::new();
     if ids.is_empty() {
-        return summaries;
+        return HashMap::new();
     }
-    let graph = GraphService::new(pool.clone());
-    for id in ids {
-        if let Ok(summary) = graph.get_node_degree_summary(&id).await {
-            summaries.insert(id, summary);
-        }
-    }
-    summaries
+    let id_list: Vec<String> = ids.into_iter().collect();
+    graph
+        .get_node_degree_summaries(&id_list)
+        .await
+        .unwrap_or_default()
 }
 
 fn resolve_server_id(context: &RequestContext<RoleServer>) -> Option<String> {

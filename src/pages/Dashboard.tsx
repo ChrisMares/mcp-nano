@@ -5,6 +5,7 @@ import { Database, Search, Plug, Code2, FileText, Server, Wrench, Loader2, Arrow
 import PageHead from "@/components/shared/PageHead";
 import { card, cardInner, btnPrimary } from "@/styles/classes";
 import { useBackendStatus } from "@/hooks/use-backend-status";
+import { isBackendReady } from "@/lib/utils";
 import type { DashboardStats } from "@/types/dashboard";
 import { emptyDashboardStats } from "@/types/dashboard";
 
@@ -55,8 +56,8 @@ const Dashboard: React.FC = () => {
   const [stats, setStats] = useState<DashboardStats>(emptyDashboardStats);
   const [loading, setLoading] = useState(true);
   const backendStatus = useBackendStatus();
-  const backendReady = !!backendStatus?.qdrant_ready && !!backendStatus?.db_ready;
-  const backendFailed = !!backendStatus?.qdrant_error;
+  const backendReady = isBackendReady(backendStatus);
+  const backendFailed = !!backendStatus?.qdrant_error || !!backendStatus?.startup_error;
 
   useEffect(() => {
     if (!backendReady && !backendFailed) return;

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -111,7 +112,21 @@ fn parse_params<T: DeserializeOwned>(params: serde_json::Value, task: &str) -> R
         .with_context(|| format!("deserializing {task} params"))
 }
 
+/// Token-sized chunk config backed by an already-loaded tokenizer.
+fn chunk_config_with_tokenizer(
+    tokenizer: &Tokenizer,
+    size: usize,
+    overlap: usize,
+    what: &str,
+) -> Result<ChunkConfig<Tokenizer>> {
+    ChunkConfig::new(size)
+        .with_sizer(tokenizer.clone())
+        .with_overlap(overlap)
+        .with_context(|| format!("building {what} chunk config"))
+}
+
 /// Token-sized chunk config backed by the tokenizer at `tokenizer_path`.
+#[cfg(test)]
 fn chunk_config(
     tokenizer_path: &Path,
     size: usize,
@@ -120,10 +135,7 @@ fn chunk_config(
 ) -> Result<ChunkConfig<Tokenizer>> {
     let tokenizer = Tokenizer::from_file(tokenizer_path)
         .map_err(|e| anyhow!("loading {what} tokenizer: {e}"))?;
-    ChunkConfig::new(size)
-        .with_sizer(tokenizer)
-        .with_overlap(overlap)
-        .with_context(|| format!("building {what} chunk config"))
+    chunk_config_with_tokenizer(&tokenizer, size, overlap, what)
 }
 
 fn file_name_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
@@ -204,7 +216,7 @@ pub struct IngestionService {
     embedders: Arc<EmbedderState>,
     qdrant: QdrantService,
     graph: GraphService,
-    tokenizer_path: PathBuf,
+    tokenizer: Arc<Tokenizer>,
     splitter: Arc<TextSplitter<Tokenizer>>,
     code_splitter: Arc<TextSplitter<Tokenizer>>,
     markdown_splitter: Arc<MarkdownSplitter<Tokenizer>>,
@@ -251,20 +263,24 @@ impl IngestionService {
         models_dir: &Path,
     ) -> Result<Self> {
         let tokenizer_path = models_dir.join("arctic-embed-xs/tokenizer.json");
-        let splitter = TextSplitter::new(chunk_config(
-            &tokenizer_path,
+        let tokenizer = Arc::new(
+            Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| anyhow!("loading chunk tokenizer: {e}"))?,
+        );
+        let splitter = TextSplitter::new(chunk_config_with_tokenizer(
+            &tokenizer,
             DOC_CHUNK_SIZE,
             DOC_CHUNK_OVERLAP,
             "chunk",
         )?);
-        let code_splitter = TextSplitter::new(chunk_config(
-            &tokenizer_path,
+        let code_splitter = TextSplitter::new(chunk_config_with_tokenizer(
+            &tokenizer,
             CODE_CHUNK_SIZE,
             CODE_CHUNK_OVERLAP,
             "code",
         )?);
-        let markdown_splitter = MarkdownSplitter::new(chunk_config(
-            &tokenizer_path,
+        let markdown_splitter = MarkdownSplitter::new(chunk_config_with_tokenizer(
+            &tokenizer,
             DOC_CHUNK_SIZE,
             DOC_CHUNK_OVERLAP,
             "markdown",
@@ -274,7 +290,7 @@ impl IngestionService {
             embedders,
             qdrant,
             graph: GraphService::new(pool),
-            tokenizer_path,
+            tokenizer,
             splitter: Arc::new(splitter),
             code_splitter: Arc::new(code_splitter),
             markdown_splitter: Arc::new(markdown_splitter),
@@ -401,6 +417,8 @@ impl IngestionService {
         let processed = AtomicUsize::new(0);
         let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let extractions: std::sync::Mutex<Vec<FileExtraction>> = std::sync::Mutex::new(Vec::new());
+        let embedding_sums: std::sync::Mutex<HashMap<String, (Vec<f32>, usize)>> =
+            std::sync::Mutex::new(HashMap::new());
         let max_pct = AtomicI32::new(19);
         let file_progress: ProgressCallback = {
             let outer = progress.clone();
@@ -420,6 +438,7 @@ impl IngestionService {
                 let processed = &processed;
                 let errors = &errors;
                 let extractions = &extractions;
+                let embedding_sums = &embedding_sums;
                 let collection = &collection;
                 let embedding_options = &embedding_options;
                 let extract_dir = &extract_dir;
@@ -478,10 +497,29 @@ impl IngestionService {
                     .await;
                     let file_ms = file_t0.elapsed().as_millis();
                     match result {
-                        Ok((n, maybe_ext)) => {
+                        Ok((n, maybe_ext, node_embeddings)) => {
                             if let Some(ext) = maybe_ext {
                                 if let Ok(mut guard) = extractions.lock() {
                                     guard.push(ext);
+                                }
+                            }
+                            if !node_embeddings.is_empty() {
+                                if let Ok(mut guard) = embedding_sums.lock() {
+                                    for (node_id, vector) in node_embeddings {
+                                        match guard.get_mut(&node_id) {
+                                            Some((sum, count)) => {
+                                                if sum.len() == vector.len() {
+                                                    for (s, v) in sum.iter_mut().zip(vector) {
+                                                        *s += v;
+                                                    }
+                                                    *count += 1;
+                                                }
+                                            }
+                                            None => {
+                                                guard.insert(node_id, (vector, 1));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             let total = processed.fetch_add(n, Ordering::SeqCst) + n;
@@ -560,15 +598,48 @@ impl IngestionService {
                 .index_repo_extractions_with_cancel(repo, collected_extractions, &cancel)
                 .await
             {
-                Ok(summary) => info!(
-                    "process_zip_upload: graph indexed repo={repo} files={file_count} resolved={} failed={}",
-                    summary.resolved,
-                    summary.failed
-                ),
+                Ok(summary) => {
+                    info!(
+                        "process_zip_upload: graph indexed repo={repo} files={file_count} resolved={} failed={}",
+                        summary.resolved,
+                        summary.failed
+                    );
+                    let raw_embeddings = embedding_sums.into_inner().unwrap_or_default();
+                    let pooled: HashMap<String, Vec<f32>> = raw_embeddings
+                        .into_iter()
+                        .filter_map(|(id, (mut sum, count))| {
+                            let count = count.max(1) as f32;
+                            if sum.is_empty() {
+                                return None;
+                            }
+                            for v in &mut sum {
+                                *v /= count;
+                            }
+                            Some((id, sum))
+                        })
+                        .collect();
+                    if !pooled.is_empty() {
+                        if let Err(e) = graph::semantics::index_repo_semantics(
+                            self.graph.store().pool(),
+                            repo,
+                            &pooled,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "process_zip_upload: semantic indexing failed for {repo}: {e:#}"
+                            );
+                        }
+                    }
+                }
                 Err(e) if crate::worker::cancel::is_job_cancelled(&e) => {
                     return Err(e);
                 }
-                Err(e) => error!("process_zip_upload: graph index failed for {repo}: {e:#}"),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("graph index failed for repo {repo}")
+                    });
+                }
             }
         }
 
@@ -631,7 +702,7 @@ impl IngestionService {
             repo_name: None,
             options: &options,
         };
-        let (n, _) = catch_async_panic(
+        let (n, _, _) = catch_async_panic(
             &format!("document {}", p.path),
             self.ingest_file(target, &ProgressBand::upload(&progress, &cancel)),
         )
@@ -698,30 +769,30 @@ impl IngestionService {
             repo_name: p.repo_name.as_deref(),
             options: &options,
         };
-        let (n, maybe_ext) = catch_async_panic(
+        let (n, maybe_ext, _) = catch_async_panic(
             &format!("code file {}", p.path),
             self.ingest_file(target, &ProgressBand::upload(&progress, &cancel)),
         )
         .await?;
         if p.collection == "codebase" {
             if let Some(ext) = maybe_ext {
-                if let Err(e) = self
-                    .graph
+                self.graph
                     .index_single_file_extraction(graph_repo, &resolved_graph_path, &ext)
                     .await
-                {
-                    error!(
-                        "process_code_file_upload: graph index failed for {graph_repo}/{resolved_graph_path}: {e:#}"
-                    );
-                }
-            } else if let Err(e) = self
-                .graph
-                .delete_file(graph_repo, &resolved_graph_path)
-                .await
-            {
-                error!(
-                    "process_code_file_upload: graph cleanup failed for {graph_repo}/{resolved_graph_path}: {e:#}"
-                );
+                    .with_context(|| {
+                        format!(
+                            "graph indexing failed for {graph_repo}/{resolved_graph_path}"
+                        )
+                    })?;
+            } else {
+                self.graph
+                    .delete_file(graph_repo, &resolved_graph_path)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "graph cleanup failed for {graph_repo}/{resolved_graph_path}"
+                        )
+                    })?;
             }
         }
         finish_upload(
@@ -739,8 +810,8 @@ impl IngestionService {
         chunk_size: usize,
         chunk_overlap: usize,
     ) -> Result<TextSplitter<Tokenizer>> {
-        Ok(TextSplitter::new(chunk_config(
-            &self.tokenizer_path,
+        Ok(TextSplitter::new(chunk_config_with_tokenizer(
+            &self.tokenizer,
             chunk_size,
             chunk_overlap,
             "website",
@@ -771,7 +842,9 @@ impl IngestionService {
             .into_iter()
             .flatten()
         {
-            base_metadata.insert(k.clone(), v.clone());
+            if !is_reserved_payload_key(k) {
+                base_metadata.insert(k.clone(), v.clone());
+            }
         }
 
         struct HtmlCacheClearGuard;
@@ -820,7 +893,7 @@ impl IngestionService {
             end: 100,
             cancel: &cancel,
         };
-        let n = catch_async_panic(
+        let (n, _) = catch_async_panic(
             "website embed",
             self.embed_and_upsert_documents(&chunks, "general", serde_json::Map::new(), &band),
         )
@@ -882,7 +955,7 @@ impl IngestionService {
         &self,
         target: FileTarget<'_>,
         band: &ProgressBand<'_>,
-    ) -> Result<(usize, Option<FileExtraction>)> {
+    ) -> Result<(usize, Option<FileExtraction>, Vec<(String, Vec<f32>)>)> {
         let FileTarget {
             path,
             repo_path,
@@ -896,11 +969,15 @@ impl IngestionService {
             cancel,
             ..
         } = *band;
-        if file_filters::is_junk(path) {
-            return Ok((0, None));
+        let file_name = strip_job_prefix(file_name_or(path, "unknown"));
+        let junk_candidate = repo_path
+            .filter(|p| !p.is_empty())
+            .map(Path::new)
+            .unwrap_or_else(|| Path::new(file_name.as_str()));
+        if file_filters::is_junk(junk_candidate) {
+            return Ok((0, None, Vec::new()));
         }
         ensure_not_cancelled(cancel)?;
-        let file_name = strip_job_prefix(file_name_or(path, "unknown"));
         let display = file_name.clone();
         let doc_type = path
             .extension()
@@ -927,25 +1004,56 @@ impl IngestionService {
             let graph_path = repo_path.unwrap_or(&file_name);
             let name_override = Some(file_name.clone());
             let t0 = std::time::Instant::now();
-            let (mut code_chunks, maybe_ext) =
-                catch_sync_panic(&format!("code chunker {path_display}"), || {
-                    match ingestion::code_chunker::read_file_text(&path_buf) {
+            let chunk_path = path_buf.clone();
+            let chunk_label = format!("code chunker {path_display}");
+            let repo_owned = repo.to_string();
+            let graph_repo_owned = graph_repo.to_string();
+            let graph_path_owned = graph_path.to_string();
+            let splitter = self.code_splitter.clone();
+            let chunk_name_override = name_override.clone();
+            let (mut code_chunks, maybe_ext) = tokio::task::spawn_blocking(move || {
+                catch_sync_panic(&chunk_label, || {
+                    match ingestion::code_chunker::read_file_text(&chunk_path) {
                         Ok(src) => {
                             let lang = ingestion::code_chunker::language_for_file(
-                                &path_buf,
+                                &chunk_path,
                                 Some(&src),
                             );
-                            let docs = ingestion::code_chunker::chunk_source_to_documents(
-                                &path_buf,
-                                &src,
-                                lang,
-                                repo,
-                                name_override.as_deref(),
-                                &self.code_splitter,
-                                CODE_CHUNK_SIZE,
-                            );
+                            let tree = lang.and_then(|l| {
+                                if l == ingestion::code_chunker::Language::Sql {
+                                    None
+                                } else {
+                                    ingestion::code_chunker::parse_source(l, &src)
+                                }
+                            });
+                            let docs =
+                                ingestion::code_chunker::chunk_source_to_documents_with_tree(
+                                    &chunk_path,
+                                    &src,
+                                    lang,
+                                    &repo_owned,
+                                    chunk_name_override.as_deref(),
+                                    &splitter,
+                                    CODE_CHUNK_SIZE,
+                                    tree.as_ref(),
+                                );
                             let ext = lang.and_then(|l| {
-                                let e = graph::extract_file(graph_repo, graph_path, l, &src);
+                                let e = if let Some(tree) = tree.as_ref() {
+                                    graph::extract::extract_file_from_tree(
+                                        &graph_repo_owned,
+                                        &graph_path_owned,
+                                        l,
+                                        &src,
+                                        tree,
+                                    )
+                                } else {
+                                    graph::extract_file(
+                                        &graph_repo_owned,
+                                        &graph_path_owned,
+                                        l,
+                                        &src,
+                                    )
+                                };
                                 if e.nodes.is_empty() {
                                     None
                                 } else {
@@ -956,7 +1064,10 @@ impl IngestionService {
                         }
                         Err(_) => (Vec::new(), None),
                     }
-                })?;
+                })
+            })
+            .await
+            .map_err(|e| join_error("chunk", &path_display, e))??;
             if let Some(ref ext) = maybe_ext {
                 for chunk in &mut code_chunks {
                     let sym = chunk.metadata.get("symbol").and_then(|v| v.as_str());
@@ -974,13 +1085,18 @@ impl IngestionService {
                             "node_id".into(),
                             serde_json::Value::String(node.id.clone()),
                         );
-                        chunk.metadata.insert(
-                            "start_line".into(),
-                            serde_json::Value::from(node.start_line),
-                        );
-                        chunk
-                            .metadata
-                            .insert("end_line".into(), serde_json::Value::from(node.end_line));
+                        if !chunk.metadata.contains_key("start_line") {
+                            chunk.metadata.insert(
+                                "start_line".into(),
+                                serde_json::Value::from(node.start_line),
+                            );
+                        }
+                        if !chunk.metadata.contains_key("end_line") {
+                            chunk
+                                .metadata
+                                .insert("end_line".into(), serde_json::Value::from(node.end_line));
+                        }
+                        enrich_code_chunk_header(chunk, ext, node, graph_path);
                     }
                 }
             }
@@ -998,7 +1114,7 @@ impl IngestionService {
                     code_chunks.len()
                 );
             }
-            enforce_max_chunk_chars(code_chunks)
+            code_chunks
         } else {
             let path_for_load = path_buf.clone();
             let load_t0 = std::time::Instant::now();
@@ -1083,7 +1199,7 @@ impl IngestionService {
 
         if chunks.is_empty() {
             debug!("ingest: no chunks for {path_display}");
-            return Ok((0, file_extraction));
+            return Ok((0, file_extraction, Vec::new()));
         }
 
         progress(
@@ -1102,11 +1218,11 @@ impl IngestionService {
             options,
             file_filters::data_file_stats(path),
         );
-        let count = self
+        let (count, node_embeddings) = self
             .embed_and_upsert_documents(&chunks, collection, extra_meta, band)
             .await
             .with_context(|| format!("embed/upsert failed for {path_display}"))?;
-        Ok((count, file_extraction))
+        Ok((count, file_extraction, node_embeddings))
     }
 
     /// Embed a list of prebuilt `DocumentChunk`s into Qdrant, merging
@@ -1118,7 +1234,7 @@ impl IngestionService {
         collection: &str,
         extra_meta: serde_json::Map<String, serde_json::Value>,
         band: &ProgressBand<'_>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<(String, Vec<f32>)>)> {
         let ProgressBand {
             progress,
             start: range_start,
@@ -1126,7 +1242,7 @@ impl IngestionService {
             cancel,
         } = *band;
         if chunks.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         debug!(
             "embed_and_upsert: {} chunks → {collection} [{range_start}..{range_end}]",
@@ -1236,10 +1352,11 @@ impl IngestionService {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                Uuid::parse_str(&c.id).unwrap_or_else(|_| {
-                    let key = format!("{collection}|{repo_scope}|{path_scope}|{}|{i}", c.id);
-                    Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
-                })
+                let content_hash = ingestion::code_chunker::helpers::stable_hash32(&c.content);
+                let key = format!(
+                    "{collection}|{repo_scope}|{path_scope}|{i}|{content_hash}"
+                );
+                Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
             })
             .collect();
 
@@ -1262,8 +1379,84 @@ impl IngestionService {
             )
             .await
             .context("upserting chunks to Qdrant")?;
-        Ok(chunks.len())
+        let mut node_embeddings: Vec<(String, Vec<f32>)> = Vec::new();
+        for (i, meta) in metadatas.iter().enumerate() {
+            if let Some(node_id) = meta.get("node_id").and_then(|v| v.as_str()) {
+                if !node_id.is_empty() {
+                    node_embeddings.push((node_id.to_string(), embeddings_list[i].clone()));
+                }
+            }
+        }
+        Ok((chunks.len(), node_embeddings))
     }
+}
+
+/// Add graph-derived context to a code chunk's embedding header after it has
+/// been matched to a graph node.
+fn enrich_code_chunk_header(
+    chunk: &mut ingestion::DocumentChunk,
+    ext: &FileExtraction,
+    node: &graph::GraphNode,
+    graph_path: &str,
+) {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(base) = &chunk.code_header {
+        parts.push(base.clone());
+    }
+    parts.push(format!("Path: {graph_path}"));
+    if !node.qualified_name.is_empty() && node.qualified_name != node.name {
+        parts.push(format!("Qualified: {}", node.qualified_name));
+    }
+    if let Some(vis) = &node.visibility {
+        parts.push(format!("Visibility: {vis}"));
+    }
+    if node.is_abstract {
+        parts.push("Abstract: true".to_string());
+    }
+    if !node.type_parameters.is_empty() {
+        parts.push(format!("Type Parameters: {}", node.type_parameters.join(", ")));
+    }
+    if let Some(doc) = &node.docstring {
+        let doc: String = doc.chars().take(180).collect();
+        if !doc.is_empty() {
+            parts.push(format!("Doc: {doc}"));
+        }
+    }
+    let mut bases: Vec<&str> = Vec::new();
+    for edge in &ext.edges {
+        if edge.source == node.id
+            && matches!(
+                edge.kind,
+                graph::EdgeKind::Extends | graph::EdgeKind::Implements
+            )
+        {
+            if let Some(target) = ext.nodes.iter().find(|n| n.id == edge.target) {
+                if !bases.contains(&target.name.as_str()) {
+                    bases.push(target.name.as_str());
+                }
+            }
+        }
+    }
+    if !bases.is_empty() {
+        parts.push(format!("Bases: {}", bases.join(", ")));
+    }
+    let mut calls: Vec<&str> = Vec::new();
+    for uref in &ext.unresolved_refs {
+        if uref.from_node_id == node.id && uref.reference_kind == graph::EdgeKind::Calls {
+            let tail = crate::services::graph::reference_name_tail(&uref.reference_name);
+            if !tail.is_empty() && !calls.contains(&tail) {
+                calls.push(tail);
+                if calls.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    if !calls.is_empty() {
+        parts.push(format!("Calls: {}", calls.join(", ")));
+    }
+    let header = parts.join("\n");
+    chunk.code_header = Some(header.chars().take(800).collect());
 }
 
 /// Re-tokenize a list of `DocumentChunk`s. Each input chunk whose `content`
@@ -1276,6 +1469,7 @@ impl IngestionService {
 /// After the token splitter, any remaining piece larger than
 /// [`MAX_CHUNK_CHARS`] is hard-split by character count (minified one-liners
 /// often don't break under the token splitter alone).
+#[cfg(test)]
 pub fn split_document_chunks(
     chunks: Vec<ingestion::DocumentChunk>,
     splitter: &TextSplitter<Tokenizer>,
@@ -1335,7 +1529,12 @@ fn split_document_chunks_with_progress(
             for sub in parts {
                 for piece in ingestion::types::hard_split_chars(&sub, MAX_CHUNK_CHARS) {
                     let mut child = chunk.clone();
-                    child.id = Uuid::new_v4().to_string();
+                    child.id = format!(
+                        "{}-part-{}-{}",
+                        chunk.id,
+                        doc_out.len(),
+                        ingestion::code_chunker::helpers::stable_hash8(&piece)
+                    );
                     child.content = piece;
                     doc_out.push(child);
                 }
@@ -1463,7 +1662,7 @@ pub(crate) fn upload_conditions(
 /// group, user-provided metadata, and `file_lines`/`file_bytes` for data
 /// files. Chunk-specific fields (chunk_index, content) are added by the
 /// caller.
-fn is_reserved_payload_key(key: &str) -> bool {
+pub(crate) fn is_reserved_payload_key(key: &str) -> bool {
     matches!(
         key,
         "content"
@@ -1485,6 +1684,7 @@ fn is_reserved_payload_key(key: &str) -> bool {
             | "calls"
             | "members"
             | "type"
+            | "source"
     )
 }
 
@@ -1549,6 +1749,7 @@ pub fn repo_name_from_zip_filename(zip_filename: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn is_keep_whole_chunk(chunk: &ingestion::DocumentChunk) -> bool {
     chunk
         .metadata
@@ -1557,6 +1758,7 @@ fn is_keep_whole_chunk(chunk: &ingestion::DocumentChunk) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn enforce_max_chunk_chars(chunks: Vec<ingestion::DocumentChunk>) -> Vec<ingestion::DocumentChunk> {
     let mut out: Vec<ingestion::DocumentChunk> = chunks
         .into_par_iter()
@@ -1601,8 +1803,9 @@ fn unzip_to(zip_path: &str, dest: &Path) -> Result<()> {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut out = std::fs::File::create(&out_path)?;
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path)?);
             std::io::copy(&mut entry, &mut out)?;
+            out.into_inner().map_err(|e| e.into_error())?;
         }
     }
     Ok(())
@@ -1721,13 +1924,16 @@ mod tests {
             group: Some("docs".to_string()),
             filter_test_files: None,
             code_files_only: None,
-            metadata: Some(serde_json::json!({"source": "manual"})),
+            metadata: Some(serde_json::json!({"custom_tag": "manual"})),
         };
         let map = build_base_metadata("notes.txt", "notes.txt", "txt", None, &opts, None);
         assert_eq!(map.get("file_name").unwrap().as_str().unwrap(), "notes.txt");
         assert_eq!(map.get("doc_type").unwrap().as_str().unwrap(), "txt");
         assert_eq!(map.get("group").unwrap().as_str().unwrap(), "docs");
-        assert_eq!(map.get("source").unwrap().as_str().unwrap(), "manual");
+        assert_eq!(
+            map.get("custom_tag").unwrap().as_str().unwrap(),
+            "manual"
+        );
         assert!(map.get("created_at").is_some());
         assert!(map.get("repo_name").is_none());
     }

@@ -29,7 +29,7 @@ use crate::services::qdrant_service::QdrantService;
 use crate::worker::progress::{
     emit_job_cancelled, emit_job_event, now_iso, JobProgressEvent, CANCELLED_MESSAGE,
 };
-use crate::worker::JobCancellation;
+use crate::worker::{notify_worker, JobCancellation};
 
 #[tauri::command]
 pub async fn upload_repo_zip(
@@ -331,52 +331,51 @@ async fn enqueue_upload_jobs(
         let job_id = Uuid::new_v4();
         let dest_name = format!("{job_id}_{orig_name}");
         let dest_path = uploads_dir.join(&dest_name);
-        if let Err(e) = std::fs::copy(&source, &dest_path) {
+        let copy_source = source.clone();
+        let copy_dest = dest_path.clone();
+        let copied = tokio::task::spawn_blocking(move || std::fs::copy(&copy_source, &copy_dest))
+            .await
+            .map_err(|e| format!("copy task failed for {p}: {e}"))
+            .and_then(|result| result.map_err(|e| e.to_string()));
+        if let Err(e) = copied {
             errors.push(format!("copy {p} to {}: {e}", dest_path.display()));
             continue;
         }
         let job_id_str = job_id.to_string();
         let task_params = task_params_for(&orig_name, &dest_path, &job_id_str, embedding_options);
-        let task_params_str =
-            serde_json::to_string(&task_params).unwrap_or_else(|_| "{}".to_string());
-        if let Err(e) = sqlx::query(
-            "INSERT INTO job_status (job_id, status, created_at, updated_at, progress_percentage, task_name, task_params, storage_object_id, file_name) \
-             VALUES (?, 'PENDING', ?, ?, 0, ?, ?, ?, ?)",
-        )
-        .bind(&job_id_str)
-        .bind(&now)
-        .bind(&now)
-        .bind(task_name)
-        .bind(&task_params_str)
-        .bind(&job_id_str)
-        .bind(&orig_name)
-        .execute(&pool)
-        .await
-        {
-            errors.push(format!("insert job_status: {e}"));
-            let _ = std::fs::remove_file(&dest_path);
-            continue;
-        }
-
-        let repo_name = task_params
-            .pointer("/embedding_options/repo_name")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                task_params
-                    .get("repo_name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
-            .or_else(|| {
-                if task_name == "process_zip" {
-                    Some(
-                        crate::services::ingestion_service::repo_name_from_zip_filename(&orig_name),
-                    )
-                } else {
-                    embedding_options.repo_name.clone()
-                }
-            });
+        let task_params_str = match serde_json::to_string(&task_params) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("serialize task_params for {orig_name}: {e}"));
+                let _ = std::fs::remove_file(&dest_path);
+                continue;
+            }
+        };
+        let repo_name = if collection == "codebase" {
+            task_params
+                .pointer("/embedding_options/repo_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    task_params
+                        .get("repo_name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .or_else(|| {
+                    if task_name == "process_zip" {
+                        Some(
+                            crate::services::ingestion_service::repo_name_from_zip_filename(
+                                &orig_name,
+                            ),
+                        )
+                    } else {
+                        embedding_options.repo_name.clone()
+                    }
+                })
+        } else {
+            None
+        };
         let group_id = embedding_options.group.clone();
         let size_bytes = std::fs::metadata(&source).ok().map(|m| m.len() as i64);
         let file_type = source
@@ -384,23 +383,53 @@ async fn enqueue_upload_jobs(
             .and_then(|e| e.to_str())
             .unwrap_or("bin")
             .to_string();
-        if let Err(e) = sqlx::query(
-            "INSERT INTO file_metadata \
-             (storage_object_id, full_path, file_type, size_bytes, repo_name, group_id, status, created_at, collection) \
-             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-        )
-        .bind(&job_id_str)
-        .bind(&orig_name)
-        .bind(&file_type)
-        .bind(size_bytes)
-        .bind(repo_name)
-        .bind(group_id)
-        .bind(&now)
-        .bind(&collection)
-        .execute(&pool)
-        .await
-        {
-            errors.push(format!("insert file_metadata: {e}"));
+
+        let insert_result = async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("beginning upload transaction: {e}"))?;
+            sqlx::query(
+                "INSERT INTO job_status (job_id, status, created_at, updated_at, progress_percentage, task_name, task_params, storage_object_id, file_name) \
+                 VALUES (?, 'PENDING', ?, ?, 0, ?, ?, ?, ?)",
+            )
+            .bind(&job_id_str)
+            .bind(&now)
+            .bind(&now)
+            .bind(task_name)
+            .bind(&task_params_str)
+            .bind(&job_id_str)
+            .bind(&orig_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("insert job_status: {e}"))?;
+
+            sqlx::query(
+                "INSERT INTO file_metadata \
+                 (storage_object_id, full_path, file_type, size_bytes, repo_name, group_id, status, created_at, collection) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+            )
+            .bind(&job_id_str)
+            .bind(&orig_name)
+            .bind(&file_type)
+            .bind(size_bytes)
+            .bind(repo_name)
+            .bind(group_id)
+            .bind(&now)
+            .bind(&collection)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("insert file_metadata: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("committing upload transaction: {e}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(e) = insert_result {
+            errors.push(e);
+            let _ = std::fs::remove_file(&dest_path);
+            continue;
         }
 
         emit_job_event(
@@ -421,6 +450,9 @@ async fn enqueue_upload_jobs(
             collection: collection.clone(),
             status: "PENDING".to_string(),
         });
+    }
+    if !entries.is_empty() {
+        notify_worker();
     }
 
     let message = if errors.is_empty() {

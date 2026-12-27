@@ -78,6 +78,20 @@ pub fn emit_job_cancelled(app: &AppHandle, job_id: &str, file_name: Option<Strin
     );
 }
 
+/// Emit a standardized `job_finished` event.
+pub fn emit_job_finished(
+    app: &AppHandle,
+    job_id: &str,
+    file_name: Option<String>,
+    message: Option<String>,
+) {
+    emit_job_event(
+        app,
+        "job_finished",
+        &JobProgressEvent::new(job_id, 100, "FINISHED", file_name, message),
+    );
+}
+
 /// A no-op progress callback for tests / tasks that don't report progress.
 pub fn noop_progress() -> ProgressCallback {
     Arc::new(|_pct, _msg| Box::pin(async {}))
@@ -173,29 +187,32 @@ pub async fn update_job_progress(
 ) -> Result<()> {
     let clamped = pct.clamp(0, 100);
     let now = now_iso();
-    sqlx::query("UPDATE job_status SET progress_percentage = ?, updated_at = ? WHERE job_id = ?")
-        .bind(clamped)
-        .bind(&now)
-        .bind(job_id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE job_status SET progress_percentage = ?, updated_at = ? WHERE job_id = ? AND status = 'RUNNING'",
+    )
+    .bind(clamped)
+    .bind(&now)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 /// Set the terminal status of a job. `result` is stored when status is
-/// `FINISHED`; `error` is stored when status is `FAILED`. Terminal updates
-/// always overwrite the previous values (no COALESCE) so progress callbacks
-/// can't race with the final state.
+/// `FINISHED`; `error` is stored when status is `FAILED`. Only updates rows
+/// that are still `RUNNING`, so concurrent cancellation or stale-job reclaim
+/// cannot be overwritten by a later terminal transition.
 pub async fn set_job_status(
     pool: &SqlitePool,
     job_id: &str,
     status: &str,
     result: Option<&str>,
     error: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
     let now = now_iso();
-    sqlx::query(
-        "UPDATE job_status SET status = ?, updated_at = ?, result = ?, error_message = ? WHERE job_id = ?",
+    let res = sqlx::query(
+        "UPDATE job_status SET status = ?, updated_at = ?, result = ?, error_message = ? \
+         WHERE job_id = ? AND status = 'RUNNING'",
     )
     .bind(status)
     .bind(&now)
@@ -204,7 +221,27 @@ pub async fn set_job_status(
     .bind(job_id)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(res.rows_affected() > 0)
+}
+
+/// Atomically mark a `RUNNING` job `FINISHED` at 100% while storing its result.
+/// Returns whether the row transitioned (false if it was already terminal).
+pub async fn finish_job_running(
+    pool: &SqlitePool,
+    job_id: &str,
+    result: Option<&str>,
+) -> Result<bool> {
+    let now = now_iso();
+    let res = sqlx::query(
+        "UPDATE job_status SET status = 'FINISHED', progress_percentage = 100, updated_at = ?, \
+         result = ?, error_message = NULL WHERE job_id = ? AND status = 'RUNNING'",
+    )
+    .bind(&now)
+    .bind(result)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// ISO 8601 UTC timestamp. SQLite stores datetimes as text in this format
@@ -291,7 +328,7 @@ mod tests {
         .execute(&pool)
         .await?;
 
-        set_job_status(&pool, "job-2", "FINISHED", Some("done"), None).await?;
+        assert!(set_job_status(&pool, "job-2", "FINISHED", Some("done"), None).await?);
         let row =
             sqlx::query("SELECT status, result, error_message FROM job_status WHERE job_id = ?")
                 .bind("job-2")
@@ -301,15 +338,40 @@ mod tests {
         assert_eq!(row.get::<String, _>(1), "done");
         assert!(row.get::<Option<String>, _>(2).is_none());
 
-        set_job_status(&pool, "job-2", "FAILED", None, Some("boom")).await?;
+        // Terminal rows cannot be overwritten by another terminal transition.
+        assert!(!set_job_status(&pool, "job-2", "FAILED", None, Some("boom")).await?);
         let row =
             sqlx::query("SELECT status, result, error_message FROM job_status WHERE job_id = ?")
                 .bind("job-2")
                 .fetch_one(&pool)
                 .await?;
-        assert_eq!(row.get::<String, _>(0), "FAILED");
-        assert!(row.get::<Option<String>, _>(1).is_none());
-        assert_eq!(row.get::<Option<String>, _>(2).unwrap(), "boom");
+        assert_eq!(row.get::<String, _>(0), "FINISHED");
+        assert_eq!(row.get::<String, _>(1), "done");
+        assert!(row.get::<Option<String>, _>(2).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_job_running_sets_progress_and_finishes_once() -> Result<()> {
+        use sqlx::Row;
+        let dir = tempfile::tempdir()?;
+        let pool = open_in_memory_pool(&dir).await?;
+        sqlx::query(
+            "INSERT INTO job_status (job_id, status, progress_percentage) VALUES (?, 'RUNNING', 40)",
+        )
+        .bind("job-3")
+        .execute(&pool)
+        .await?;
+        assert!(finish_job_running(&pool, "job-3", Some("ok")).await?);
+        let row =
+            sqlx::query("SELECT status, progress_percentage, result FROM job_status WHERE job_id = ?")
+                .bind("job-3")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(row.get::<String, _>(0), "FINISHED");
+        assert_eq!(row.get::<i64, _>(1), 100);
+        assert_eq!(row.get::<Option<String>, _>(2).as_deref(), Some("ok"));
+        assert!(!finish_job_running(&pool, "job-3", Some("again")).await?);
         Ok(())
     }
 

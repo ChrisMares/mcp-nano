@@ -13,454 +13,24 @@ use super::data::{
     NodeDetails, RepoCategoryCounts, DEFAULT_NODE_LIMIT,
 };
 use super::flow_layout::{
-    build_flow_layout, hit_test_flow_node, FlowLayout, FLOW_MAX_NODES,
+    build_flow_layout, hit_test_flow_node, FlowEdgeClass, FlowLayout, FLOW_MAX_NODES,
 };
 use super::ipc::ViewerCommand;
 use super::layout::{hit_test_node, Camera, LayoutState};
 use super::renderer::{make_paint_callback, GraphGpuPayload};
 use crate::services::graph::{
-    EdgeKind, GraphEdge, GraphNode, NodeKind, NodeSortBy, RepoGraphStats, Subgraph,
+    EdgeKind, GraphEdge, GraphNode, NodeKind, RepoGraphStats, Subgraph,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CanvasMode {
-    #[default]
-    Graph,
-    Flow,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ColorMode {
-    #[default]
-    Kind,
-    Hotspot,
-    Complexity,
-    MostHit,
-    Cycles,
-}
-
-impl ColorMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Kind => "Kind",
-            Self::Hotspot => "Hotspot Risk",
-            Self::Complexity => "Complexity",
-            Self::MostHit => "Most Hit",
-            Self::Cycles => "Cycles",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Kind => {
-                "Color nodes by code type (files, classes, functions, components) with neutral sizing."
-            }
-            Self::Hotspot => {
-                "Color by Hotspot Risk (0-100): combines code complexity with how many other nodes depend on it, plus a 1.22x boost if it is in a dependency cycle. Larger dots have a bigger ripple effect; coral rings mark cycles."
-            }
-            Self::Complexity => {
-                "Color by Cognitive Complexity: measures how hard code is to follow by weighting branches (if/loops/catch/match) by their nesting depth. Larger dots have more upstream dependents."
-            }
-            Self::MostHit => {
-                "Color by Blast Radius & Usage: highlights core hubs that many upstream files or symbols call or import (direct callers + transitive dependents up to 5 hops away + PageRank)."
-            }
-            Self::Cycles => {
-                "Highlight circular dependencies (Tarjan strongly connected components): coral nodes and edges form a loop of 2+ files or symbols that mutually depend on each other."
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FocusPreset {
-    #[default]
-    All,
-    Hotspots,
-    Complex,
-    MostHit,
-    Cycles,
-}
-
-impl FocusPreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "Default",
-            Self::Hotspots => "Hotspots",
-            Self::Complex => "Complex",
-            Self::MostHit => "Most Hit",
-            Self::Cycles => "Cycles",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::All => {
-                "Default view: loads the most-connected nodes colored by type (files, classes, functions, components) with no risk heatmap."
-            }
-            Self::Hotspots => {
-                "Focus on the riskiest code to change (Hotspot Score 0-100).\nHow it's calculated: combines code complexity (cognitive, cyclomatic, nesting depth, line count) x structural impact (direct callers, transitive blast radius, PageRank) x 1.22 if inside a dependency cycle."
-            }
-            Self::Complex => {
-                "Focus on the hardest-to-read code (Cognitive Complexity).\nHow it's calculated: counts control-flow branches (if, loops, switch, catch, boolean chains) with extra penalty for each level of nesting. Files and classes roll up their worst symbol."
-            }
-            Self::MostHit => {
-                "Focus on the highest-impact core hubs (Blast Radius).\nHow it's calculated: traces callers/importers backward up to 5 hops to count how many upstream nodes could be affected by a change here, ranked with direct fan-in and PageRank."
-            }
-            Self::Cycles => {
-                "Focus on circular dependencies (dependency loops).\nHow it's calculated: runs Tarjan's strongly connected components (SCC) algorithm on call/import edges to find groups of 2+ files or symbols that directly or indirectly depend on each other."
-            }
-        }
-    }
-
-    pub fn sort_by(self) -> NodeSortBy {
-        match self {
-            Self::All => NodeSortBy::Degree,
-            Self::Hotspots => NodeSortBy::Hotspot,
-            Self::Complex => NodeSortBy::Cognitive,
-            Self::MostHit => NodeSortBy::Impact,
-            Self::Cycles => NodeSortBy::Cycles,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HotListSort {
-    #[default]
-    Hits,
-    Risk,
-    Complex,
-    Nesting,
-}
-
-impl HotListSort {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hits => "Hits",
-            Self::Risk => "Risk",
-            Self::Complex => "Complex",
-            Self::Nesting => "Nesting",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Hits => "Sort by most direct connections (incoming + outgoing calls/imports).",
-            Self::Risk => "Sort by composite Hotspot Risk score (0-100): complexity x blast radius.",
-            Self::Complex => "Sort by Cognitive Complexity (nesting-weighted branch difficulty).",
-            Self::Nesting => "Sort by deepest control-flow nesting level (if/loop inside if/loop).",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MetricThresholds {
-    pub min_cognitive: i64,
-    pub min_cyclomatic: i64,
-    pub min_nesting: i64,
-    pub min_fan_in: i64,
-    pub cycles_only: bool,
-}
-
-impl MetricThresholds {
-    pub fn is_active(&self) -> bool {
-        self.min_cognitive > 0
-            || self.min_cyclomatic > 0
-            || self.min_nesting > 0
-            || self.min_fan_in > 0
-            || self.cycles_only
-    }
-
-    pub fn matches(&self, node: &GraphNode) -> bool {
-        let m = &node.metrics;
-        if self.min_cognitive > 0 && m.cognitive < self.min_cognitive {
-            return false;
-        }
-        if self.min_cyclomatic > 0 && m.cyclomatic < self.min_cyclomatic {
-            return false;
-        }
-        if self.min_nesting > 0 && m.max_nesting < self.min_nesting {
-            return false;
-        }
-        if self.min_fan_in > 0 && m.fan_in < self.min_fan_in {
-            return false;
-        }
-        if self.cycles_only && !m.in_cycle {
-            return false;
-        }
-        true
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeCategory {
-    Files,
-    Classes,
-    Functions,
-    Components,
-}
-
-impl NodeCategory {
-    pub fn from_kind(kind: NodeKind) -> Self {
-        match kind {
-            NodeKind::File => Self::Files,
-            NodeKind::Class
-            | NodeKind::Struct
-            | NodeKind::Interface
-            | NodeKind::Trait
-            | NodeKind::Protocol
-            | NodeKind::Enum
-            | NodeKind::TypeAlias
-            | NodeKind::Module
-            | NodeKind::Namespace => Self::Classes,
-            NodeKind::Component => Self::Components,
-            _ => Self::Functions,
-        }
-    }
-
-    pub fn node_kinds(self) -> Vec<NodeKind> {
-        match self {
-            Self::Files => vec![NodeKind::File],
-            Self::Classes => vec![
-                NodeKind::Class,
-                NodeKind::Struct,
-                NodeKind::Interface,
-                NodeKind::Trait,
-                NodeKind::Protocol,
-                NodeKind::Enum,
-                NodeKind::TypeAlias,
-                NodeKind::Module,
-                NodeKind::Namespace,
-            ],
-            Self::Functions => vec![
-                NodeKind::Function,
-                NodeKind::Method,
-                NodeKind::Property,
-                NodeKind::Field,
-                NodeKind::Variable,
-                NodeKind::Constant,
-                NodeKind::EnumMember,
-                NodeKind::Parameter,
-                NodeKind::Import,
-                NodeKind::Export,
-                NodeKind::Route,
-            ],
-            Self::Components => vec![NodeKind::Component],
-        }
-    }
-
-    pub fn color(self) -> Color32 {
-        match self {
-            Self::Files => Color32::from_rgb(96, 165, 250),
-            Self::Classes => Color32::from_rgb(192, 132, 252),
-            Self::Functions => Color32::from_rgb(52, 211, 153),
-            Self::Components => Color32::from_rgb(251, 146, 60),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EdgeCategory {
-    Calls,
-    Imports,
-    Extends,
-}
-
-impl EdgeCategory {
-    pub fn from_kind(kind: EdgeKind) -> Self {
-        match kind {
-            EdgeKind::Calls
-            | EdgeKind::References
-            | EdgeKind::Instantiates
-            | EdgeKind::Decorates => Self::Calls,
-            EdgeKind::Imports | EdgeKind::Exports | EdgeKind::Contains => Self::Imports,
-            EdgeKind::Extends
-            | EdgeKind::Implements
-            | EdgeKind::Overrides
-            | EdgeKind::TypeOf
-            | EdgeKind::Returns => Self::Extends,
-        }
-    }
-
-    pub fn edge_kinds(self) -> Vec<EdgeKind> {
-        match self {
-            Self::Calls => vec![
-                EdgeKind::Calls,
-                EdgeKind::References,
-                EdgeKind::Instantiates,
-                EdgeKind::Decorates,
-            ],
-            Self::Imports => vec![EdgeKind::Imports, EdgeKind::Exports, EdgeKind::Contains],
-            Self::Extends => vec![
-                EdgeKind::Extends,
-                EdgeKind::Implements,
-                EdgeKind::Overrides,
-                EdgeKind::TypeOf,
-                EdgeKind::Returns,
-            ],
-        }
-    }
-
-    pub fn swatch_color(self) -> Color32 {
-        match self {
-            Self::Calls => Color32::from_rgb(96, 165, 218),
-            Self::Imports => Color32::from_rgb(168, 152, 118),
-            Self::Extends => Color32::from_rgb(176, 136, 232),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilterState {
-    pub show_files: bool,
-    pub show_classes: bool,
-    pub show_functions: bool,
-    pub show_components: bool,
-    pub show_calls: bool,
-    pub show_imports: bool,
-    pub show_extends: bool,
-    pub hide_unconnected: bool,
-    pub depth: usize,
-    pub node_limit: usize,
-}
-
-impl Default for FilterState {
-    fn default() -> Self {
-        Self {
-            show_files: true,
-            show_classes: false,
-            show_functions: false,
-            show_components: false,
-            show_calls: false,
-            show_imports: true,
-            show_extends: false,
-            hide_unconnected: true,
-            depth: 1,
-            node_limit: DEFAULT_NODE_LIMIT,
-        }
-    }
-}
-
-impl FilterState {
-    pub fn allows_node(&self, kind: NodeKind) -> bool {
-        match NodeCategory::from_kind(kind) {
-            NodeCategory::Files => self.show_files,
-            NodeCategory::Classes => self.show_classes,
-            NodeCategory::Functions => self.show_functions,
-            NodeCategory::Components => self.show_components,
-        }
-    }
-
-    pub fn allows_edge(&self, kind: EdgeKind) -> bool {
-        match EdgeCategory::from_kind(kind) {
-            EdgeCategory::Calls => self.show_calls,
-            EdgeCategory::Imports => self.show_imports,
-            EdgeCategory::Extends => self.show_extends,
-        }
-    }
-
-    pub fn has_any_edge_filter(&self) -> bool {
-        self.show_calls || self.show_imports || self.show_extends
-    }
-
-    pub fn selected_node_kind_groups(&self) -> Vec<Vec<NodeKind>> {
-        let mut groups = Vec::new();
-        if self.show_files {
-            groups.push(NodeCategory::Files.node_kinds());
-        }
-        if self.show_classes {
-            groups.push(NodeCategory::Classes.node_kinds());
-        }
-        if self.show_functions {
-            groups.push(NodeCategory::Functions.node_kinds());
-        }
-        if self.show_components {
-            groups.push(NodeCategory::Components.node_kinds());
-        }
-        groups
-    }
-
-    pub fn selected_node_kinds_flat(&self) -> Vec<NodeKind> {
-        self.selected_node_kind_groups()
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
-    pub fn selected_edge_kinds(&self) -> Vec<EdgeKind> {
-        let mut kinds = Vec::new();
-        if self.show_calls {
-            kinds.extend(EdgeCategory::Calls.edge_kinds());
-        }
-        if self.show_imports {
-            kinds.extend(EdgeCategory::Imports.edge_kinds());
-        }
-        if self.show_extends {
-            kinds.extend(EdgeCategory::Extends.edge_kinds());
-        }
-        kinds
-    }
-
-    pub fn enable_for_subgraph(&mut self, subgraph: &Subgraph) {
-        for node in subgraph.nodes.values() {
-            match NodeCategory::from_kind(node.kind) {
-                NodeCategory::Files => self.show_files = true,
-                NodeCategory::Classes => self.show_classes = true,
-                NodeCategory::Functions => self.show_functions = true,
-                NodeCategory::Components => self.show_components = true,
-            }
-        }
-        for edge in &subgraph.edges {
-            match EdgeCategory::from_kind(edge.kind) {
-                EdgeCategory::Calls => self.show_calls = true,
-                EdgeCategory::Imports => self.show_imports = true,
-                EdgeCategory::Extends => self.show_extends = true,
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ViewRequest {
-    Filtered {
-        repo: String,
-        filters: FilterState,
-        excluded_extensions: HashSet<String>,
-        query: String,
-    },
-    Neighborhood {
-        node_id: String,
-        mode: DrillMode,
-        depth: usize,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct GraphEdgeIndexed {
-    src: usize,
-    dst: usize,
-    kind: EdgeKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GpuBuildSig {
-    geometry_rev: u64,
-    hovered: Option<usize>,
-    selected: Option<usize>,
-    depth: usize,
-    path_nodes: usize,
-    vis_nodes: usize,
-    vis_edges: usize,
-    vis_hash: u64,
-    color_mode: ColorMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FlowLayoutSig {
-    geometry_rev: u64,
-    vis_hash: u64,
-    root_id: Option<String>,
-    focus_preset: FocusPreset,
-}
+mod state;
+use state::*;
+mod theme;
+use theme::*;
+pub use state::{
+    CanvasMode, ColorMode, EdgeCategory, FilterState, FocusPreset, HotListSort, MetricThresholds,
+    NodeCategory,
+};
 
 pub struct GraphViewerApp {
     bridge: DataBridge,
@@ -843,6 +413,7 @@ impl GraphViewerApp {
                             5.0
                         }
                     }
+                    ColorMode::SemanticCluster => 6.5 + d.sqrt().min(9.0) * 1.2,
                 }
             })
             .collect();
@@ -877,6 +448,7 @@ impl GraphViewerApp {
                     d
                 }
             }
+            ColorMode::SemanticCluster => d,
         };
         lit_boost + base
     }
@@ -908,6 +480,10 @@ impl GraphViewerApp {
                     Color32::from_rgb(48, 62, 82)
                 }
             }
+            ColorMode::SemanticCluster => match node.semantic_cluster {
+                Some(cid) => semantic_cluster_color(cid),
+                None => Color32::from_rgb(71, 85, 105),
+            },
         }
     }
 
@@ -1242,11 +818,6 @@ impl GraphViewerApp {
             list.dedup();
         }
 
-        let radii: Vec<f32> = degrees
-            .iter()
-            .map(|&d| 7.0 + (d as f32).sqrt().min(9.0) * 1.45)
-            .collect();
-
         let group_keys: Vec<&str> = nodes
             .iter()
             .map(|n| n.file_path.split('/').next().unwrap_or(""))
@@ -1284,7 +855,6 @@ impl GraphViewerApp {
         self.edges = edges;
         self.edge_pairs = edge_pairs;
         self.degrees = degrees;
-        self.radii = radii;
         self.recompute_radii();
         self.neighbors = neighbors;
         self.rebuild_nodes_by_degree();
@@ -1582,6 +1152,9 @@ impl GraphViewerApp {
         self.expand_slider = 0.0;
         self.filters.node_limit = DEFAULT_NODE_LIMIT;
         self.clear_path();
+        self.flow_root = None;
+        self.flow_sig = None;
+        self.flow_needs_fit = true;
         self.request_repo_counts(repo, true);
     }
 
@@ -1740,7 +1313,7 @@ impl GraphViewerApp {
                     .request(DataRequest::LoadNodeDetails { node_id: id.clone() });
             }
 
-            if !self.is_in_neighborhood() {
+            if self.canvas_mode != CanvasMode::Flow && !self.is_in_neighborhood() {
                 let edge_kinds = self.filters.selected_edge_kinds();
                 if !edge_kinds.is_empty() {
                     self.selection_seq += 1;
@@ -2009,6 +1582,7 @@ impl GraphViewerApp {
                                 ColorMode::Complexity,
                                 ColorMode::MostHit,
                                 ColorMode::Cycles,
+                                ColorMode::SemanticCluster,
                             ] {
                                 ui.selectable_value(&mut next_color_mode, mode, mode.label())
                                     .on_hover_text(mode.description());
@@ -2045,7 +1619,6 @@ impl GraphViewerApp {
                         && !is_graph
                     {
                         self.canvas_mode = CanvasMode::Graph;
-                        self.needs_fit = true;
                     }
                     if ui
                         .selectable_label(is_flow, RichText::new("Flow").size(11.5))
@@ -3583,13 +3156,11 @@ impl GraphViewerApp {
                                 egui::ScrollArea::horizontal()
                                     .id_salt("inspector_code_hscroll")
                                     .show(ui, |ui| {
-                                        let mut buf = code.to_string();
                                         ui.add(
-                                            egui::TextEdit::multiline(&mut buf)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(f32::INFINITY)
-                                                .desired_rows(10)
-                                                .interactive(true),
+                                            egui::Label::new(
+                                                RichText::new(code).font(egui::FontId::monospace(12.0)),
+                                            )
+                                            .selectable(true),
                                         );
                                     });
                             } else if self.details_loading_for.as_deref() == Some(node.id.as_str())
@@ -3946,6 +3517,9 @@ impl GraphViewerApp {
             set
         });
 
+        let draw_priority: Vec<f32> = (0..self.nodes.len())
+            .map(|i| self.node_draw_priority(i, has_path, &spotlight_neighbors))
+            .collect();
         let min_node_px = min_node_radius_px(vis_nodes);
         let edge_half_width_px = if vis_edges > 15_000 {
             0.40
@@ -3958,19 +3532,7 @@ impl GraphViewerApp {
         };
 
         if self.use_gpu_renderer {
-            let mut vis_hash: u64 = 0xcbf29ce484222325;
-            for (i, &v) in node_visible.iter().enumerate() {
-                if v {
-                    vis_hash ^= i as u64;
-                    vis_hash = vis_hash.wrapping_mul(0x100000001b3);
-                }
-            }
-            for (i, &v) in edge_visible.iter().enumerate() {
-                if v {
-                    vis_hash ^= (i as u64) | (1u64 << 63);
-                    vis_hash = vis_hash.wrapping_mul(0x100000001b3);
-                }
-            }
+            let vis_hash = visibility_hash(node_visible, edge_visible);
             let sig = GpuBuildSig {
                 geometry_rev: self.geometry_rev,
                 hovered: self.hovered_node,
@@ -4028,11 +3590,7 @@ impl GraphViewerApp {
                 let mut node_draw_order: Vec<usize> = (0..self.nodes.len())
                     .filter(|&i| node_visible[i])
                     .collect();
-                node_draw_order.sort_by(|&a, &b| {
-                    let pa = self.node_draw_priority(a, has_path, &spotlight_neighbors);
-                    let pb = self.node_draw_priority(b, has_path, &spotlight_neighbors);
-                    pa.total_cmp(&pb)
-                });
+                node_draw_order.sort_by(|&a, &b| draw_priority[a].total_cmp(&draw_priority[b]));
 
                 let mut gpu_nodes = Vec::with_capacity(node_draw_order.len());
                 for i in node_draw_order {
@@ -4130,6 +3688,9 @@ impl GraphViewerApp {
         let spotlight_active = spotlight.is_some() || has_path;
         let draw_general_arrows =
             !spotlight_active && vis_edges <= 600 && (self.camera.zoom >= 0.50 || vis_nodes <= 40);
+        let draw_priority: Vec<f32> = (0..self.nodes.len())
+            .map(|i| self.node_draw_priority(i, has_path, spotlight_neighbors))
+            .collect();
 
         let is_lit_node = |i: usize| -> bool {
             if has_path {
@@ -4202,11 +3763,7 @@ impl GraphViewerApp {
             let mut bg_nodes: Vec<usize> = (0..self.nodes.len())
                 .filter(|&i| node_visible[i] && (!spotlight_active || !is_lit_node(i)))
                 .collect();
-            bg_nodes.sort_by(|&a, &b| {
-                let pa = self.node_draw_priority(a, has_path, spotlight_neighbors);
-                let pb = self.node_draw_priority(b, has_path, spotlight_neighbors);
-                pa.total_cmp(&pb)
-            });
+            bg_nodes.sort_by(|&a, &b| draw_priority[a].total_cmp(&draw_priority[b]));
             let rim_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(9, 14, 26, 215));
             for i in bg_nodes {
                 let pos = self.camera.world_to_screen(self.layout.positions[i], rect);
@@ -4293,11 +3850,7 @@ impl GraphViewerApp {
             let mut lit_nodes: Vec<usize> = (0..self.nodes.len())
                 .filter(|&i| node_visible[i] && is_lit_node(i))
                 .collect();
-            lit_nodes.sort_by(|&a, &b| {
-                let pa = self.node_draw_priority(a, has_path, spotlight_neighbors);
-                let pb = self.node_draw_priority(b, has_path, spotlight_neighbors);
-                pa.total_cmp(&pb)
-            });
+            lit_nodes.sort_by(|&a, &b| draw_priority[a].total_cmp(&draw_priority[b]));
             let lit_rim = Stroke::new(1.2, Color32::from_rgba_unmultiplied(9, 14, 26, 235));
             for i in lit_nodes {
                 let pos = self.camera.world_to_screen(self.layout.positions[i], rect);
@@ -4315,7 +3868,7 @@ impl GraphViewerApp {
         }
 
         // Draw cycle indicator rings in focus modes & Risk Map hover highlight.
-        if self.color_mode != ColorMode::Kind {
+        if self.color_mode != ColorMode::Kind && self.color_mode != ColorMode::SemanticCluster {
             let mut drawn_cycle_rings = 0usize;
             for (i, node) in self.nodes.iter().enumerate() {
                 if !node_visible[i] || !node.metrics.in_cycle {
@@ -4488,19 +4041,7 @@ impl GraphViewerApp {
     }
 
     fn ensure_flow_layout(&mut self, node_visible: &[bool], edge_visible: &[bool]) {
-        let mut vis_hash: u64 = 0xcbf29ce484222325;
-        for (i, &v) in node_visible.iter().enumerate() {
-            if v {
-                vis_hash ^= i as u64;
-                vis_hash = vis_hash.wrapping_mul(0x100000001b3);
-            }
-        }
-        for (i, &v) in edge_visible.iter().enumerate() {
-            if v {
-                vis_hash ^= (i as u64) | (1u64 << 63);
-                vis_hash = vis_hash.wrapping_mul(0x100000001b3);
-            }
-        }
+        let vis_hash = visibility_hash(node_visible, edge_visible);
         let valid_root_id = self
             .flow_root
             .as_ref()
@@ -4515,7 +4056,6 @@ impl GraphViewerApp {
             geometry_rev: self.geometry_rev,
             vis_hash,
             root_id: valid_root_id.clone(),
-            focus_preset: self.focus_preset,
         };
         if self.flow_sig.as_ref() == Some(&sig) {
             return;
@@ -4591,6 +4131,8 @@ impl GraphViewerApp {
 
                 let painter = ui.painter_at(rect);
                 self.paint_flow_graph(&painter, rect);
+                let vis_nodes = node_visible.iter().filter(|&&v| v).count();
+                self.render_canvas_banners(ui, rect, vis_nodes);
                 self.render_flow_hud(ui, rect);
             });
     }
@@ -4750,6 +4292,7 @@ impl GraphViewerApp {
 
             let is_path_edge = self.active_path_edges.contains(&(edge.src, edge.dst));
             let is_focus_edge = focus_idx.is_some_and(|f| f == edge.src || f == edge.dst);
+            let is_same_layer = edge.class == FlowEdgeClass::SameLayer;
 
             let (color, stroke_w) = if is_path_edge {
                 (Color32::from_rgb(244, 162, 97), 2.4)
@@ -4771,11 +4314,20 @@ impl GraphViewerApp {
             let (p0, p1, p2, p3, pts) = if edge.is_back_edge {
                 let top_y = src_rect.min.y.min(dst_rect.min.y);
                 let dist = (src_rect.center().x - dst_rect.center().x).abs().max(80.0);
-                let arc_h = (32.0 + dist * 0.14).clamp(32.0, 140.0);
+                let lane = ((edge.src.wrapping_mul(31) ^ edge.dst.wrapping_mul(17)) % 3) as f32;
+                let arc_h = (32.0 + dist * 0.14).clamp(32.0, 140.0) + lane * 14.0;
                 let w0 = Pos2::new(src_rect.center().x, src_rect.min.y);
                 let w3 = Pos2::new(dst_rect.center().x, dst_rect.min.y);
                 let w1 = Pos2::new(w0.x, top_y - arc_h);
                 let w2 = Pos2::new(w3.x, top_y - arc_h);
+                let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 18);
+                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
+            } else if is_same_layer {
+                let w0 = Pos2::new(src_rect.max.x, src_rect.center().y);
+                let w3 = Pos2::new(dst_rect.max.x, dst_rect.center().y);
+                let bow = 58.0;
+                let w1 = Pos2::new(w0.x + bow, w0.y);
+                let w2 = Pos2::new(w3.x + bow, w3.y);
                 let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 18);
                 (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
             } else {
@@ -4789,11 +4341,7 @@ impl GraphViewerApp {
             };
 
             if edge.is_back_edge {
-                for seg in pts.chunks(2) {
-                    if seg.len() == 2 {
-                        painter.line_segment([seg[0], seg[1]], Stroke::new(stroke_w, color));
-                    }
-                }
+                paint_dashed_polyline(&painter, &pts, Stroke::new(stroke_w, color), 6.0 * zoom, 4.0 * zoom);
             } else {
                 painter.add(egui::Shape::line(pts.clone(), Stroke::new(stroke_w, color)));
             }
@@ -4826,7 +4374,7 @@ impl GraphViewerApp {
                         short_edge_tag(edge.kind).to_string()
                     };
                     let galley =
-                        painter.layout_no_wrap(tag, FontId::proportional(9.5), color.gamma_multiply(1.0));
+                        painter.layout_no_wrap(tag, FontId::proportional(9.5), color);
                     let bg = Rect::from_center_size(mid, galley.size() + Vec2::new(6.0, 2.0));
                     painter.rect_filled(bg, CornerRadius::same(3), Color32::from_rgba_unmultiplied(10, 15, 27, 232));
                     painter.galley(bg.min + Vec2::new(3.0, 1.0), galley, color);
@@ -4953,7 +4501,14 @@ impl GraphViewerApp {
         let hud_fill = Color32::from_rgba_unmultiplied(17, 24, 39, 232);
         let hud_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
 
-        let banner_pos = Pos2::new(rect.left() + 14.0, rect.top() + 38.0);
+        let mut top_offset = 12.0f32;
+        if self.active_path_summary.is_some() || self.status_error.is_some() {
+            top_offset = 50.0;
+        }
+        if self.risk_map_selection.is_some() {
+            top_offset = top_offset.max(88.0);
+        }
+        let banner_pos = Pos2::new(rect.left() + 14.0, rect.top() + top_offset);
         egui::Area::new(Id::unique("flow_controls_hud"))
             .fixed_pos(banner_pos)
             .order(Order::Middle)
@@ -5031,21 +4586,7 @@ impl GraphViewerApp {
             });
     }
 
-    fn render_canvas_hud(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        node_visible: &[bool],
-        edge_visible: &[bool],
-    ) {
-        let vis_nodes = node_visible.iter().filter(|&&v| v).count();
-        let vis_edges = self
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(ei, e)| edge_visible[*ei] && node_visible[e.src] && node_visible[e.dst])
-            .count();
-
+    fn render_canvas_banners(&mut self, ui: &mut egui::Ui, rect: Rect, vis_nodes: usize) {
         let hud_fill = Color32::from_rgba_unmultiplied(17, 24, 39, 228);
         let hud_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
 
@@ -5130,19 +4671,6 @@ impl GraphViewerApp {
                 });
         }
 
-        let status_text = if !self.is_in_neighborhood() && self.search_query.trim().is_empty() {
-            let max_avail = self.max_available_nodes();
-            format!(
-                "{} | {vis_nodes} / {max_avail} nodes | {vis_edges} edges",
-                self.view_title
-            )
-        } else {
-            format!(
-                "{} | {vis_nodes} nodes | {vis_edges} edges",
-                self.view_title
-            )
-        };
-
         if let Some(ref rm_sel) = self.risk_map_selection {
             let rm_count = rm_sel.len();
             let top_offset = if self.active_path_summary.is_some() {
@@ -5178,6 +4706,40 @@ impl GraphViewerApp {
                 self.clear_risk_map_selection();
             }
         }
+    }
+
+    fn render_canvas_hud(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        node_visible: &[bool],
+        edge_visible: &[bool],
+    ) {
+        let vis_nodes = node_visible.iter().filter(|&&v| v).count();
+        let vis_edges = self
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(ei, e)| edge_visible[*ei] && node_visible[e.src] && node_visible[e.dst])
+            .count();
+
+        let hud_fill = Color32::from_rgba_unmultiplied(17, 24, 39, 228);
+        let hud_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
+
+        self.render_canvas_banners(ui, rect, vis_nodes);
+
+        let status_text = if !self.is_in_neighborhood() && self.search_query.trim().is_empty() {
+            let max_avail = self.max_available_nodes();
+            format!(
+                "{} | {vis_nodes} / {max_avail} nodes | {vis_edges} edges",
+                self.view_title
+            )
+        } else {
+            format!(
+                "{} | {vis_nodes} nodes | {vis_edges} edges",
+                self.view_title
+            )
+        };
 
         if self.color_mode != ColorMode::Kind {
             let legend_w = if self.color_mode == ColorMode::Cycles {
@@ -5537,120 +5099,6 @@ impl eframe::App for GraphViewerApp {
     }
 }
 
-fn min_node_radius_px(vis_nodes: usize) -> f32 {
-    if vis_nodes > 4000 {
-        2.2
-    } else if vis_nodes > 1000 {
-        3.0
-    } else {
-        4.0
-    }
-}
-
-fn label_budget_for_zoom(zoom: f32) -> usize {
-    if zoom < 0.08 {
-        24
-    } else if zoom < 0.16 {
-        30
-    } else if zoom < 0.32 {
-        42
-    } else if zoom < 0.60 {
-        56
-    } else if zoom < 1.00 {
-        74
-    } else {
-        96
-    }
-}
-
-fn node_label_text(node: &GraphNode) -> &str {
-    if node.kind == NodeKind::File {
-        node.file_path.rsplit('/').next().unwrap_or(&node.name)
-    } else {
-        &node.name
-    }
-}
-
-fn normal_edge_color(kind: EdgeKind, vis_edges: usize, color_mode: ColorMode) -> Color32 {
-    if matches!(
-        color_mode,
-        ColorMode::Hotspot | ColorMode::Complexity | ColorMode::MostHit
-    ) {
-        let a = if vis_edges > 6_000 {
-            20
-        } else if vis_edges > 1_500 {
-            28
-        } else if vis_edges > 300 {
-            40
-        } else {
-            56
-        };
-        return Color32::from_rgba_unmultiplied(112, 132, 162, a);
-    }
-
-    let alpha_scale = if vis_edges > 25_000 {
-        0.28_f32
-    } else if vis_edges > 6_000 {
-        0.38_f32
-    } else if vis_edges > 1_500 {
-        0.54_f32
-    } else if vis_edges > 400 {
-        0.74_f32
-    } else {
-        1.0_f32
-    };
-    let (r, g, b, base_a) = match EdgeCategory::from_kind(kind) {
-        EdgeCategory::Calls => (96, 165, 218, 78),
-        EdgeCategory::Imports => (168, 152, 118, 58),
-        EdgeCategory::Extends => (176, 136, 232, 98),
-    };
-    let a = ((base_a as f32) * alpha_scale).clamp(18.0, 110.0) as u8;
-    Color32::from_rgba_unmultiplied(r, g, b, a)
-}
-
-fn bright_edge_color(kind: EdgeKind) -> Color32 {
-    match EdgeCategory::from_kind(kind) {
-        EdgeCategory::Calls => Color32::from_rgba_unmultiplied(108, 186, 230, 235),
-        EdgeCategory::Imports => Color32::from_rgba_unmultiplied(218, 188, 118, 225),
-        EdgeCategory::Extends => Color32::from_rgba_unmultiplied(192, 160, 236, 235),
-    }
-}
-
-fn dim_edge_color(vis_edges: usize) -> Color32 {
-    let alpha = if vis_edges > 25_000 {
-        7
-    } else if vis_edges > 4_000 {
-        10
-    } else {
-        14
-    };
-    Color32::from_rgba_unmultiplied(64, 78, 98, alpha)
-}
-
-fn format_count_label(name: &str, count: Option<i64>) -> String {
-    match count {
-        Some(n) => format!("{name} ({n})"),
-        None => name.to_string(),
-    }
-}
-
-fn short_edge_tag(kind: EdgeKind) -> &'static str {
-    match kind {
-        EdgeKind::Calls => "call",
-        EdgeKind::References => "ref",
-        EdgeKind::Instantiates => "new",
-        EdgeKind::Decorates => "dec",
-        EdgeKind::Imports => "imp",
-        EdgeKind::Exports => "exp",
-        EdgeKind::Contains => "has",
-        EdgeKind::Extends => "ext",
-        EdgeKind::Implements => "impl",
-        EdgeKind::Overrides => "ovr",
-        EdgeKind::TypeOf => "type",
-        EdgeKind::Returns => "ret",
-    }
-}
-
 pub fn format_inspector_clipboard_text(
     node: &GraphNode,
     details: Option<&NodeDetails>,
@@ -5970,27 +5418,47 @@ pub fn extract_signature_params(sig: &str) -> Vec<String> {
     params
 }
 
-fn color_checkbox(
-    ui: &mut egui::Ui,
-    value: &mut bool,
-    label: &str,
-    color: Color32,
-    tooltip: &str,
+fn paint_dashed_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
 ) {
-    ui.horizontal(|ui| {
-        ui.checkbox(value, "").on_hover_text(tooltip);
-        let (dot_rect, dot_resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-        ui.painter()
-            .circle_filled(dot_rect.center(), 4.5, color);
-        dot_resp.on_hover_text(tooltip);
-        if ui
-            .add(egui::Label::new(label).sense(Sense::click()))
-            .on_hover_text(tooltip)
-            .clicked()
-        {
-            *value = !*value;
+    if pts.len() < 2 || dash_len <= 0.0 || gap_len < 0.0 {
+        return;
+    }
+    let cycle = dash_len + gap_len;
+    let mut distance = 0.0f32;
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let seg_len = (b - a).length();
+        if seg_len <= 0.0001 {
+            continue;
         }
-    });
+        let dir = (b - a) / seg_len;
+        let mut local = 0.0f32;
+        while local < seg_len {
+            let phase = (distance + local) % cycle;
+            if phase < dash_len {
+                let remaining_dash = dash_len - phase;
+                let step = remaining_dash.min(seg_len - local);
+                painter.line_segment(
+                    [
+                        a + dir * local,
+                        a + dir * (local + step),
+                    ],
+                    stroke,
+                );
+                local += step;
+            } else {
+                let remaining_gap = cycle - phase;
+                local += remaining_gap.min(seg_len - local);
+            }
+        }
+        distance += seg_len;
+    }
 }
 
 fn paint_arrowhead(
@@ -6018,49 +5486,6 @@ fn paint_arrowhead(
         color,
         Stroke::NONE,
     ));
-    let _ = StrokeKind::Outside;
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |ca: u8, cb: u8| -> u8 {
-        ((ca as f32) + ((cb as f32) - (ca as f32)) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
-}
-
-fn focus_palette_color(t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let stops = [
-        (0.00_f32, Color32::from_rgb(71, 85, 105)),
-        (0.28_f32, Color32::from_rgb(77, 139, 153)),
-        (0.56_f32, Color32::from_rgb(212, 180, 106)),
-        (0.80_f32, Color32::from_rgb(223, 138, 95)),
-        (1.00_f32, Color32::from_rgb(224, 108, 117)),
-    ];
-    for w in stops.windows(2) {
-        let (t0, c0) = w[0];
-        let (t1, c1) = w[1];
-        if t <= t1 {
-            let local = (t - t0) / (t1 - t0).max(1e-5);
-            return lerp_color(c0, c1, local);
-        }
-    }
-    stops[stops.len() - 1].1
-}
-
-fn hotspot_tier_label(score: f64) -> &'static str {
-    if score >= 65.0 {
-        "High"
-    } else if score >= 35.0 {
-        "Moderate"
-    } else if score >= 15.0 {
-        "Mild"
-    } else {
-        "Low"
-    }
 }
 
 fn node_health_summary(
@@ -6204,6 +5629,25 @@ fn node_health_summary(
                 )
             }
         }
+        ColorMode::SemanticCluster => {
+            let label = node
+                .semantic_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unclustered");
+            (
+                "Semantic Cluster",
+                node.semantic_cluster
+                    .map(semantic_cluster_color)
+                    .unwrap_or(Color32::from_rgb(126, 196, 158)),
+                format!(
+                    "This {noun} belongs to semantic cluster \"{label}\"{}.",
+                    node.semantic_cluster
+                        .map(|c| format!(" (#{c})"))
+                        .unwrap_or_default()
+                ),
+            )
+        }
         ColorMode::Kind => {
             if m.in_cycle && m.hotspot_score >= 35.0 {
                 (
@@ -6273,36 +5717,3 @@ fn node_health_summary(
     }
 }
 
-fn hotspot_severity_color(score: f64) -> Color32 {
-    if score >= 65.0 {
-        Color32::from_rgb(224, 108, 117)
-    } else if score >= 35.0 {
-        Color32::from_rgb(212, 180, 106)
-    } else if score >= 15.0 {
-        Color32::from_rgb(103, 167, 184)
-    } else {
-        Color32::from_rgb(148, 163, 184)
-    }
-}
-
-fn complexity_severity_color(cognitive: i64) -> Color32 {
-    if cognitive >= 25 {
-        Color32::from_rgb(224, 108, 117)
-    } else if cognitive >= 12 {
-        Color32::from_rgb(212, 180, 106)
-    } else if cognitive >= 5 {
-        Color32::from_rgb(103, 167, 184)
-    } else {
-        Color32::from_rgb(148, 163, 184)
-    }
-}
-
-fn nesting_severity_color(nesting: i64) -> Color32 {
-    if nesting >= 5 {
-        Color32::from_rgb(224, 108, 117)
-    } else if nesting >= 3 {
-        Color32::from_rgb(212, 180, 106)
-    } else {
-        Color32::from_rgb(148, 163, 184)
-    }
-}

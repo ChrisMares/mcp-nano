@@ -20,6 +20,7 @@ use crate::models::RagResult;
 use crate::services::embedder_state::EmbedderState;
 use crate::services::embedders::EncodeQuery;
 use crate::services::file_filters::DATA_EXTENSIONS;
+use crate::services::graph::GraphService;
 use crate::services::ingestion::code_chunker::language_for_extension;
 use crate::services::qdrant_service::{Include, QdrantService};
 
@@ -65,11 +66,21 @@ const IMPORT_ONLY_RATIO: f64 = 0.7;
 pub struct RagService {
     embedders: Arc<EmbedderState>,
     qdrant: QdrantService,
+    graph: Option<GraphService>,
 }
 
 impl RagService {
     pub fn new(embedders: Arc<EmbedderState>, qdrant: QdrantService) -> Self {
-        Self { embedders, qdrant }
+        Self {
+            embedders,
+            qdrant,
+            graph: None,
+        }
+    }
+
+    pub fn with_graph(mut self, graph: GraphService) -> Self {
+        self.graph = Some(graph);
+        self
     }
 
     pub async fn fetch_chunks_by_node_ids(
@@ -141,7 +152,7 @@ impl RagService {
         let mut notes: Vec<String> = Vec::new();
         let mut combined_query = String::new();
         let mut seen_queries: HashSet<String> = HashSet::new();
-        let mut dense_cache: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut dense_cache: HashMap<String, Arc<[f32]>> = HashMap::new();
         let mut merged_limit: usize = 0;
 
         for req in requests {
@@ -264,25 +275,29 @@ impl RagService {
         query: &str,
         filter: Option<Filter>,
         limit: usize,
-        dense_cache: &mut HashMap<String, Vec<f32>>,
+        dense_cache: &mut HashMap<String, Arc<[f32]>>,
     ) -> Result<Vec<RagResult>> {
         let device = self.embedders.device_mode();
         let dense = if let Some(cached) = dense_cache.get(query) {
             cached.clone()
         } else {
             let encode_start = Instant::now();
-            let encoded = self
-                .embedders
-                .dense
-                .encode_query(query)
-                .context("encoding query")?;
+            let embedders = self.embedders.clone();
+            let query_owned = query.to_string();
+            let encoded = tokio::task::spawn_blocking(move || {
+                embedders.dense.encode_query(&query_owned)
+            })
+            .await
+            .map_err(|e| anyhow!("dense encode_query task failed: {e}"))?
+            .context("encoding query")?;
             info!(
                 "RAG dense encode_query done device={device} dim={} elapsed_ms={}",
                 encoded.len(),
                 encode_start.elapsed().as_millis()
             );
-            dense_cache.insert(query.to_string(), encoded.clone());
-            encoded
+            let dense: Arc<[f32]> = Arc::from(encoded);
+            dense_cache.insert(query.to_string(), Arc::clone(&dense));
+            dense
         };
 
         // Over-fetch so the reranker has candidates to reorder.
@@ -298,7 +313,7 @@ impl RagService {
             .qdrant
             .query_items(
                 collection,
-                &dense,
+                dense.as_ref(),
                 Some(query),
                 retrieve_n,
                 filter,
@@ -315,13 +330,14 @@ impl RagService {
         );
 
         self.rerank_results(query, results, limit, collection == CODE_COLLECTION)
+            .await
     }
 
     /// Cross-encoder rerank of `results` against `query`, keeping `top`.
     /// In the codebase collection (`penalize_low_value`), release notes,
     /// license files, and large data files lose [`LOW_VALUE_PENALTY`] so code
     /// and docs win unless those files are clearly the better match.
-    fn rerank_results(
+    async fn rerank_results(
         &self,
         query: &str,
         mut results: Vec<RagResult>,
@@ -346,11 +362,18 @@ impl RagService {
             docs.len()
         );
 
-        let scores = self
-            .embedders
-            .reranker
-            .rerank(query, &docs, RERANK_BATCH_SIZE)
-            .context("reranking")?;
+        let embedders = self.embedders.clone();
+        let query_owned = query.to_string();
+        let docs_owned: Vec<String> = results.iter().map(|r| r.document.clone()).collect();
+        let scores = tokio::task::spawn_blocking(move || {
+            let doc_refs: Vec<&str> = docs_owned.iter().map(String::as_str).collect();
+            embedders
+                .reranker
+                .rerank(&query_owned, &doc_refs, RERANK_BATCH_SIZE)
+        })
+        .await
+        .map_err(|e| anyhow!("rerank task failed: {e}"))?
+        .context("reranking")?;
         anyhow::ensure!(
             scores.len() == results.len(),
             "reranker returned {} scores for {} candidates",
@@ -368,6 +391,52 @@ impl RagService {
             result.score = f64::from(*score);
             if penalize_low_value && is_low_value_file(&result.metadata) {
                 result.score -= LOW_VALUE_PENALTY;
+            }
+        }
+        if let Some(graph) = &self.graph {
+            let ids: Vec<String> = results
+                .iter()
+                .filter_map(|r| r.metadata.get("node_id").and_then(|v| v.as_str()))
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if !ids.is_empty() {
+                if let Ok(nodes) = graph.store().get_nodes_by_ids(&ids).await {
+                    for result in results.iter_mut() {
+                        let Some(node_id) = result
+                            .metadata
+                            .get("node_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        else {
+                            continue;
+                        };
+                        let Some(node) = nodes.get(&node_id) else {
+                            continue;
+                        };
+                        let m = &node.metrics;
+                        let hub_bonus = ((1.0 + m.fan_in.max(0) as f64).ln() * 0.015
+                            + m.pagerank.clamp(0.0, 1.0) * 0.04)
+                            .min(0.12);
+                        result.score += hub_bonus;
+                        if let Some(obj) = result.metadata.as_object_mut() {
+                            obj.insert(
+                                "graph_fan_in".into(),
+                                serde_json::Value::from(m.fan_in),
+                            );
+                            obj.insert(
+                                "graph_hotspot_score".into(),
+                                serde_json::Value::from(m.hotspot_score),
+                            );
+                            obj.insert(
+                                "graph_in_cycle".into(),
+                                serde_json::Value::from(m.in_cycle),
+                            );
+                        }
+                    }
+                }
             }
         }
         results.sort_by(|a, b| {

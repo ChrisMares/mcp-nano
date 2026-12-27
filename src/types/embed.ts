@@ -5,8 +5,6 @@ export interface EmbedJob {
   file_name: string | null;
   created_at: string | null;
   message?: string | null;
-  queue_position?: number;
-  total_in_queue?: number;
 }
 
 export interface JobStatus {

@@ -23,6 +23,7 @@ const unreachableStatus: BackendStatus = {
   logs_path: null,
   logs_size_bytes: null,
   worker_ready: false,
+  startup_error: null,
 };
 
 /** `null` until the first status arrives. */
@@ -37,21 +38,34 @@ export const BackendStatusProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
+    let receivedEvent = false;
 
-    getBackendStatus()
-      .then((s) => {
-        if (!cancelled) setStatus(s);
-      })
-      .catch(() => {
-        if (!cancelled) setStatus(unreachableStatus);
-      });
+    const start = async () => {
+      try {
+        const fn = await listen<BackendStatus>("backend_status", (e) => {
+          if (cancelled) return;
+          receivedEvent = true;
+          setStatus(e.payload);
+        });
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      } catch {
+        // Keep going with the one-shot fetch if event subscription fails.
+      }
+      if (cancelled) return;
 
-    listen<BackendStatus>("backend_status", (e) => {
-      if (!cancelled) setStatus(e.payload);
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlisten = fn;
-    });
+      getBackendStatus()
+        .then((s) => {
+          if (!cancelled && !receivedEvent) setStatus(s);
+        })
+        .catch(() => {
+          if (!cancelled && !receivedEvent) setStatus(unreachableStatus);
+        });
+    };
+    void start();
 
     return () => {
       cancelled = true;

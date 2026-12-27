@@ -36,7 +36,7 @@ pub fn resolve_jsx_ref(uref: &UnresolvedRef, idx: &ResolutionIndex) -> Option<Gr
                 .find(|n| n.id != uref.from_node_id && JSX_TARGET_KINDS.contains(&n.kind))
         })
         .or_else(|| {
-            if is_external {
+            if is_external || tag.contains('.') {
                 None
             } else {
                 find_best_candidate(uref, lookup_name, &JSX_TARGET_KINDS, idx)

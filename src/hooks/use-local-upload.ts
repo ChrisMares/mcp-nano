@@ -20,8 +20,11 @@ export interface LocalUploadFile {
   size: number;
   type: string;
   errors: readonly FileError[];
-  preview?: string;
 }
+
+/** Stable identity for a local file: its path, falling back to its name. */
+export const localUploadFileKey = (file: Pick<LocalUploadFile, "path" | "name">) =>
+  file.path || file.name;
 
 type UseLocalUploadOptions = {
   collection: "codebase" | "general";
@@ -30,7 +33,6 @@ type UseLocalUploadOptions = {
   groupName?: string;
   filterTestFiles?: boolean;
   codeFilesOnly?: boolean;
-  maxFileSize?: number;
   maxFiles?: number;
   onSuccess?: (submittedCount: number, jobs: UploadJobEntry[]) => void | Promise<void>;
 };
@@ -56,7 +58,6 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
     groupName = "",
     filterTestFiles = true,
     codeFilesOnly = true,
-    maxFileSize = Number.POSITIVE_INFINITY,
     maxFiles = 10,
     onSuccess,
   } = options;
@@ -68,6 +69,7 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
   const [isDragActive, setIsDragActive] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const isDragActiveRef = useRef(false);
+  const inputRef = useRef<{ click: () => void }>({ click: () => {} });
 
   const acceptsZip = collection === "codebase" && codeUploadMode === "zip";
 
@@ -110,8 +112,10 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let cancelled = false;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
+        if (cancelled) return;
         if (event.payload.type === "enter" || event.payload.type === "over") {
           setDragActive(isOverDropzone(event.payload.position));
         } else if (event.payload.type === "leave") {
@@ -124,9 +128,14 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
         }
       })
       .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
         unlisten = fn;
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [addPaths, isOverDropzone, setDragActive]);
@@ -162,6 +171,7 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
   );
 
   const getInputProps = useCallback(() => ({ type: "file", hidden: true }), []);
+  inputRef.current.click = () => void selectFiles();
 
   const onUpload = useCallback(async () => {
     setLoading(true);
@@ -202,14 +212,21 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
       for (const job of response.jobs) {
         queuedNames.add(job.filename);
       }
+      const isQueued = (file: LocalUploadFile) => {
+        const key = localUploadFileKey(file);
+        if (queuedNames.has(key)) return true;
+        // Older/current backend entries report only the basename.
+        return queuedNames.has(file.name);
+      };
       const uploaded: string[] = [];
       const failed: { name: string; message: string }[] = [];
       const failureMessage = response.errors.join("; ") || "Upload failed";
       for (const file of validFiles) {
-        if (queuedNames.has(file.name)) {
-          uploaded.push(file.name);
+        const key = localUploadFileKey(file);
+        if (isQueued(file)) {
+          uploaded.push(key);
         } else if (response.errors.length > 0) {
-          failed.push({ name: file.name, message: failureMessage });
+          failed.push({ name: key, message: failureMessage });
         }
       }
       setSuccesses(uploaded);
@@ -219,7 +236,7 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
       }
     } catch (error) {
       const message = errorMessage(error, "Upload failed");
-      setErrors(files.map((file) => ({ name: file.name, message })));
+      setErrors(files.map((file) => ({ name: localUploadFileKey(file), message })));
       setSuccesses([]);
     } finally {
       setLoading(false);
@@ -236,7 +253,6 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
     errors,
     setErrors,
     onUpload,
-    maxFileSize,
     maxFiles,
     allowedMimeTypes: [],
     isDragActive,
@@ -244,7 +260,7 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
     isDragReject: false,
     getRootProps,
     getInputProps,
-    inputRef: { current: { click: selectFiles } },
+    inputRef,
     rootRef,
   };
 };

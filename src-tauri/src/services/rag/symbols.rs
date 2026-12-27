@@ -206,17 +206,27 @@ impl RagService {
     /// Every match in file order when `query` is empty, otherwise the top
     /// `ranked_n` hybrid-search hits.
     async fn fetch(&self, filter: Filter, query: &str, ranked_n: usize) -> Result<Vec<RagResult>> {
+        let mut dense_cache = std::collections::HashMap::new();
+        self.fetch_with_cache(filter, query, ranked_n, &mut dense_cache).await
+    }
+
+    async fn fetch_with_cache(
+        &self,
+        filter: Filter,
+        query: &str,
+        ranked_n: usize,
+        dense_cache: &mut std::collections::HashMap<String, std::sync::Arc<[f32]>>,
+    ) -> Result<Vec<RagResult>> {
         if query.is_empty() {
             self.scan_matching(filter).await
         } else {
-            let mut dense_cache = std::collections::HashMap::new();
             let results = self
                 .semantic_search(
                     CODE_COLLECTION,
                     query,
                     Some(filter),
                     ranked_n,
-                    &mut dense_cache,
+                    dense_cache,
                 )
                 .await?;
             Ok(without_forward_declarations(results))
@@ -245,13 +255,19 @@ impl RagService {
         ranked_n: usize,
     ) -> Result<Definitions> {
         let (container, bare) = split_symbol(symbol);
+        let mut dense_cache = std::collections::HashMap::new();
         if container.is_some() {
             let exact = Filter::must([Condition::matches(
                 "qualified_symbol",
                 qualified_variants(symbol),
             )]);
             let results = self
-                .fetch(with_scope(scope.clone(), exact), query, ranked_n)
+                .fetch_with_cache(
+                    with_scope(scope.clone(), exact),
+                    query,
+                    ranked_n,
+                    &mut dense_cache,
+                )
                 .await?;
             if !results.is_empty() {
                 return Ok(Definitions {
@@ -261,10 +277,11 @@ impl RagService {
             }
         }
         let results = self
-            .fetch(
+            .fetch_with_cache(
                 with_scope(scope, name_filter(&[bare.to_string()])),
                 query,
                 ranked_n,
+                &mut dense_cache,
             )
             .await?;
         if let Some(module) = container {
@@ -312,7 +329,7 @@ impl RagService {
             resolved.truncate(limit);
             Ok(resolved)
         } else {
-            self.rerank_results(query, resolved, limit, false)
+            self.rerank_results(query, resolved, limit, false).await
         }
     }
 

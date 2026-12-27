@@ -1,20 +1,11 @@
 import { useBackendStatus } from "@/hooks/use-backend-status";
-
-function isGpu(device: string | null | undefined): boolean {
-  if (!device) return false;
-  const d = device.toLowerCase();
-  return d.includes("cuda") || d.includes("directml") || d.includes("gpu");
-}
-
-function isFallback(device: string | null | undefined): boolean {
-  return !!device && device.toLowerCase().includes("fallback");
-}
+import { classifyDevice } from "@/lib/utils";
 
 function shortLabel(device: string | null | undefined): string {
   if (!device) return "…";
-  if (device.startsWith("CUDA")) return "GPU";
-  if (device.startsWith("DirectML")) return "GPU";
-  if (device.startsWith("CPU")) return "CPU";
+  const normalized = device.toLowerCase();
+  if (normalized.startsWith("cuda") || normalized.startsWith("directml")) return "GPU";
+  if (normalized.startsWith("cpu")) return "CPU";
   return device;
 }
 
@@ -28,8 +19,9 @@ const EmbeddingDeviceBadge: React.FC = () => {
   const title = ready
     ? [`Embedding device: ${device ?? "unknown"}`, reason].filter(Boolean).join(". ")
     : "Embedders loading…";
-  const gpu = ready && isGpu(device) && !isFallback(device);
-  const fallback = ready && isFallback(device);
+  const kind = classifyDevice(device);
+  const gpu = ready && kind === "gpu";
+  const fallback = ready && kind === "fallback";
 
   const color = !ready
     ? "border-border bg-muted/50 text-muted-foreground"

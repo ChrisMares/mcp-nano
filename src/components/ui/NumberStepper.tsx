@@ -53,7 +53,10 @@ const NumberStepper: React.FC<NumberStepperProps> = ({
           step={step}
           disabled={disabled}
           onChange={(e) => handleInputChange(e.target.value)}
-          onBlur={(e) => commit(Number.parseInt(e.target.value, 10) || min)}
+          onBlur={(e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            commit(Number.isNaN(parsed) ? min : parsed);
+          }}
           className={`w-full border border-border rounded-l-md bg-input text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-cyan/50 focus:border-brand-cyan transition-colors [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none disabled:opacity-50 ${isSm ? "px-1.5 py-1 text-xs" : "px-3 py-2"}`}
         />
         <div className="flex flex-col border border-l-0 border-border rounded-r-md overflow-hidden">

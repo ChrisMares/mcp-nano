@@ -3,10 +3,11 @@ import PageHead from "@/components/shared/PageHead";
 import { useBackendStatus } from "@/hooks/use-backend-status";
 import { card } from "@/styles/classes";
 import { formatBytes } from "@/utils/format-bytes";
+import { classifyDevice } from "@/lib/utils";
 import packageJson from "../../package.json";
 
 const deviceClass = (device: string) =>
-  device.includes("GPU")
+  classifyDevice(device) === "gpu"
     ? "bg-success/15 text-success"
     : "bg-muted text-muted-foreground";
 

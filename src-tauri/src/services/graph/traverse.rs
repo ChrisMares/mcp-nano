@@ -133,7 +133,10 @@ impl GraphTraverser {
                 }
                 expanded.insert(node.id.clone());
 
-                let mut adjacent_edges = adjacency.get(&node.id).cloned().unwrap_or_default();
+                let mut adjacent_edges: Vec<&GraphEdge> = adjacency
+                    .get(&node.id)
+                    .map(|list| list.iter().collect())
+                    .unwrap_or_default();
                 adjacent_edges.sort_by_key(|e| e.kind.bfs_priority());
 
                 for adj_edge in adjacent_edges {
@@ -166,7 +169,7 @@ impl GraphTraverser {
                         && nodes.contains_key(&adj_edge.target)
                         && seen_edges.insert(adj_edge.identity_key())
                     {
-                        edges.push(adj_edge);
+                        edges.push(adj_edge.clone());
                     }
                 }
             }
@@ -254,22 +257,22 @@ impl GraphTraverser {
                 .fetch_adjacency(&frontier, direction, edge_kinds)
                 .await?;
 
-            let mut paired_edges: Vec<(String, GraphEdge)> = Vec::new();
+            let mut paired_edges: Vec<(&str, &GraphEdge)> = Vec::new();
             for id in &frontier {
                 if let Some(list) = adjacency.get(id) {
                     for edge in list {
                         let neighbor_id = match direction {
-                            TraversalDirection::Incoming => edge.source.clone(),
-                            TraversalDirection::Outgoing => edge.target.clone(),
+                            TraversalDirection::Incoming => edge.source.as_str(),
+                            TraversalDirection::Outgoing => edge.target.as_str(),
                             TraversalDirection::Both => {
                                 if edge.source == *id {
-                                    edge.target.clone()
+                                    edge.target.as_str()
                                 } else {
-                                    edge.source.clone()
+                                    edge.source.as_str()
                                 }
                             }
                         };
-                        paired_edges.push((neighbor_id, edge.clone()));
+                        paired_edges.push((neighbor_id, edge));
                     }
                 }
             }
@@ -277,17 +280,20 @@ impl GraphTraverser {
                 break;
             }
 
-            let neighbor_ids: Vec<String> = paired_edges.iter().map(|(nid, _)| nid.clone()).collect();
+            let neighbor_ids: Vec<String> = paired_edges
+                .iter()
+                .map(|(nid, _)| (*nid).to_string())
+                .collect();
             let neighbor_nodes = self.store.get_nodes_by_ids(&neighbor_ids).await?;
 
             let mut next_frontier: Vec<String> = Vec::new();
             for (neighbor_id, edge) in paired_edges {
-                if let Some(neighbor_node) = neighbor_nodes.get(&neighbor_id) {
-                    if seen.insert(neighbor_id.clone()) {
-                        next_frontier.push(neighbor_id);
+                if let Some(neighbor_node) = neighbor_nodes.get(neighbor_id) {
+                    if seen.insert(neighbor_id.to_string()) {
+                        next_frontier.push(neighbor_id.to_string());
                         result.push(RelatedNode {
                             node: neighbor_node.clone(),
-                            edge,
+                            edge: edge.clone(),
                             depth: depth + 1,
                         });
                     }

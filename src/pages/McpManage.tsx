@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { useScopeOptions } from "@/hooks/useScopeOptions";
 import { errorMessage } from "@/lib/utils";
@@ -46,6 +46,14 @@ const McpManage: React.FC = () => {
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const [deleteToolPending, setDeleteToolPending] = useState<ToolDefinition | null>(null);
   const [savingMaxChunkToolId, setSavingMaxChunkToolId] = useState<string | null>(null);
+  const autoExpandedRef = useRef(false);
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    };
+  }, []);
 
   const fetchServers = useCallback(async () => {
     try {
@@ -69,16 +77,17 @@ const McpManage: React.FC = () => {
     fetchServers();
   }, [fetchServers]);
 
-  // Auto-expand when there's exactly one server
+  // Auto-expand once after the initial load when there's exactly one server
   useEffect(() => {
-    if (!loading && servers.length === 1) setExpandedServerId(servers[0].id);
+    if (loading || autoExpandedRef.current) return;
+    autoExpandedRef.current = true;
+    if (servers.length === 1) setExpandedServerId(servers[0].id);
   }, [loading, servers]);
 
   const resetToList = () => {
     setManageMode("list");
     setSelectedTool(null);
     setError(null);
-    setSuccess(false);
   };
 
   const toggleServer = (serverId: string) => {
@@ -99,7 +108,8 @@ const McpManage: React.FC = () => {
         await createMcpTool(expandedServerId, payload);
       }
       setSuccess(true);
-      setTimeout(() => setSuccess(false), 4000);
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      successTimerRef.current = setTimeout(() => setSuccess(false), 4000);
       await fetchServerDetail(expandedServerId);
       resetToList();
     } catch (err: unknown) {
@@ -345,7 +355,7 @@ const McpManage: React.FC = () => {
                   repoOptions={repoOptions}
                   groupOptions={groupOptions}
                   websiteOptions={websiteOptions}
-                  initialData={toolToFormData(selectedTool, websiteOptions)}
+                  initialData={toolToFormData(selectedTool, websiteOptions, groupOptions)}
                   onSave={handleUpdateTool}
                   saving={saving}
                   saveLabel="Save Changes"

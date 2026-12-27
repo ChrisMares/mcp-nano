@@ -81,7 +81,6 @@ const ToolWizard: React.FC<ToolWizardProps> = ({
           onSetGroups={setGroups}
           onSetWebsites={setWebsites}
           editMode
-          onNext={() => {}}
         />
 
         {/* Name & description */}

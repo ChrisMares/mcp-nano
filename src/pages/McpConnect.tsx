@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { getMcpServers, getMcpConnectionInfo } from "@/utils/apicalls";
 import { Loader2 } from "lucide-react";
 import ExpandableCard from "@/components/mcp/ExpandableCard";
@@ -13,6 +13,7 @@ const McpConnect: React.FC = () => {
   const [connectionInfoMap, setConnectionInfoMap] = useState<Record<string, ConnectionInfo>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const autoExpandedRef = useRef(false);
 
   useEffect(() => {
     getMcpServers()
@@ -21,9 +22,11 @@ const McpConnect: React.FC = () => {
       .finally(() => setLoading(false));
   }, []);
 
-  // Auto-expand and fetch connection info when there's exactly one server
+  // Auto-expand and fetch connection info once when there's exactly one server
   useEffect(() => {
-    if (loading || servers.length !== 1) return;
+    if (loading || autoExpandedRef.current) return;
+    autoExpandedRef.current = true;
+    if (servers.length !== 1) return;
     const server = servers[0];
     setExpandedServerId(server.id);
     if (!connectionInfoMap[server.id]) {

@@ -103,9 +103,9 @@ impl Bm25Embedder {
         if tokens.is_empty() {
             return SparseVector::default();
         }
-        let mut tf: HashMap<String, u32> = HashMap::new();
+        let mut tf: HashMap<&str, u32> = HashMap::with_capacity(tokens.len());
         for tok in &tokens {
-            *tf.entry(tok.clone()).or_insert(0) += 1;
+            *tf.entry(tok.as_str()).or_insert(0) += 1;
         }
         let doc_len = tokens.len() as f32;
         let avg = self.avg_len.max(1.0);
@@ -115,7 +115,7 @@ impl Bm25Embedder {
                 let tf = count as f32;
                 let denom = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / avg));
                 let weight = (tf * (self.k1 + 1.0)) / denom;
-                (token_id(&term), weight)
+                (token_id(term), weight)
             })
             .collect();
         entries.sort_by_key(|(idx, _)| *idx);
@@ -143,27 +143,38 @@ impl Bm25Embedder {
     /// Tokenize like fastembed SimpleTokenizer + optional Snowball stem/stopwords.
     fn tokenize_and_stem(&self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for raw in tokenize_simple(text) {
-            if raw.is_empty() {
-                continue;
-            }
-            if raw.chars().count() > self.token_max_length {
-                continue;
-            }
-            if self.stem {
-                if self.stopwords.contains(raw.as_str()) {
-                    continue;
+        let mut token = String::new();
+        for ch in text.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                for c in ch.to_lowercase() {
+                    token.push(c);
                 }
-                let stemmed = english_stemmer().stem(&raw).into_owned();
-                if stemmed.is_empty() {
-                    continue;
-                }
-                out.push(stemmed);
-            } else {
-                out.push(raw);
+            } else if !token.is_empty() {
+                self.push_stemmed_token(&mut token, &mut out);
             }
         }
+        if !token.is_empty() {
+            self.push_stemmed_token(&mut token, &mut out);
+        }
         out
+    }
+
+    fn push_stemmed_token(&self, token: &mut String, out: &mut Vec<String>) {
+        let raw = std::mem::take(token);
+        if raw.is_empty() || raw.chars().count() > self.token_max_length {
+            return;
+        }
+        if self.stem {
+            if self.stopwords.contains(raw.as_str()) {
+                return;
+            }
+            let stemmed = english_stemmer().stem(&raw).into_owned();
+            if !stemmed.is_empty() {
+                out.push(stemmed);
+            }
+        } else {
+            out.push(raw);
+        }
     }
 }
 
@@ -181,21 +192,6 @@ impl SparseEmbed for Bm25Embedder {
     fn embed_query_sparse(&self, texts: &[&str]) -> Result<Vec<SparseVector>> {
         self.embed_queries(texts)
     }
-}
-
-/// fastembed SimpleTokenizer: lower-case, non-word → space, split on whitespace.
-fn tokenize_simple(text: &str) -> Vec<String> {
-    let mut buf = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            for c in ch.to_lowercase() {
-                buf.push(c);
-            }
-        } else {
-            buf.push(' ');
-        }
-    }
-    buf.split_whitespace().map(|s| s.to_string()).collect()
 }
 
 /// MurmurHash3_x86_32 (seed 0) then `abs` as signed i32 — matches Python `mmh3.hash`.

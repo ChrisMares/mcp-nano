@@ -11,6 +11,7 @@
 //! Qdrant.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures_util::FutureExt;
@@ -26,11 +27,20 @@ use crate::services::ingestion;
 use crate::services::ingestion::website::CrawlProgressEvent;
 use crate::worker::progress::{emit_job_event, now_iso, JobProgressEvent};
 
+#[derive(Default)]
+struct CrawlSlot {
+    active: Option<(u64, CancellationToken)>,
+}
+
 #[derive(Clone, Default)]
-pub struct WebsiteCrawlState(pub Arc<tokio::sync::Mutex<Option<CancellationToken>>>);
+pub struct WebsiteCrawlState {
+    slot: Arc<tokio::sync::Mutex<CrawlSlot>>,
+    next_id: Arc<AtomicU64>,
+}
 
 pub async fn cancel_active_crawl(state: &WebsiteCrawlState) {
-    if let Some(token) = state.0.lock().await.as_ref() {
+    let active = state.slot.lock().await.active.take();
+    if let Some((_, token)) = active {
         token.cancel();
     }
     ingestion::website::clear_html_cache();
@@ -51,9 +61,16 @@ pub async fn crawl_website(
     info!(
         "crawl_website: start url={url:?} depth={depth} same_domain_only={same_domain} render_javascript={render_js}"
     );
-    ingestion::website::clear_html_cache();
+    let crawl_id = crawl_state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let cancellation = CancellationToken::new();
-    *crawl_state.0.lock().await = Some(cancellation.clone());
+    let previous = {
+        let mut slot = crawl_state.slot.lock().await;
+        slot.active.replace((crawl_id, cancellation.clone()))
+    };
+    if let Some((_, previous_token)) = previous {
+        previous_token.cancel();
+    }
+    ingestion::website::clear_html_cache();
     let app_for_progress = app.clone();
     let started_at = std::time::Instant::now();
     let last_emit_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -87,7 +104,15 @@ pub async fn crawl_website(
     )
     .catch_unwind()
     .await;
-    crawl_state.0.lock().await.take();
+    let is_current = {
+        let mut slot = crawl_state.slot.lock().await;
+        if slot.active.as_ref().is_some_and(|(id, _)| *id == crawl_id) {
+            slot.active = None;
+            true
+        } else {
+            false
+        }
+    };
     let result = match result {
         Ok(result) => result,
         Err(payload) => Err(anyhow::anyhow!(
@@ -96,7 +121,9 @@ pub async fn crawl_website(
         )),
     };
     let urls = result.map_err(|e| {
-        ingestion::website::clear_html_cache();
+        if is_current {
+            ingestion::website::clear_html_cache();
+        }
         error!(
             "crawl_website: failed url={url:?} elapsed_ms={} error={e:#}",
             started_at.elapsed().as_millis()
@@ -183,6 +210,7 @@ pub async fn embed_website(
     .execute(&pool)
     .await
     .map_err(|e| format!("inserting job_status: {e}"))?;
+    crate::worker::notify_worker();
     emit_job_event(
         &app,
         "job_queued",

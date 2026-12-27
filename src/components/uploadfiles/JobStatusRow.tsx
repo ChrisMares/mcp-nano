@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useRef, useState } from "react";
 import { EmbedJob } from "@/types/embed";
 import { errorMessage } from "@/lib/utils";
 import { RotateCw, X } from "lucide-react";
@@ -17,19 +17,16 @@ interface Props {
 }
 
 const JobStatusRow: React.FC<Props> = ({ embedJob }) => {
-  const [percentComplete, setPercentComplete] = useState<number>(
-    embedJob.progress_percentage || 0,
-  );
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const incoming = embedJob.progress_percentage ?? 0;
-
-    // Progress bars only move forward; stale events can't rewind them.
-    setPercentComplete((prev) => (incoming > prev ? incoming : prev));
-  }, [embedJob.progress_percentage]);
+  const progressRef = useRef<number>(embedJob.progress_percentage ?? 0);
+  // Progress bars only move forward; stale events can't rewind them.
+  const incomingProgress = embedJob.progress_percentage ?? 0;
+  if (incomingProgress > progressRef.current) {
+    progressRef.current = incomingProgress;
+  }
+  const percentComplete = progressRef.current;
 
   const displayName = embedJob.file_name?.trim() || "Untitled";
   const isActive =
@@ -62,12 +59,7 @@ const JobStatusRow: React.FC<Props> = ({ embedJob }) => {
         <span className="text-xs text-muted-foreground uppercase">
           {embedJob.status}
         </span>
-        {embedJob.status === "PENDING" && embedJob.queue_position != null && (
-          <span className="text-xs text-muted-foreground">
-            #{embedJob.queue_position} of {embedJob.total_in_queue} in queue
-          </span>
-        )}
-        {embedJob.status === "PENDING" && embedJob.queue_position == null && (
+        {embedJob.status === "PENDING" && (
           <RotateCw size={14} className="text-muted-foreground" />
         )}
         {embedJob.status === "RUNNING" && (

@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useScopeOptions } from "@/hooks/useScopeOptions";
 import { useToolForm } from "@/hooks/useToolForm";
 import { errorMessage } from "@/lib/utils";
-import { getMcpServers, createMcpServer, createMcpTool } from "@/utils/apicalls";
+import { getMcpServers, createMcpServer, createMcpTool, deleteMcpServer } from "@/utils/apicalls";
 import PageHead from "@/components/shared/PageHead";
 import StepIndicator from "@/components/shared/StepIndicator";
 import ServerSelectStep from "@/components/mcp/ServerSelectStep";
@@ -40,6 +40,7 @@ const McpCreate: React.FC = () => {
   // Save state
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingServer, setPendingServer] = useState<McpServer | null>(null);
 
   useEffect(() => {
     getMcpServers()
@@ -85,22 +86,40 @@ const McpCreate: React.FC = () => {
 
     try {
       let serverId: string;
+      let createdServer: McpServer | null = null;
       if (serverMode === "new") {
-        const serverRes = await createMcpServer(serverName);
-        serverId = serverRes.server.id;
-        setExistingServers((prev) => [...prev, serverRes.server]);
+        if (pendingServer && pendingServer.name === serverName) {
+          serverId = pendingServer.id;
+        } else {
+          const serverRes = await createMcpServer(serverName);
+          serverId = serverRes.server.id;
+          createdServer = serverRes.server;
+        }
       } else {
         serverId = serverMode;
       }
 
-      await createMcpTool(serverId, toolFormToPayload(form));
+      try {
+        await createMcpTool(serverId, toolFormToPayload(form));
+        setPendingServer(null);
+      } catch (toolErr: unknown) {
+        if (createdServer) {
+          try {
+            await deleteMcpServer(createdServer.id);
+          } catch {
+            // Rollback failed; keep the server id so a retry reuses it.
+            setPendingServer(createdServer);
+          }
+        }
+        throw toolErr;
+      }
       navigate("/mcp/manage");
     } catch (err: unknown) {
       setError(errorMessage(err, "Failed to save"));
     } finally {
       setSaving(false);
     }
-  }, [form, serverMode, serverName, navigate]);
+  }, [form, serverMode, serverName, pendingServer, navigate]);
 
   return (
     <div className="rounded-lg border border-border bg-card p-6">

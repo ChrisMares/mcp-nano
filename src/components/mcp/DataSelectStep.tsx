@@ -17,7 +17,7 @@ interface DataSelectStepProps {
   onSetGroups: (groups: Set<string>) => void;
   onSetWebsites: (websites: Set<string>) => void;
   onBack?: () => void;
-  onNext: () => void;
+  onNext?: () => void;
   editMode?: boolean;
 }
 
