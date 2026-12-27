@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useRef, useState } from "react";
 import { Copy, Check, ChevronsDownUp, ChevronsUpDown, Network } from "lucide-react";
 import { JsonView, collapseAllNested, allExpanded, darkStyles, defaultStyles } from "react-json-view-lite";
 import "react-json-view-lite/dist/index.css";
@@ -33,7 +33,7 @@ const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
     if (next) setTimeout(() => scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }), 50);
   };
 
-  const topGraphTarget = useMemo(() => {
+  const topGraphTarget = (() => {
     const candidates = [...(data?.results ?? []), ...(data?.related ?? [])];
     for (const item of candidates) {
       const nodeId = typeof item.metadata?.node_id === "string" ? item.metadata.node_id : "";
@@ -42,7 +42,7 @@ const RagResultsPanel: React.FC<Props> = ({ data, theme }) => {
       return { nodeId, repo };
     }
     return null;
-  }, [data]);
+  })();
 
   const handleOpenGraph = async () => {
     if (!topGraphTarget) return;

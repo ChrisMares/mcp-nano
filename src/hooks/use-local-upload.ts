@@ -170,8 +170,11 @@ export const useLocalUpload = (options: UseLocalUploadOptions) => {
     [selectFiles],
   );
 
+  useEffect(() => {
+    inputRef.current = { click: () => void selectFiles() };
+  }, [selectFiles]);
+
   const getInputProps = useCallback(() => ({ type: "file", hidden: true }), []);
-  inputRef.current.click = () => void selectFiles();
 
   const onUpload = useCallback(async () => {
     setLoading(true);

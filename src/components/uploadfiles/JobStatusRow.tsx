@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { EmbedJob } from "@/types/embed";
 import { errorMessage } from "@/lib/utils";
 import { RotateCw, X } from "lucide-react";
@@ -20,13 +20,14 @@ const JobStatusRow: React.FC<Props> = ({ embedJob }) => {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
-  const progressRef = useRef<number>(embedJob.progress_percentage ?? 0);
-  // Progress bars only move forward; stale events can't rewind them.
+  const [percentComplete, setPercentComplete] = useState(
+    embedJob.progress_percentage ?? 0,
+  );
   const incomingProgress = embedJob.progress_percentage ?? 0;
-  if (incomingProgress > progressRef.current) {
-    progressRef.current = incomingProgress;
-  }
-  const percentComplete = progressRef.current;
+  // Progress bars only move forward; stale events can't rewind them.
+  useEffect(() => {
+    setPercentComplete((current) => Math.max(current, incomingProgress));
+  }, [incomingProgress]);
 
   const displayName = embedJob.file_name?.trim() || "Untitled";
   const isActive =
