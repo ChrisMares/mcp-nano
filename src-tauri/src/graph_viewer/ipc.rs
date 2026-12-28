@@ -11,6 +11,43 @@ pub enum ViewerCommand {
         repo: Option<String>,
         node_id: Option<String>,
     },
+    SetNodeLimit {
+        limit: usize,
+    },
+    ShowAll {
+        hide_unconnected: Option<bool>,
+    },
+    SetFilters {
+        show_files: Option<bool>,
+        show_classes: Option<bool>,
+        show_functions: Option<bool>,
+        show_components: Option<bool>,
+        show_calls: Option<bool>,
+        show_imports: Option<bool>,
+        show_extends: Option<bool>,
+        node_limit: Option<usize>,
+        hide_unconnected: Option<bool>,
+    },
+    SelectNode {
+        node_id: String,
+    },
+    Screenshot {
+        path: String,
+    },
+    Status,
+    HoverBench {
+        samples: usize,
+    },
+    ZoomBench {
+        steps: usize,
+    },
+    ClickAllFiles {
+        max_files: Option<usize>,
+        wait_details: Option<bool>,
+        wait_connections: Option<bool>,
+        screenshot_dir: Option<String>,
+        screenshot_every: Option<usize>,
+    },
     Quit,
 }
 

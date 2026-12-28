@@ -36,6 +36,51 @@ pub fn file_extension_label(file_path: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeRichMetadata {
+    pub docstring: Option<String>,
+    pub signature: Option<String>,
+    pub visibility: Option<String>,
+    pub is_exported: bool,
+    pub is_default_export: bool,
+    pub is_async: bool,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub decorators: Vec<String>,
+    pub type_parameters: Vec<String>,
+    pub return_type: Option<String>,
+}
+
+impl NodeRichMetadata {
+    pub fn apply_to(&self, node: &mut GraphNode) {
+        node.docstring = self.docstring.clone();
+        node.signature = self.signature.clone();
+        node.visibility = self.visibility.clone();
+        node.is_exported = self.is_exported;
+        node.is_default_export = self.is_default_export;
+        node.is_async = self.is_async;
+        node.is_static = self.is_static;
+        node.is_abstract = self.is_abstract;
+        node.decorators = self.decorators.clone();
+        node.type_parameters = self.type_parameters.clone();
+        node.return_type = self.return_type.clone();
+    }
+}
+
+pub type FastNodeDetailsResult = (
+    NodeDegreeSummary,
+    Option<GraphFile>,
+    Vec<GraphNode>,
+    Vec<String>,
+    Option<NodeRichMetadata>,
+);
+
+pub type RepoSnapshotRaw = (
+    Vec<GraphNode>,
+    HashMap<String, usize>,
+    Vec<(u32, u32, EdgeKind)>,
+);
+
 #[derive(Clone)]
 pub struct GraphStore {
     pool: SqlitePool,
@@ -468,6 +513,63 @@ impl GraphStore {
         tx.commit().await.context("commit clear_all tx")
     }
 
+    pub async fn get_repo_metrics_map_for_kinds(
+        &self,
+        repo_name: &str,
+        kinds: &[NodeKind],
+    ) -> Result<HashMap<String, NodeMetrics>> {
+        if kinds.is_empty() || !self.has_metrics_table().await {
+            return Ok(HashMap::new());
+        }
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT m.node_id, m.sloc, m.cyclomatic, m.cognitive, m.max_nesting, m.param_count, \
+                    m.symbol_count, m.total_cyclomatic, m.total_cognitive, m.fan_in, m.fan_out, \
+                    m.impact_count, m.pagerank, m.in_cycle, m.cycle_size, m.hotspot_score \
+             FROM graph_nodes n \
+             CROSS JOIN graph_node_metrics m ON m.node_id = n.id \
+             WHERE n.repo_name = ",
+        );
+        qb.push_bind(repo_name);
+        qb.push(" AND n.kind IN (");
+        {
+            let mut sep = qb.separated(", ");
+            for kind in kinds {
+                sep.push_bind(kind.as_str());
+            }
+        }
+        qb.push(")");
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("get_repo_metrics_map_for_kinds")?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get(0)?;
+            out.insert(
+                id,
+                NodeMetrics {
+                    sloc: row.try_get(1)?,
+                    cyclomatic: row.try_get(2)?,
+                    cognitive: row.try_get(3)?,
+                    max_nesting: row.try_get(4)?,
+                    param_count: row.try_get(5)?,
+                    symbol_count: row.try_get(6)?,
+                    total_cyclomatic: row.try_get(7)?,
+                    total_cognitive: row.try_get(8)?,
+                    fan_in: row.try_get(9)?,
+                    fan_out: row.try_get(10)?,
+                    impact_count: row.try_get(11)?,
+                    pagerank: row.try_get(12)?,
+                    in_cycle: row.try_get::<i64, _>(13)? != 0,
+                    cycle_size: row.try_get(14)?,
+                    hotspot_score: row.try_get(15)?,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn get_repo_metrics_map(
         &self,
         repo_name: &str,
@@ -475,15 +577,39 @@ impl GraphStore {
         if !self.has_metrics_table().await {
             return Ok(HashMap::new());
         }
-        let rows = sqlx::query("SELECT * FROM graph_node_metrics WHERE repo_name = ?")
-            .bind(repo_name)
-            .fetch_all(&self.pool)
-            .await
-            .context("get_repo_metrics_map")?;
+        let rows = sqlx::query(
+            "SELECT node_id, sloc, cyclomatic, cognitive, max_nesting, param_count, \
+                    symbol_count, total_cyclomatic, total_cognitive, fan_in, fan_out, \
+                    impact_count, pagerank, in_cycle, cycle_size, hotspot_score \
+             FROM graph_node_metrics WHERE repo_name = ?",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_repo_metrics_map")?;
         let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
-            let id: String = row.try_get("node_id")?;
-            out.insert(id, row_to_metrics(&row)?);
+            let id: String = row.try_get(0)?;
+            out.insert(
+                id,
+                NodeMetrics {
+                    sloc: row.try_get(1)?,
+                    cyclomatic: row.try_get(2)?,
+                    cognitive: row.try_get(3)?,
+                    max_nesting: row.try_get(4)?,
+                    param_count: row.try_get(5)?,
+                    symbol_count: row.try_get(6)?,
+                    total_cyclomatic: row.try_get(7)?,
+                    total_cognitive: row.try_get(8)?,
+                    fan_in: row.try_get(9)?,
+                    fan_out: row.try_get(10)?,
+                    impact_count: row.try_get(11)?,
+                    pagerank: row.try_get(12)?,
+                    in_cycle: row.try_get::<i64, _>(13)? != 0,
+                    cycle_size: row.try_get(14)?,
+                    hotspot_score: row.try_get(15)?,
+                },
+            );
         }
         Ok(out)
     }
@@ -511,6 +637,35 @@ impl GraphStore {
         for (id, node) in nodes.iter_mut() {
             if let Some(m) = map.get(id) {
                 node.metrics = m.clone();
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn attach_repo_semantics_to_map(
+        &self,
+        repo_name: &str,
+        nodes: &mut HashMap<String, GraphNode>,
+    ) -> Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let rows = sqlx::query(
+            "SELECT node_id, cluster_id, cluster_label, sem_x, sem_y \
+             FROM graph_node_semantics \
+             WHERE repo_name = ?",
+        )
+        .bind(repo_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("attach_repo_semantics_to_map")?;
+        for row in rows {
+            let id: String = row.try_get(0)?;
+            if let Some(node) = nodes.get_mut(&id) {
+                node.semantic_cluster = Some(row.try_get(1)?);
+                node.semantic_label = Some(row.try_get(2)?);
+                node.semantic_x = Some(row.try_get::<f64, _>(3)? as f32);
+                node.semantic_y = Some(row.try_get::<f64, _>(4)? as f32);
             }
         }
         Ok(())
@@ -680,7 +835,7 @@ impl GraphStore {
         Ok(Some(node))
     }
 
-    pub async fn get_nodes_by_ids(&self, ids: &[String]) -> Result<HashMap<String, GraphNode>> {
+    async fn get_nodes_by_ids_raw(&self, ids: &[String]) -> Result<HashMap<String, GraphNode>> {
         let mut out = HashMap::new();
         if ids.is_empty() {
             return Ok(out);
@@ -702,6 +857,11 @@ impl GraphStore {
                 out.insert(node.id.clone(), node);
             }
         }
+        Ok(out)
+    }
+
+    pub async fn get_nodes_by_ids(&self, ids: &[String]) -> Result<HashMap<String, GraphNode>> {
+        let mut out = self.get_nodes_by_ids_raw(ids).await?;
         self.attach_metrics_to_map(&mut out).await?;
         Ok(out)
     }
@@ -890,66 +1050,89 @@ impl GraphStore {
         if node_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let ids_json = serde_json::to_string(node_ids).context("serialize node_ids json")?;
-        let mut out = Vec::new();
-        let mut seen = if direction == TraversalDirection::Both {
-            Some(std::collections::HashSet::new())
+        let single_id = (node_ids.len() == 1).then(|| node_ids[0].as_str());
+        let ids_json = if single_id.is_none() {
+            Some(serde_json::to_string(node_ids).context("serialize node_ids json")?)
         } else {
             None
         };
 
-        if matches!(
+        let want_out = matches!(
             direction,
             TraversalDirection::Outgoing | TraversalDirection::Both
-        ) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                "SELECT * FROM graph_edges WHERE source IN (SELECT value FROM json_each(",
-            );
-            qb.push_bind(&ids_json);
-            qb.push("))");
-            push_edge_kind_filter(&mut qb, kinds);
-            qb.push(" ORDER BY source, kind, target, line, col");
-            let rows = qb
-                .build()
-                .fetch_all(&self.pool)
-                .await
-                .context("get_edges_for_nodes outgoing")?;
-            for row in rows {
-                let edge = row_to_edge(row)?;
-                if let Some(s) = seen.as_mut() {
-                    if !s.insert(edge.identity_key()) {
-                        continue;
-                    }
-                }
-                out.push(edge);
-            }
-        }
-
-        if matches!(
+        );
+        let want_in = matches!(
             direction,
             TraversalDirection::Incoming | TraversalDirection::Both
-        ) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                "SELECT * FROM graph_edges WHERE target IN (SELECT value FROM json_each(",
-            );
-            qb.push_bind(&ids_json);
-            qb.push("))");
+        );
+
+        let out_fut = async {
+            if !want_out {
+                return Ok(Vec::new());
+            }
+            let mut qb = if let Some(id) = single_id {
+                let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM graph_edges WHERE source = ");
+                qb.push_bind(id);
+                qb
+            } else {
+                let mut qb = QueryBuilder::<Sqlite>::new(
+                    "SELECT * FROM graph_edges WHERE source IN (SELECT value FROM json_each(",
+                );
+                qb.push_bind(ids_json.as_deref().unwrap_or("[]"));
+                qb.push("))");
+                qb
+            };
             push_edge_kind_filter(&mut qb, kinds);
-            qb.push(" ORDER BY target, kind, source, line, col");
-            let rows = qb
-                .build()
+            qb.push(" ORDER BY source, kind, target, line, col");
+            qb.build()
                 .fetch_all(&self.pool)
                 .await
-                .context("get_edges_for_nodes incoming")?;
-            for row in rows {
-                let edge = row_to_edge(row)?;
-                if let Some(s) = seen.as_mut() {
-                    if !s.insert(edge.identity_key()) {
-                        continue;
-                    }
-                }
-                out.push(edge);
+                .context("get_edges_for_nodes outgoing")
+        };
+
+        let in_fut = async {
+            if !want_in {
+                return Ok(Vec::new());
             }
+            let mut qb = if let Some(id) = single_id {
+                let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM graph_edges WHERE target = ");
+                qb.push_bind(id);
+                qb
+            } else {
+                let mut qb = QueryBuilder::<Sqlite>::new(
+                    "SELECT * FROM graph_edges WHERE target IN (SELECT value FROM json_each(",
+                );
+                qb.push_bind(ids_json.as_deref().unwrap_or("[]"));
+                qb.push("))");
+                qb
+            };
+            push_edge_kind_filter(&mut qb, kinds);
+            qb.push(" ORDER BY target, kind, source, line, col");
+            qb.build()
+                .fetch_all(&self.pool)
+                .await
+                .context("get_edges_for_nodes incoming")
+        };
+
+        let (out_rows, in_rows) = tokio::try_join!(out_fut, in_fut)?;
+
+        let mut out = Vec::with_capacity(out_rows.len() + in_rows.len());
+        let mut seen = if direction == TraversalDirection::Both {
+            Some(std::collections::HashSet::with_capacity(
+                out_rows.len() + in_rows.len(),
+            ))
+        } else {
+            None
+        };
+
+        for row in out_rows.into_iter().chain(in_rows) {
+            let edge = row_to_edge(row)?;
+            if let Some(s) = seen.as_mut() {
+                if !s.insert(edge.identity_key()) {
+                    continue;
+                }
+            }
+            out.push(edge);
         }
 
         Ok(out)
@@ -988,10 +1171,10 @@ impl GraphStore {
     ) -> Result<Vec<String>> {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT DISTINCT src.file_path \
-             FROM graph_edges e \
-             JOIN graph_nodes tgt ON tgt.id = e.target \
-             JOIN graph_nodes src ON src.id = e.source \
-             WHERE e.repo_name = ? \
+             FROM graph_nodes tgt \
+             CROSS JOIN graph_edges e ON e.target = tgt.id \
+             CROSS JOIN graph_nodes src ON src.id = e.source \
+             WHERE tgt.repo_name = ? \
                AND tgt.file_path = ? \
                AND e.kind != 'contains' \
                AND src.file_path != ? \
@@ -1013,10 +1196,10 @@ impl GraphStore {
     ) -> Result<Vec<String>> {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT DISTINCT tgt.file_path \
-             FROM graph_edges e \
-             JOIN graph_nodes src ON src.id = e.source \
-             JOIN graph_nodes tgt ON tgt.id = e.target \
-             WHERE e.repo_name = ? \
+             FROM graph_nodes src \
+             CROSS JOIN graph_edges e ON e.source = src.id \
+             CROSS JOIN graph_nodes tgt ON tgt.id = e.target \
+             WHERE src.repo_name = ? \
                AND src.file_path = ? \
                AND e.kind != 'contains' \
                AND tgt.file_path != ? \
@@ -1360,53 +1543,64 @@ impl GraphStore {
             return Ok(NodeDegreeSummary::default());
         };
 
-        let callers: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT source) FROM graph_edges \
-             WHERE target = ? AND kind IN ('calls', 'references', 'imports', 'instantiates')",
-        )
-        .bind(node_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("degree callers")?;
+        let callers_fut = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT source) FROM graph_edges \
+                 WHERE target = ? AND kind IN ('calls', 'references', 'imports', 'instantiates')",
+            )
+            .bind(node_id)
+            .fetch_one(&self.pool)
+            .await
+            .context("degree callers")
+        };
 
-        let callees: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT target) FROM graph_edges \
-             WHERE source = ? AND kind IN ('calls', 'references', 'imports', 'instantiates')",
-        )
-        .bind(node_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("degree callees")?;
+        let callees_fut = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT target) FROM graph_edges \
+                 WHERE source = ? AND kind IN ('calls', 'references', 'imports', 'instantiates')",
+            )
+            .bind(node_id)
+            .fetch_one(&self.pool)
+            .await
+            .context("degree callees")
+        };
 
-        let importers: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT src.file_path) \
-             FROM graph_edges e \
-             JOIN graph_nodes tgt ON tgt.id = e.target \
-             JOIN graph_nodes src ON src.id = e.source \
-             WHERE e.repo_name = ? AND tgt.file_path = ? \
-               AND e.kind != 'contains' AND src.file_path != ?",
-        )
-        .bind(&node.repo_name)
-        .bind(&node.file_path)
-        .bind(&node.file_path)
-        .fetch_one(&self.pool)
-        .await
-        .context("degree importers")?;
+        let importers_fut = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT src.file_path) \
+                 FROM graph_nodes tgt \
+                 CROSS JOIN graph_edges e ON e.target = tgt.id \
+                 CROSS JOIN graph_nodes src ON src.id = e.source \
+                 WHERE tgt.repo_name = ? AND tgt.file_path = ? \
+                   AND e.kind != 'contains' AND src.file_path != ?",
+            )
+            .bind(&node.repo_name)
+            .bind(&node.file_path)
+            .bind(&node.file_path)
+            .fetch_one(&self.pool)
+            .await
+            .context("degree importers")
+        };
 
-        let imports: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT tgt.file_path) \
-             FROM graph_edges e \
-             JOIN graph_nodes src ON src.id = e.source \
-             JOIN graph_nodes tgt ON tgt.id = e.target \
-             WHERE e.repo_name = ? AND src.file_path = ? \
-               AND e.kind != 'contains' AND tgt.file_path != ?",
-        )
-        .bind(&node.repo_name)
-        .bind(&node.file_path)
-        .bind(&node.file_path)
-        .fetch_one(&self.pool)
-        .await
-        .context("degree imports")?;
+        let imports_fut = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT tgt.file_path) \
+                 FROM graph_nodes src \
+                 CROSS JOIN graph_edges e ON e.source = src.id \
+                 CROSS JOIN graph_nodes tgt ON tgt.id = e.target \
+                 WHERE src.repo_name = ? AND src.file_path = ? \
+                   AND e.kind != 'contains' AND tgt.file_path != ?",
+            )
+            .bind(&node.repo_name)
+            .bind(&node.file_path)
+            .bind(&node.file_path)
+            .fetch_one(&self.pool)
+            .await
+            .context("degree imports")
+        };
+
+        let (callers, callees, importers, imports) =
+            tokio::try_join!(callers_fut, callees_fut, importers_fut, imports_fut)?;
 
         Ok(NodeDegreeSummary {
             callers,
@@ -1414,6 +1608,177 @@ impl GraphStore {
             importers,
             imports,
         })
+    }
+
+    pub async fn get_node_details_fast(
+        &self,
+        node_id: &str,
+        repo_name: &str,
+        file_path: &str,
+        kind: NodeKind,
+        max_children: usize,
+        max_imports: usize,
+    ) -> Result<FastNodeDetailsResult> {
+        let want_deps = matches!(
+            kind,
+            NodeKind::File
+                | NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Interface
+                | NodeKind::Trait
+                | NodeKind::Enum
+                | NodeKind::TypeAlias
+                | NodeKind::Module
+        );
+
+        let callers_fut = async {
+            if kind == NodeKind::File {
+                return Ok::<i64, anyhow::Error>(0);
+            }
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT source) FROM graph_edges \
+                 WHERE target = ? AND kind IN ('calls', 'references', 'imports', 'instantiates')",
+            )
+            .bind(node_id)
+            .fetch_one(&self.pool)
+            .await
+            .context("details callers")
+        };
+
+        let callees_fut = async {
+            if kind == NodeKind::File {
+                return Ok::<i64, anyhow::Error>(0);
+            }
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT target) FROM graph_edges \
+                 WHERE source = ? AND kind IN ('calls', 'references', 'imports', 'instantiates')",
+            )
+            .bind(node_id)
+            .fetch_one(&self.pool)
+            .await
+            .context("details callees")
+        };
+
+        let importers_fut = async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(DISTINCT src.file_path) \
+                 FROM graph_nodes tgt \
+                 CROSS JOIN graph_edges e ON e.target = tgt.id \
+                 CROSS JOIN graph_nodes src ON src.id = e.source \
+                 WHERE tgt.repo_name = ? AND tgt.file_path = ? \
+                   AND e.kind != 'contains' AND src.file_path != ?",
+            )
+            .bind(repo_name)
+            .bind(file_path)
+            .bind(file_path)
+            .fetch_one(&self.pool)
+            .await
+            .context("details importers")
+        };
+
+        let deps_fut = async {
+            if want_deps {
+                let deps = self.get_dependency_file_paths(repo_name, file_path).await?;
+                let count = deps.len() as i64;
+                let truncated: Vec<String> = deps.into_iter().take(max_imports).collect();
+                Ok::<(i64, Vec<String>), anyhow::Error>((count, truncated))
+            } else {
+                let count = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(DISTINCT tgt.file_path) \
+                     FROM graph_nodes src \
+                     CROSS JOIN graph_edges e ON e.source = src.id \
+                     CROSS JOIN graph_nodes tgt ON tgt.id = e.target \
+                     WHERE src.repo_name = ? AND src.file_path = ? \
+                       AND e.kind != 'contains' AND tgt.file_path != ?",
+                )
+                .bind(repo_name)
+                .bind(file_path)
+                .bind(file_path)
+                .fetch_one(&self.pool)
+                .await
+                .context("details imports count")?;
+                Ok((count, Vec::new()))
+            }
+        };
+
+        let file_rec_fut = self.get_file_record(repo_name, file_path);
+
+        let children_fut = async {
+            let rows = sqlx::query(
+                "SELECT n.id, n.repo_name, n.kind, n.name, n.qualified_name, n.file_path, n.language, \
+                        n.start_line, n.end_line, n.start_column, n.end_column, n.docstring, n.signature, \
+                        n.visibility, n.is_exported, n.is_default_export, n.is_async, n.is_static, \
+                        n.is_abstract, n.decorators, n.type_parameters, n.return_type, n.updated_at \
+                 FROM graph_edges e \
+                 CROSS JOIN graph_nodes n ON n.id = e.target \
+                 WHERE e.source = ? AND e.kind = 'contains' \
+                 ORDER BY n.start_line ASC, n.name ASC, n.id ASC \
+                 LIMIT ?",
+            )
+            .bind(node_id)
+            .bind(max_children as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("details children")?;
+            rows.into_iter()
+                .map(row_to_node_positional)
+                .collect::<Result<Vec<_>>>()
+        };
+
+        let rich_meta_fut = async {
+            let row_opt = sqlx::query(
+                "SELECT docstring, signature, visibility, is_exported, is_default_export, \
+                        is_async, is_static, is_abstract, decorators, type_parameters, return_type \
+                 FROM graph_nodes WHERE id = ?",
+            )
+            .bind(node_id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("details rich_meta")?;
+
+            let Some(row) = row_opt else {
+                return Ok::<Option<NodeRichMetadata>, anyhow::Error>(None);
+            };
+            let decorators = parse_json_str_vec(row.try_get(8)?);
+            let type_parameters = parse_json_str_vec(row.try_get(9)?);
+            Ok(Some(NodeRichMetadata {
+                docstring: row.try_get(0)?,
+                signature: row.try_get(1)?,
+                visibility: row.try_get(2)?,
+                is_exported: row.try_get::<i64, _>(3)? != 0,
+                is_default_export: row.try_get::<i64, _>(4).unwrap_or(0) != 0,
+                is_async: row.try_get::<i64, _>(5)? != 0,
+                is_static: row.try_get::<i64, _>(6)? != 0,
+                is_abstract: row.try_get::<i64, _>(7)? != 0,
+                decorators,
+                type_parameters,
+                return_type: row.try_get(10)?,
+            }))
+        };
+
+        let (callers, callees, importers, (imports, file_imports), file_rec, children, rich_meta) =
+            tokio::try_join!(
+                callers_fut,
+                callees_fut,
+                importers_fut,
+                deps_fut,
+                file_rec_fut,
+                children_fut,
+                rich_meta_fut,
+            )?;
+
+        Ok((
+            NodeDegreeSummary {
+                callers,
+                callees,
+                importers,
+                imports,
+            },
+            file_rec,
+            children,
+            file_imports,
+            rich_meta,
+        ))
     }
 
     pub async fn get_node_degree_summaries(
@@ -1467,9 +1832,9 @@ impl GraphStore {
              ) \
              SELECT r.id AS id, COUNT(DISTINCT src.file_path) AS cnt \
              FROM req r \
-             JOIN graph_nodes tgt ON tgt.repo_name = r.repo_name AND tgt.file_path = r.file_path \
-             JOIN graph_edges e ON e.target = tgt.id AND e.repo_name = r.repo_name \
-             JOIN graph_nodes src ON src.id = e.source \
+             CROSS JOIN graph_nodes tgt ON tgt.repo_name = r.repo_name AND tgt.file_path = r.file_path \
+             CROSS JOIN graph_edges e ON e.target = tgt.id \
+             CROSS JOIN graph_nodes src ON src.id = e.source \
              WHERE e.kind != 'contains' AND src.file_path != r.file_path \
              GROUP BY r.id",
         )
@@ -1489,9 +1854,9 @@ impl GraphStore {
              ) \
              SELECT r.id AS id, COUNT(DISTINCT tgt.file_path) AS cnt \
              FROM req r \
-             JOIN graph_nodes src ON src.repo_name = r.repo_name AND src.file_path = r.file_path \
-             JOIN graph_edges e ON e.source = src.id AND e.repo_name = r.repo_name \
-             JOIN graph_nodes tgt ON tgt.id = e.target \
+             CROSS JOIN graph_nodes src ON src.repo_name = r.repo_name AND src.file_path = r.file_path \
+             CROSS JOIN graph_edges e ON e.source = src.id \
+             CROSS JOIN graph_nodes tgt ON tgt.id = e.target \
              WHERE e.kind != 'contains' AND tgt.file_path != r.file_path \
              GROUP BY r.id",
         )
@@ -1764,39 +2129,43 @@ impl GraphStore {
         excluded_extensions: &std::collections::HashSet<String>,
     ) -> Result<(HashMap<NodeKind, i64>, HashMap<EdgeKind, i64>)> {
         if excluded_extensions.is_empty() {
-            let node_rows = sqlx::query(
-                "SELECT kind, COUNT(*) AS cnt FROM graph_nodes WHERE repo_name = ? GROUP BY kind",
-            )
-            .bind(repo_name)
-            .fetch_all(&self.pool)
-            .await
-            .context("get_repo_kind_counts nodes")?;
+            let node_fut = async {
+                sqlx::query(
+                    "SELECT kind, COUNT(*) AS cnt FROM graph_nodes WHERE repo_name = ? GROUP BY kind",
+                )
+                .bind(repo_name)
+                .fetch_all(&self.pool)
+                .await
+                .context("get_repo_kind_counts nodes")
+            };
+            let edge_fut = async {
+                sqlx::query(
+                    "SELECT kind, COUNT(*) AS cnt FROM ( \
+                        SELECT DISTINCT source, target, kind \
+                        FROM graph_edges \
+                        WHERE repo_name = ? AND source != target \
+                     ) GROUP BY kind",
+                )
+                .bind(repo_name)
+                .fetch_all(&self.pool)
+                .await
+                .context("get_repo_kind_counts edges")
+            };
+            let (node_rows, edge_rows) = tokio::try_join!(node_fut, edge_fut)?;
 
             let mut node_counts = HashMap::new();
             for row in node_rows {
-                let kind_str: String = row.try_get("kind")?;
-                let cnt: i64 = row.try_get("cnt")?;
+                let kind_str: &str = row.try_get(0)?;
+                let cnt: i64 = row.try_get(1)?;
                 if let Ok(kind) = kind_str.parse::<NodeKind>() {
                     node_counts.insert(kind, cnt);
                 }
             }
 
-            let edge_rows = sqlx::query(
-                "SELECT kind, COUNT(*) AS cnt FROM (
-                    SELECT DISTINCT source, target, kind
-                    FROM graph_edges
-                    WHERE repo_name = ? AND source != target
-                ) GROUP BY kind",
-            )
-            .bind(repo_name)
-            .fetch_all(&self.pool)
-            .await
-            .context("get_repo_kind_counts edges")?;
-
             let mut edge_counts = HashMap::new();
             for row in edge_rows {
-                let kind_str: String = row.try_get("kind")?;
-                let cnt: i64 = row.try_get("cnt")?;
+                let kind_str: &str = row.try_get(0)?;
+                let cnt: i64 = row.try_get(1)?;
                 if let Ok(kind) = kind_str.parse::<EdgeKind>() {
                     edge_counts.insert(kind, cnt);
                 }
@@ -1816,12 +2185,12 @@ impl GraphStore {
         let mut allowed_ids: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(node_rows.len());
         for row in node_rows {
-            let file_path: String = row.try_get("file_path")?;
-            if excluded_extensions.contains(&file_extension_label(&file_path)) {
+            let file_path: &str = row.try_get(2)?;
+            if excluded_extensions.contains(&file_extension_label(file_path)) {
                 continue;
             }
-            let id: String = row.try_get("id")?;
-            let kind_str: String = row.try_get("kind")?;
+            let id: String = row.try_get(0)?;
+            let kind_str: &str = row.try_get(1)?;
             allowed_ids.insert(id);
             if let Ok(kind) = kind_str.parse::<NodeKind>() {
                 *node_counts.entry(kind).or_insert(0) += 1;
@@ -1831,8 +2200,8 @@ impl GraphStore {
         let mut edge_counts: HashMap<EdgeKind, i64> = HashMap::new();
         if !allowed_ids.is_empty() {
             let edge_rows = sqlx::query(
-                "SELECT DISTINCT source, target, kind
-                 FROM graph_edges
+                "SELECT DISTINCT source, target, kind \
+                 FROM graph_edges \
                  WHERE repo_name = ? AND source != target",
             )
             .bind(repo_name)
@@ -1841,12 +2210,12 @@ impl GraphStore {
             .context("get_repo_kind_counts_filtered edges")?;
 
             for row in edge_rows {
-                let source: String = row.try_get("source")?;
-                let target: String = row.try_get("target")?;
-                if !allowed_ids.contains(&source) || !allowed_ids.contains(&target) {
+                let source: &str = row.try_get(0)?;
+                let target: &str = row.try_get(1)?;
+                if !allowed_ids.contains(source) || !allowed_ids.contains(target) {
                     continue;
                 }
-                let kind_str: String = row.try_get("kind")?;
+                let kind_str: &str = row.try_get(2)?;
                 if let Ok(kind) = kind_str.parse::<EdgeKind>() {
                     *edge_counts.entry(kind).or_insert(0) += 1;
                 }
@@ -1934,7 +2303,7 @@ impl GraphStore {
             let fetched = if candidate_ids.is_empty() {
                 HashMap::new()
             } else {
-                self.get_nodes_by_ids(&candidate_ids).await?
+                self.get_nodes_by_ids_raw(&candidate_ids).await?
             };
 
             let mut next_frontier: Vec<String> = Vec::new();
@@ -1963,6 +2332,10 @@ impl GraphStore {
             }
 
             frontier = next_frontier;
+        }
+
+        if !collected_nodes.is_empty() {
+            self.attach_metrics_to_map(&mut collected_nodes).await?;
         }
 
         Ok((collected_nodes.into_values().collect(), collected_edges))
@@ -2004,7 +2377,7 @@ impl GraphStore {
         .await
     }
 
-    pub async fn load_filtered_graph_with_extensions(
+    pub async fn load_viewer_graph(
         &self,
         repo_name: &str,
         node_kind_groups: &[Vec<NodeKind>],
@@ -2012,14 +2385,19 @@ impl GraphStore {
         excluded_extensions: &std::collections::HashSet<String>,
         max_nodes: usize,
         sort_by: NodeSortBy,
-    ) -> Result<super::types::Subgraph> {
+    ) -> Result<(
+        Vec<GraphNode>,
+        HashMap<String, usize>,
+        Vec<(usize, usize, EdgeKind)>,
+        bool,
+    )> {
         let active_groups: Vec<&[NodeKind]> = node_kind_groups
             .iter()
             .filter(|g| !g.is_empty())
             .map(Vec::as_slice)
             .collect();
         if active_groups.is_empty() || max_nodes == 0 {
-            return Ok(super::types::Subgraph::default());
+            return Ok((Vec::new(), HashMap::new(), Vec::new(), false));
         }
 
         let mut kind_to_group: HashMap<NodeKind, usize> = HashMap::new();
@@ -2032,130 +2410,496 @@ impl GraphStore {
             }
         }
 
-        let mut nqb = QueryBuilder::<Sqlite>::new("SELECT * FROM graph_nodes WHERE repo_name = ");
-        nqb.push_bind(repo_name);
-        nqb.push(" AND kind IN (");
-        {
-            let mut sep = nqb.separated(", ");
-            for kind in &all_kinds {
-                sep.push_bind(kind.as_str());
-            }
-        }
-        nqb.push(")");
-        let node_rows = nqb
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .context("load_filtered_graph nodes")?;
+        let files_only = all_kinds.len() == 1 && all_kinds[0] == NodeKind::File;
+        let use_filtered_metrics = !all_kinds.contains(&NodeKind::Function)
+            && !all_kinds.contains(&NodeKind::Method);
+        let has_metrics = self.has_metrics_table().await;
 
-        let metrics_map = self.get_repo_metrics_map(repo_name).await?;
-        let mut all_nodes = Vec::with_capacity(node_rows.len());
-        let mut valid_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(node_rows.len());
-        for row in node_rows {
-            let mut node = row_to_node(row)?;
-            if !excluded_extensions.is_empty()
-                && excluded_extensions.contains(&file_extension_label(&node.file_path))
+        let nodes_fut = async {
+            let mut nqb = QueryBuilder::<Sqlite>::new(
+                "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line \
+                 FROM graph_nodes WHERE repo_name = ",
+            );
+            nqb.push_bind(repo_name);
+            nqb.push(" AND kind IN (");
             {
-                continue;
+                let mut sep = nqb.separated(", ");
+                for kind in &all_kinds {
+                    sep.push_bind(kind.as_str());
+                }
             }
-            if let Some(m) = metrics_map.get(&node.id) {
-                node.metrics = m.clone();
+            nqb.push(")");
+            nqb.build()
+                .fetch_all(&self.pool)
+                .await
+                .context("load_viewer_graph nodes")
+        };
+
+        let metrics_fut = async {
+            if !has_metrics {
+                return Ok::<Vec<sqlx::sqlite::SqliteRow>, anyhow::Error>(Vec::new());
             }
-            valid_ids.insert(node.id.clone());
-            all_nodes.push(node);
+            if use_filtered_metrics {
+                let mut mqb = QueryBuilder::<Sqlite>::new(
+                    "SELECT m.node_id, m.sloc, m.cyclomatic, m.cognitive, m.max_nesting, m.param_count, \
+                            m.symbol_count, m.total_cyclomatic, m.total_cognitive, m.fan_in, m.fan_out, \
+                            m.impact_count, m.pagerank, m.in_cycle, m.cycle_size, m.hotspot_score \
+                     FROM graph_nodes n \
+                     CROSS JOIN graph_node_metrics m ON m.node_id = n.id \
+                     WHERE n.repo_name = ",
+                );
+                mqb.push_bind(repo_name);
+                mqb.push(" AND n.kind IN (");
+                {
+                    let mut sep = mqb.separated(", ");
+                    for kind in &all_kinds {
+                        sep.push_bind(kind.as_str());
+                    }
+                }
+                mqb.push(")");
+                mqb.build()
+                    .fetch_all(&self.pool)
+                    .await
+                    .context("load_viewer_graph filtered metrics")
+            } else {
+                sqlx::query(
+                    "SELECT node_id, sloc, cyclomatic, cognitive, max_nesting, param_count, \
+                            symbol_count, total_cyclomatic, total_cognitive, fan_in, fan_out, \
+                            impact_count, pagerank, in_cycle, cycle_size, hotspot_score \
+                     FROM graph_node_metrics WHERE repo_name = ?",
+                )
+                .bind(repo_name)
+                .fetch_all(&self.pool)
+                .await
+                .context("load_viewer_graph metrics")
+            }
+        };
+
+        let edges_fut = async {
+            if edge_kinds.is_empty() {
+                return Ok(Vec::new());
+            }
+            if files_only {
+                let mut eqb = QueryBuilder::<Sqlite>::new(
+                    "SELECT e.source, e.target, e.kind \
+                     FROM graph_nodes s \
+                     CROSS JOIN graph_edges e ON e.source = s.id \
+                     WHERE s.repo_name = ",
+                );
+                eqb.push_bind(repo_name);
+                eqb.push(" AND s.kind = 'file' AND e.source != e.target AND e.kind != 'contains'");
+                if !edge_kinds.is_empty() {
+                    eqb.push(" AND e.kind IN (");
+                    let mut sep = eqb.separated(", ");
+                    for kind in edge_kinds {
+                        sep.push_bind(kind.as_str());
+                    }
+                    eqb.push(")");
+                }
+                eqb.build()
+                    .fetch_all(&self.pool)
+                    .await
+                    .context("load_viewer_graph file edges")
+            } else {
+                let mut eqb = QueryBuilder::<Sqlite>::new(
+                    "SELECT source, target, kind \
+                     FROM graph_edges WHERE repo_name = ",
+                );
+                eqb.push_bind(repo_name);
+                eqb.push(" AND source != target");
+                push_edge_kind_filter(&mut eqb, edge_kinds);
+                eqb.build()
+                    .fetch_all(&self.pool)
+                    .await
+                    .context("load_viewer_graph edges")
+            }
+        };
+
+        let semantics_fut = async {
+            let rows = sqlx::query(
+                "SELECT node_id, cluster_id, cluster_label, sem_x, sem_y \
+                 FROM graph_node_semantics WHERE repo_name = ?",
+            )
+            .bind(repo_name)
+            .fetch_all(&self.pool)
+            .await;
+            Ok::<_, anyhow::Error>(rows.unwrap_or_default())
+        };
+
+        let (node_rows, metrics_rows, edge_rows, sem_rows) =
+            tokio::try_join!(nodes_fut, metrics_fut, edges_fut, semantics_fut)?;
+
+        let mut all_nodes = Vec::with_capacity(node_rows.len());
+        for row in node_rows {
+            if !excluded_extensions.is_empty() {
+                let fp: &str = row.try_get(4)?;
+                if excluded_extensions.contains(&file_extension_label(fp)) {
+                    continue;
+                }
+            }
+            all_nodes.push(row_to_viewer_node_positional(row, repo_name)?);
         }
 
         if all_nodes.is_empty() {
-            return Ok(super::types::Subgraph::default());
+            return Ok((Vec::new(), HashMap::new(), Vec::new(), false));
         }
 
-        let candidate_edges = if edge_kinds.is_empty() {
-            Vec::new()
-        } else {
-            self.find_edges_in_repo_between(repo_name, &valid_ids, edge_kinds)
-                .await?
-        };
+        all_nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
-        let mut degrees: HashMap<&str, usize> = HashMap::with_capacity(all_nodes.len());
-        for edge in &candidate_edges {
-            *degrees.entry(edge.source.as_str()).or_insert(0) += 1;
-            *degrees.entry(edge.target.as_str()).or_insert(0) += 1;
+        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(all_nodes.len());
+        for (idx, node) in all_nodes.iter().enumerate() {
+            id_to_idx.insert(node.id.clone(), idx);
         }
 
-        let selected_indices: Vec<usize> = if all_nodes.len() <= max_nodes {
-            (0..all_nodes.len()).collect()
-        } else {
-            let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); active_groups.len()];
-            for (idx, node) in all_nodes.iter().enumerate() {
-                if let Some(&gi) = kind_to_group.get(&node.kind) {
-                    grouped[gi].push(idx);
+        for row in metrics_rows {
+            let id: &str = row.try_get(0)?;
+            if let Some(&idx) = id_to_idx.get(id) {
+                all_nodes[idx].metrics = NodeMetrics {
+                    sloc: row.try_get(1)?,
+                    cyclomatic: row.try_get(2)?,
+                    cognitive: row.try_get(3)?,
+                    max_nesting: row.try_get(4)?,
+                    param_count: row.try_get(5)?,
+                    symbol_count: row.try_get(6)?,
+                    total_cyclomatic: row.try_get(7)?,
+                    total_cognitive: row.try_get(8)?,
+                    fan_in: row.try_get(9)?,
+                    fan_out: row.try_get(10)?,
+                    impact_count: row.try_get(11)?,
+                    pagerank: row.try_get(12)?,
+                    in_cycle: row.try_get::<i64, _>(13)? != 0,
+                    cycle_size: row.try_get(14)?,
+                    hotspot_score: row.try_get(15)?,
+                };
+            }
+        }
+
+        for row in sem_rows {
+            let id: &str = row.try_get(0)?;
+            if let Some(&idx) = id_to_idx.get(id) {
+                let node = &mut all_nodes[idx];
+                node.semantic_cluster = Some(row.try_get(1)?);
+                node.semantic_label = Some(row.try_get(2)?);
+                node.semantic_x = Some(row.try_get::<f64, _>(3)? as f32);
+                node.semantic_y = Some(row.try_get::<f64, _>(4)? as f32);
+            }
+        }
+
+        let mut raw_edges: Vec<u64> = Vec::with_capacity(edge_rows.len());
+        for row in edge_rows {
+            let source: &str = row.try_get(0)?;
+            let target: &str = row.try_get(1)?;
+            let (Some(&si), Some(&ti)) = (id_to_idx.get(source), id_to_idx.get(target)) else {
+                continue;
+            };
+            if si == ti {
+                continue;
+            }
+            let kind_str: &str = row.try_get(2)?;
+            let Ok(kind) = EdgeKind::from_str(kind_str) else {
+                continue;
+            };
+            raw_edges.push(((si as u64) << 36) | ((ti as u64) << 8) | (edge_kind_to_u8(kind) as u64));
+        }
+        raw_edges.sort_unstable();
+        raw_edges.dedup();
+
+        let keep_all = all_nodes.len() <= max_nodes;
+        if keep_all {
+            let edges: Vec<(usize, usize, EdgeKind)> = raw_edges
+                .into_iter()
+                .map(|p| {
+                    let s = (p >> 36) as usize;
+                    let t = ((p >> 8) & 0x0FFF_FFFF) as usize;
+                    let k = (p & 0xFF) as u8;
+                    (s, t, u8_to_edge_kind(k))
+                })
+                .collect();
+            return Ok((all_nodes, id_to_idx, edges, false));
+        }
+
+        let mut degrees = vec![0usize; all_nodes.len()];
+        for &p in &raw_edges {
+            let s = (p >> 36) as usize;
+            let t = ((p >> 8) & 0x0FFF_FFFF) as usize;
+            degrees[s] += 1;
+            degrees[t] += 1;
+        }
+
+        let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); active_groups.len()];
+        for (idx, node) in all_nodes.iter().enumerate() {
+            if let Some(&gi) = kind_to_group.get(&node.kind) {
+                grouped[gi].push(idx);
+            }
+        }
+
+        let mut taken = vec![0usize; grouped.len()];
+        let mut remaining = max_nodes;
+        while remaining > 0 {
+            let open: Vec<usize> = (0..grouped.len())
+                .filter(|&gi| taken[gi] < grouped[gi].len())
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let share = (remaining / open.len()).max(1);
+            let mut progressed = false;
+            for gi in open {
+                if remaining == 0 {
+                    break;
+                }
+                let avail = grouped[gi].len() - taken[gi];
+                let add = avail.min(share).min(remaining);
+                if add > 0 {
+                    taken[gi] += add;
+                    remaining -= add;
+                    progressed = true;
                 }
             }
-            for bucket in &mut grouped {
-                bucket.sort_by(|&a, &b| {
-                    let na = &all_nodes[a];
-                    let nb = &all_nodes[b];
-                    let da = degrees.get(na.id.as_str()).copied().unwrap_or(0);
-                    let db = degrees.get(nb.id.as_str()).copied().unwrap_or(0);
-                    compare_nodes_for_sort(na, nb, da, db, sort_by)
+            if !progressed {
+                break;
+            }
+        }
+
+        for (gi, bucket) in grouped.iter_mut().enumerate() {
+            let count = taken[gi];
+            if count > 0 && count < bucket.len() {
+                bucket.select_nth_unstable_by(count - 1, |&a, &b| {
+                    compare_nodes_for_sort(
+                        &all_nodes[a],
+                        &all_nodes[b],
+                        degrees[a],
+                        degrees[b],
+                        sort_by,
+                    )
                 });
             }
+        }
 
-            let mut taken = vec![0usize; grouped.len()];
-            let mut remaining = max_nodes;
-            while remaining > 0 {
-                let open: Vec<usize> = (0..grouped.len())
-                    .filter(|&gi| taken[gi] < grouped[gi].len())
-                    .collect();
-                if open.is_empty() {
-                    break;
-                }
-                let share = (remaining / open.len()).max(1);
-                let mut progressed = false;
-                for gi in open {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let avail = grouped[gi].len() - taken[gi];
-                    let add = avail.min(share).min(remaining);
-                    if add > 0 {
-                        taken[gi] += add;
-                        remaining -= add;
-                        progressed = true;
-                    }
-                }
-                if !progressed {
-                    break;
-                }
+        let mut remap = vec![usize::MAX; all_nodes.len()];
+        for (gi, count) in taken.into_iter().enumerate() {
+            for &idx in &grouped[gi][..count] {
+                remap[idx] = 1;
             }
+        }
 
-            let mut out = Vec::with_capacity(max_nodes);
-            for (gi, count) in taken.into_iter().enumerate() {
-                out.extend_from_slice(&grouped[gi][..count]);
+        let mut kept_nodes = Vec::with_capacity(max_nodes);
+        let mut kept_index = HashMap::with_capacity(max_nodes);
+        for (idx, node) in all_nodes.into_iter().enumerate() {
+            if remap[idx] != usize::MAX {
+                let new_idx = kept_nodes.len();
+                remap[idx] = new_idx;
+                kept_index.insert(node.id.clone(), new_idx);
+                kept_nodes.push(node);
             }
-            out
+        }
+
+        let mut kept_edges = Vec::new();
+        for p in raw_edges {
+            let s = (p >> 36) as usize;
+            let t = ((p >> 8) & 0x0FFF_FFFF) as usize;
+            let ns = remap[s];
+            let nt = remap[t];
+            if ns != usize::MAX && nt != usize::MAX {
+                kept_edges.push((ns, nt, u8_to_edge_kind((p & 0xFF) as u8)));
+            }
+        }
+
+        Ok((kept_nodes, kept_index, kept_edges, true))
+    }
+
+    pub async fn load_repo_snapshot_raw(
+        &self,
+        repo_name: &str,
+        max_nodes_cap: usize,
+    ) -> Result<Option<RepoSnapshotRaw>> {
+        let total_nodes: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM graph_nodes WHERE repo_name = ?")
+                .bind(repo_name)
+                .fetch_one(&self.pool)
+                .await
+                .context("load_repo_snapshot_raw count")?;
+
+        if total_nodes <= 0 {
+            return Ok(Some((Vec::new(), HashMap::new(), Vec::new())));
+        }
+        if total_nodes as usize > max_nodes_cap {
+            return Ok(None);
+        }
+
+        let has_metrics = self.has_metrics_table().await;
+
+        let nodes_fut = async {
+            sqlx::query(
+                "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line \
+                 FROM graph_nodes WHERE repo_name = ?",
+            )
+            .bind(repo_name)
+            .fetch_all(&self.pool)
+            .await
+            .context("load_repo_snapshot_raw nodes")
         };
 
-        let mut kept_mask = vec![false; all_nodes.len()];
-        for &idx in &selected_indices {
-            kept_mask[idx] = true;
+        let metrics_fut = async {
+            if !has_metrics {
+                return Ok::<Vec<sqlx::sqlite::SqliteRow>, anyhow::Error>(Vec::new());
+            }
+            sqlx::query(
+                "SELECT node_id, sloc, cyclomatic, cognitive, max_nesting, param_count, \
+                        symbol_count, total_cyclomatic, total_cognitive, fan_in, fan_out, \
+                        impact_count, pagerank, in_cycle, cycle_size, hotspot_score \
+                 FROM graph_node_metrics WHERE repo_name = ?",
+            )
+            .bind(repo_name)
+            .fetch_all(&self.pool)
+            .await
+            .context("load_repo_snapshot_raw metrics")
+        };
+
+        let edges_fut = async {
+            sqlx::query(
+                "SELECT source, target, kind \
+                 FROM graph_edges WHERE repo_name = ? AND source != target",
+            )
+            .bind(repo_name)
+            .fetch_all(&self.pool)
+            .await
+            .context("load_repo_snapshot_raw edges")
+        };
+
+        let semantics_fut = async {
+            let rows = sqlx::query(
+                "SELECT node_id, cluster_id, cluster_label, sem_x, sem_y \
+                 FROM graph_node_semantics WHERE repo_name = ?",
+            )
+            .bind(repo_name)
+            .fetch_all(&self.pool)
+            .await;
+            Ok::<_, anyhow::Error>(rows.unwrap_or_default())
+        };
+
+        let (node_rows, metrics_rows, edge_rows, sem_rows) =
+            tokio::try_join!(nodes_fut, metrics_fut, edges_fut, semantics_fut)?;
+
+        let mut all_nodes = Vec::with_capacity(node_rows.len());
+        for row in node_rows {
+            all_nodes.push(row_to_viewer_node_positional(row, repo_name)?);
+        }
+        if all_nodes.is_empty() {
+            return Ok(Some((Vec::new(), HashMap::new(), Vec::new())));
         }
 
-        let mut nodes = HashMap::with_capacity(selected_indices.len());
-        let mut kept_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(selected_indices.len());
-        for (idx, node) in all_nodes.into_iter().enumerate() {
-            if kept_mask[idx] {
-                kept_ids.insert(node.id.clone());
-                nodes.insert(node.id.clone(), node);
+        all_nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+
+        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(all_nodes.len());
+        for (idx, node) in all_nodes.iter().enumerate() {
+            id_to_idx.insert(node.id.clone(), idx);
+        }
+
+        for row in metrics_rows {
+            let id: &str = row.try_get(0)?;
+            if let Some(&idx) = id_to_idx.get(id) {
+                all_nodes[idx].metrics = NodeMetrics {
+                    sloc: row.try_get(1)?,
+                    cyclomatic: row.try_get(2)?,
+                    cognitive: row.try_get(3)?,
+                    max_nesting: row.try_get(4)?,
+                    param_count: row.try_get(5)?,
+                    symbol_count: row.try_get(6)?,
+                    total_cyclomatic: row.try_get(7)?,
+                    total_cognitive: row.try_get(8)?,
+                    fan_in: row.try_get(9)?,
+                    fan_out: row.try_get(10)?,
+                    impact_count: row.try_get(11)?,
+                    pagerank: row.try_get(12)?,
+                    in_cycle: row.try_get::<i64, _>(13)? != 0,
+                    cycle_size: row.try_get(14)?,
+                    hotspot_score: row.try_get(15)?,
+                };
             }
         }
 
-        let edges: Vec<GraphEdge> = candidate_edges
+        for row in sem_rows {
+            let id: &str = row.try_get(0)?;
+            if let Some(&idx) = id_to_idx.get(id) {
+                let node = &mut all_nodes[idx];
+                node.semantic_cluster = Some(row.try_get(1)?);
+                node.semantic_label = Some(row.try_get(2)?);
+                node.semantic_x = Some(row.try_get::<f64, _>(3)? as f32);
+                node.semantic_y = Some(row.try_get::<f64, _>(4)? as f32);
+            }
+        }
+
+        let mut raw_edges: Vec<u64> = Vec::with_capacity(edge_rows.len());
+        for row in edge_rows {
+            let source: &str = row.try_get(0)?;
+            let target: &str = row.try_get(1)?;
+            let (Some(&si), Some(&ti)) = (id_to_idx.get(source), id_to_idx.get(target)) else {
+                continue;
+            };
+            if si == ti {
+                continue;
+            }
+            let kind_str: &str = row.try_get(2)?;
+            let Ok(kind) = EdgeKind::from_str(kind_str) else {
+                continue;
+            };
+            raw_edges.push(((si as u64) << 36) | ((ti as u64) << 8) | (edge_kind_to_u8(kind) as u64));
+        }
+        raw_edges.sort_unstable();
+        raw_edges.dedup();
+
+        let edges: Vec<(u32, u32, EdgeKind)> = raw_edges
             .into_iter()
-            .filter(|e| kept_ids.contains(&e.source) && kept_ids.contains(&e.target))
+            .map(|p| {
+                let s = (p >> 36) as u32;
+                let t = ((p >> 8) & 0x0FFF_FFFF) as u32;
+                let k = (p & 0xFF) as u8;
+                (s, t, u8_to_edge_kind(k))
+            })
             .collect();
+
+        Ok(Some((all_nodes, id_to_idx, edges)))
+    }
+
+    pub async fn load_filtered_graph_with_extensions(
+        &self,
+        repo_name: &str,
+        node_kind_groups: &[Vec<NodeKind>],
+        edge_kinds: &[EdgeKind],
+        excluded_extensions: &std::collections::HashSet<String>,
+        max_nodes: usize,
+        sort_by: NodeSortBy,
+    ) -> Result<super::types::Subgraph> {
+        let (kept_nodes, _idx, kept_edges, _) = self
+            .load_viewer_graph(
+                repo_name,
+                node_kind_groups,
+                edge_kinds,
+                excluded_extensions,
+                max_nodes,
+                sort_by,
+            )
+            .await?;
+
+        let mut edges = Vec::with_capacity(kept_edges.len());
+        for (si, ti, kind) in kept_edges {
+            edges.push(GraphEdge {
+                repo_name: repo_name.to_string(),
+                source: kept_nodes[si].id.clone(),
+                target: kept_nodes[ti].id.clone(),
+                kind,
+                metadata: None,
+                line: None,
+                column: None,
+                provenance: None,
+            });
+        }
+
+        let mut nodes = HashMap::with_capacity(kept_nodes.len());
+        for node in kept_nodes {
+            nodes.insert(node.id.clone(), node);
+        }
 
         Ok(super::types::Subgraph {
             nodes,
@@ -2398,7 +3142,7 @@ impl GraphStore {
     }
 }
 
-fn compare_nodes_for_sort(
+pub(crate) fn compare_nodes_for_sort(
     a: &GraphNode,
     b: &GraphNode,
     deg_a: usize,
@@ -2456,6 +3200,7 @@ fn compare_nodes_for_sort(
         .then_with(|| deg_b.cmp(&deg_a))
         .then_with(|| a.name.cmp(&b.name))
         .then_with(|| a.file_path.cmp(&b.file_path))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 pub(crate) fn resurrected_ref_from_snapshot(
@@ -2918,10 +3663,10 @@ async fn get_cross_file_incoming_edges_tx(
         "SELECT e.repo_name, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance, \
                 tgt.name AS target_name, tgt.qualified_name AS target_qualified_name, tgt.kind AS target_kind, \
                 src.file_path AS source_file_path, src.language AS source_language \
-         FROM graph_edges e \
-         JOIN graph_nodes tgt ON tgt.id = e.target \
-         JOIN graph_nodes src ON src.id = e.source \
-         WHERE e.repo_name = ? \
+         FROM graph_nodes tgt \
+         CROSS JOIN graph_edges e ON e.target = tgt.id \
+         CROSS JOIN graph_nodes src ON src.id = e.source \
+         WHERE tgt.repo_name = ? \
            AND tgt.file_path = ? \
            AND e.kind != 'contains' \
            AND (e.provenance IS NULL OR e.provenance != 'scip') \
@@ -2955,19 +3700,129 @@ async fn get_cross_file_incoming_edges_tx(
     Ok(out)
 }
 
+fn edge_kind_to_u8(kind: EdgeKind) -> u8 {
+    match kind {
+        EdgeKind::Contains => 0,
+        EdgeKind::Calls => 1,
+        EdgeKind::Imports => 2,
+        EdgeKind::Exports => 3,
+        EdgeKind::Extends => 4,
+        EdgeKind::Implements => 5,
+        EdgeKind::References => 6,
+        EdgeKind::TypeOf => 7,
+        EdgeKind::Returns => 8,
+        EdgeKind::Instantiates => 9,
+        EdgeKind::Overrides => 10,
+        EdgeKind::Decorates => 11,
+    }
+}
+
+fn u8_to_edge_kind(code: u8) -> EdgeKind {
+    match code {
+        0 => EdgeKind::Contains,
+        1 => EdgeKind::Calls,
+        2 => EdgeKind::Imports,
+        3 => EdgeKind::Exports,
+        4 => EdgeKind::Extends,
+        5 => EdgeKind::Implements,
+        6 => EdgeKind::References,
+        7 => EdgeKind::TypeOf,
+        8 => EdgeKind::Returns,
+        9 => EdgeKind::Instantiates,
+        10 => EdgeKind::Overrides,
+        _ => EdgeKind::Decorates,
+    }
+}
+
+fn parse_json_str_vec(raw: Option<&str>) -> Vec<String> {
+    match raw {
+        None | Some("") | Some("[]") => Vec::new(),
+        Some(s) => serde_json::from_str::<Vec<String>>(s).unwrap_or_default(),
+    }
+}
+
+fn row_to_viewer_node_positional(
+    row: sqlx::sqlite::SqliteRow,
+    repo_name: &str,
+) -> Result<GraphNode> {
+    let kind_str: &str = row.try_get(1)?;
+    let kind = NodeKind::from_str(kind_str).map_err(anyhow::Error::msg)?;
+
+    Ok(GraphNode {
+        id: row.try_get(0)?,
+        repo_name: repo_name.to_string(),
+        kind,
+        name: row.try_get(2)?,
+        qualified_name: row.try_get(3)?,
+        file_path: row.try_get(4)?,
+        language: row.try_get(5)?,
+        start_line: row.try_get(6)?,
+        end_line: row.try_get(7)?,
+        start_column: 0,
+        end_column: 0,
+        docstring: None,
+        signature: None,
+        visibility: None,
+        is_exported: false,
+        is_default_export: false,
+        is_async: false,
+        is_static: false,
+        is_abstract: false,
+        decorators: Vec::new(),
+        type_parameters: Vec::new(),
+        return_type: None,
+        updated_at: 0,
+        metrics: NodeMetrics::default(),
+        semantic_cluster: None,
+        semantic_label: None,
+        semantic_x: None,
+        semantic_y: None,
+    })
+}
+
+fn row_to_node_positional(row: sqlx::sqlite::SqliteRow) -> Result<GraphNode> {
+    let kind_str: &str = row.try_get(2)?;
+    let kind = NodeKind::from_str(kind_str).map_err(anyhow::Error::msg)?;
+    let decorators = parse_json_str_vec(row.try_get(19)?);
+    let type_parameters = parse_json_str_vec(row.try_get(20)?);
+
+    Ok(GraphNode {
+        id: row.try_get(0)?,
+        repo_name: row.try_get(1)?,
+        kind,
+        name: row.try_get(3)?,
+        qualified_name: row.try_get(4)?,
+        file_path: row.try_get(5)?,
+        language: row.try_get(6)?,
+        start_line: row.try_get(7)?,
+        end_line: row.try_get(8)?,
+        start_column: row.try_get(9)?,
+        end_column: row.try_get(10)?,
+        docstring: row.try_get(11)?,
+        signature: row.try_get(12)?,
+        visibility: row.try_get(13)?,
+        is_exported: row.try_get::<i64, _>(14)? != 0,
+        is_default_export: row.try_get::<i64, _>(15).unwrap_or(0) != 0,
+        is_async: row.try_get::<i64, _>(16)? != 0,
+        is_static: row.try_get::<i64, _>(17)? != 0,
+        is_abstract: row.try_get::<i64, _>(18)? != 0,
+        decorators,
+        type_parameters,
+        return_type: row.try_get(21)?,
+        updated_at: row.try_get(22)?,
+        metrics: NodeMetrics::default(),
+        semantic_cluster: None,
+        semantic_label: None,
+        semantic_x: None,
+        semantic_y: None,
+    })
+}
+
 fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Result<GraphNode> {
-    let kind_str: String = row.try_get("kind")?;
-    let kind = NodeKind::from_str(&kind_str).map_err(anyhow::Error::msg)?;
-    let decorators_raw: Option<String> = row.try_get("decorators")?;
-    let type_params_raw: Option<String> = row.try_get("type_parameters")?;
-    let decorators = decorators_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .unwrap_or_default();
-    let type_parameters = type_params_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-        .unwrap_or_default();
+    let kind_str: &str = row.try_get("kind")?;
+    let kind = NodeKind::from_str(kind_str).map_err(anyhow::Error::msg)?;
+    let decorators = parse_json_str_vec(row.try_get("decorators")?);
+    let type_parameters = parse_json_str_vec(row.try_get("type_parameters")?);
 
     Ok(GraphNode {
         id: row.try_get("id")?,
@@ -3067,9 +3922,10 @@ fn row_to_edge(row: sqlx::sqlite::SqliteRow) -> Result<GraphEdge> {
     let kind_str: String = row.try_get("kind")?;
     let kind = EdgeKind::from_str(&kind_str).map_err(anyhow::Error::msg)?;
     let metadata_raw: Option<String> = row.try_get("metadata")?;
-    let metadata = metadata_raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
+    let metadata = match metadata_raw.as_deref() {
+        None | Some("") | Some("{}") => None,
+        Some(s) => serde_json::from_str(s).ok(),
+    };
     let prov_raw: Option<String> = row.try_get("provenance")?;
     let provenance = prov_raw
         .as_deref()

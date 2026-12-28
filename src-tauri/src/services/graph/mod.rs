@@ -20,7 +20,7 @@ pub use extract::extract_file;
 pub use ids::{file_node_id, node_id};
 pub use metrics::compute_repo_metrics;
 pub use resolve::ResolutionSummary;
-pub use store::{file_extension_label, GraphStore};
+pub use store::{file_extension_label, GraphStore, NodeRichMetadata};
 pub use traverse::GraphTraverser;
 pub use types::{
     reference_name_tail, CrossFileIncomingEdge, EdgeKind, EdgeProvenance, FileExtraction,

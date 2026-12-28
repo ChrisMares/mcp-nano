@@ -52,7 +52,7 @@ fn run_viewer(args: ViewerLaunchArgs) -> i32 {
     );
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(2)
+        .worker_threads(4)
         .build()
     {
         Ok(rt) => Arc::new(rt),
@@ -770,6 +770,102 @@ mod tests {
     }
 
     #[test]
+    fn client_side_checkbox_toggle_and_background_snapshot_work_without_reload() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let svc = rt.block_on(build_sample_graph());
+        let bridge =
+            DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn bridge");
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let app = GraphViewerApp::new(
+            bridge,
+            Some(cmd_rx),
+            Some("demo-repo".into()),
+            None,
+            false,
+        );
+
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1200.0, 800.0))
+            .build_ui_state(|ui, app: &mut GraphViewerApp| app.render_ui(ui), app);
+
+        wait_for_idle(&mut harness);
+
+        // Wait briefly for the background RepoSnapshot warmup to complete.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            harness.step();
+            if harness.state().has_warm_snapshot() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            harness.state().has_warm_snapshot(),
+            "background snapshot should warm after initial graph load"
+        );
+
+        // Load all categories (non-truncated).
+        cmd_tx
+            .send(super::ipc::ViewerCommand::ShowAll {
+                hide_unconnected: Some(false),
+            })
+            .unwrap();
+        harness.step();
+        wait_for_idle(&mut harness);
+        let all_node_count = harness.state().node_count();
+        assert!(all_node_count >= 7, "expected full sample graph loaded, got {all_node_count}");
+
+        // Unchecking Functions via SetFilters must apply client-side (no loading reload, same base node buffer).
+        cmd_tx
+            .send(super::ipc::ViewerCommand::SetFilters {
+                show_files: None,
+                show_classes: None,
+                show_functions: Some(false),
+                show_components: None,
+                show_calls: None,
+                show_imports: None,
+                show_extends: None,
+                node_limit: None,
+                hide_unconnected: None,
+            })
+            .unwrap();
+        harness.step();
+        assert!(
+            !harness.state().loading,
+            "unchecking a loaded non-truncated category should filter client-side without DB reload"
+        );
+        assert_eq!(harness.state().node_count(), all_node_count);
+        assert!(harness.state().visible_node_count() < all_node_count);
+
+        // Re-checking Functions must also apply client-side immediately.
+        cmd_tx
+            .send(super::ipc::ViewerCommand::SetFilters {
+                show_files: None,
+                show_classes: None,
+                show_functions: Some(true),
+                show_components: None,
+                show_calls: None,
+                show_imports: None,
+                show_extends: None,
+                node_limit: None,
+                hide_unconnected: None,
+            })
+            .unwrap();
+        harness.step();
+        assert!(
+            !harness.state().loading,
+            "re-checking a previously loaded category should filter client-side without reload"
+        );
+        assert_eq!(harness.state().visible_node_count(), all_node_count);
+    }
+
+    #[test]
     #[ignore = "verifies exact live counts against local ~/.local/share/com.mcpquick.mcp-nano/app.db"]
     fn verify_live_llama_cpp_slider_and_combinations() {
         let home = std::env::var("HOME").unwrap();
@@ -1089,13 +1185,17 @@ mod tests {
         let expected_edges = (counts.calls + counts.imports + counts.extends) as usize;
         assert_eq!(harness.state().visible_edge_count(), expected_edges);
 
-        // Expand slider starts in the middle (0.0), physically pushes nodes apart via force layout
-        // when slid right (without changing camera.zoom), pulls them closer when slid left,
-        // and resets to center when clicking "Expand".
         assert!((harness.state().expand_slider - 0.0).abs() < 1e-6);
-        for _ in 0..80 {
+        for _ in 0..90 {
             harness.step();
+            if !harness.state().layout.running {
+                break;
+            }
         }
+        assert!(
+            !harness.state().layout.running,
+            "initial overdamped layout should settle quickly"
+        );
         let zoom_before = harness.state().camera.zoom;
         let mean_dist = |positions: &[eframe::egui::Vec2]| -> f32 {
             let n = positions.len().min(20);
@@ -1109,34 +1209,46 @@ mod tests {
             }
             sum / (cnt.max(1) as f32)
         };
-        let base_dist = mean_dist(&harness.state().layout.positions);
+        let base_positions = harness.state().layout.positions.clone();
+        let base_dist = mean_dist(&base_positions);
         assert!(base_dist > 1.0);
 
         harness.state_mut().set_expand_slider(0.8);
-        for _ in 0..60 {
-            harness.step();
-        }
-        let expanded_dist = mean_dist(&harness.state().layout.positions);
+        assert!(!harness.state().layout.running);
+        let expanded_positions = harness.state().layout.positions.clone();
+        let expanded_dist = mean_dist(&expanded_positions);
         assert!(
             expanded_dist > base_dist * 1.4,
-            "sliding Expand right should physically push nodes apart: base={base_dist}, expanded={expanded_dist}"
+            "sliding Expand right should instantaneously push nodes apart: base={base_dist}, expanded={expanded_dist}"
         );
         assert!((harness.state().camera.zoom - zoom_before).abs() < 1e-5);
-
-        harness.state_mut().set_expand_slider(-0.8);
-        for _ in 0..80 {
+        for _ in 0..10 {
             harness.step();
         }
+        assert_eq!(harness.state().layout.positions, expanded_positions);
+
+        harness.state_mut().set_expand_slider(-0.8);
+        assert!(!harness.state().layout.running);
         let contracted_dist = mean_dist(&harness.state().layout.positions);
         assert!(
             contracted_dist < base_dist * 0.85,
-            "sliding Expand left should physically pull nodes closer: base={base_dist}, contracted={contracted_dist}"
+            "sliding Expand left should instantaneously pull nodes closer: base={base_dist}, contracted={contracted_dist}"
         );
         assert!((harness.state().camera.zoom - zoom_before).abs() < 1e-5);
 
         harness.get_by_label("Expand").click();
         harness.step();
         assert!((harness.state().expand_slider - 0.0).abs() < 1e-6);
+        assert!(!harness.state().layout.running);
+        for (after, before) in harness
+            .state()
+            .layout
+            .positions
+            .iter()
+            .zip(base_positions.iter())
+        {
+            assert!((*after - *before).length() < 1e-2);
+        }
 
         // Middle-mouse drag pans the canvas cleanly even when starting directly on a node.
         let cam_before = harness.state().camera.center;

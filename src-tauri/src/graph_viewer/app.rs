@@ -10,17 +10,15 @@ use eframe::egui::{
 
 use super::data::{
     file_extension_label, fuzzy_match_node, DataBridge, DataRequest, DataResponse, DrillMode,
-    NodeDetails, RepoCategoryCounts, DEFAULT_NODE_LIMIT,
+    NodeDetails, PreparedGraph, RepoCategoryCounts, DEFAULT_NODE_LIMIT,
 };
 use super::flow_layout::{
     build_flow_layout, hit_test_flow_node, FlowEdgeClass, FlowLayout, FLOW_MAX_NODES,
 };
 use super::ipc::ViewerCommand;
-use super::layout::{hit_test_node, Camera, LayoutState};
+use super::layout::{Camera, LayoutState, SpatialGrid};
 use super::renderer::{make_paint_callback, GraphGpuPayload};
-use crate::services::graph::{
-    EdgeKind, GraphEdge, GraphNode, NodeKind, RepoGraphStats, Subgraph,
-};
+use crate::services::graph::{EdgeKind, GraphEdge, GraphNode, NodeKind, RepoGraphStats};
 
 
 mod state;
@@ -87,6 +85,8 @@ pub struct GraphViewerApp {
     degrees: Vec<usize>,
     radii: Vec<f32>,
     neighbors: Vec<Vec<usize>>,
+    incident_edges: Vec<Vec<usize>>,
+    cycle_nodes: Vec<usize>,
     nodes_by_degree: Vec<usize>,
     base_degrees: Vec<usize>,
     base_hottest_order: Vec<usize>,
@@ -96,6 +96,7 @@ pub struct GraphViewerApp {
     pub expanded_hot_node: Option<usize>,
 
     pub layout: LayoutState,
+    spatial_grid: SpatialGrid,
     pub camera: Camera,
     pub expand_slider: f32,
     needs_fit: bool,
@@ -104,6 +105,19 @@ pub struct GraphViewerApp {
     is_interacting: bool,
 
     geometry_rev: u64,
+    graph_rev: u64,
+    risk_rev: u64,
+    vis_cache: Arc<VisibilityCache>,
+    hot_list_cache: Arc<HotListCache>,
+    label_galleys: HashMap<(usize, u8), Arc<egui::Galley>>,
+    view_is_truncated: bool,
+    loaded_node_mask: [bool; 4],
+    loaded_edge_mask: [bool; 3],
+    pending_request_masks: Option<(u64, [bool; 4], [bool; 3])>,
+    warmed_snapshot_repo: Option<String>,
+    snapshot_ready_repo: Option<String>,
+    initial_load_dispatched: bool,
+    last_selection_connections_instant: bool,
     gpu_version: u64,
     gpu_last_sig: Option<GpuBuildSig>,
     gpu_payload: Option<Arc<GraphGpuPayload>>,
@@ -121,6 +135,18 @@ pub struct GraphViewerApp {
     pub active_path_nodes: HashSet<String>,
     pub active_path_edges: HashSet<(usize, usize)>,
     pub active_path_summary: Option<String>,
+
+    load_started_at: Option<Instant>,
+    last_load_ms: f64,
+    gpu_rebuild_count: u64,
+    frame_count: u64,
+    recent_frame_ms: Vec<f64>,
+    screenshot_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    simulated_hover_pos: Option<Pos2>,
+    last_hit_test_us: f64,
+    hover_bench: Option<HoverBenchState>,
+    zoom_bench: Option<ZoomBenchState>,
+    stress_click: Option<StressClickState>,
 }
 
 impl GraphViewerApp {
@@ -132,20 +158,61 @@ impl GraphViewerApp {
         use_gpu_renderer: bool,
     ) -> Self {
         bridge.request(DataRequest::LoadRepos);
+        let filters = FilterState::default();
+        let mut selected_repo = None;
+        let mut pending_initial_repo = initial_repo;
+        let mut request_seq = 0u64;
+        let mut counts_seq = 0u64;
+        let mut initial_load_dispatched = false;
+        let mut pending_request_masks = None;
+        let mut current_view = None;
+
+        if initial_node.is_none() {
+            if let Some(repo) = pending_initial_repo.clone() {
+                selected_repo = Some(repo.clone());
+                counts_seq = 1;
+                request_seq = 1;
+                initial_load_dispatched = true;
+                pending_request_masks = Some((request_seq, filters.node_mask(), filters.edge_mask()));
+                current_view = Some(ViewRequest::Filtered {
+                    repo: repo.clone(),
+                    filters: filters.clone(),
+                    excluded_extensions: HashSet::new(),
+                    query: String::new(),
+                });
+                bridge.request(DataRequest::LoadRepoCounts {
+                    repo: repo.clone(),
+                    excluded_extensions: HashSet::new(),
+                    seq: counts_seq,
+                });
+                bridge.request(DataRequest::LoadFiltered {
+                    repo,
+                    node_kind_groups: filters.selected_node_kind_groups(),
+                    edge_kinds: filters.selected_edge_kinds(),
+                    excluded_extensions: HashSet::new(),
+                    query: String::new(),
+                    max_nodes: filters.node_limit,
+                    sort_by: FocusPreset::All.sort_by(),
+                    seq: request_seq,
+                });
+                pending_initial_repo = None;
+            }
+        }
+
         Self {
             bridge,
             cmd_rx,
             use_gpu_renderer,
             theme_applied: false,
             repos: Vec::new(),
-            selected_repo: None,
+            selected_repo,
             category_counts: None,
-            current_view: None,
+            current_view,
             history: Vec::new(),
-            pending_initial_repo: initial_repo,
+            pending_initial_repo,
             pending_initial_node: initial_node,
-            request_seq: 0,
-            counts_seq: 0,
+            request_seq,
+            counts_seq,
             pending_reload_after_counts: false,
             selection_seq: 0,
             view_title: "Code Graph".into(),
@@ -158,7 +225,7 @@ impl GraphViewerApp {
             flow_camera: Camera::default(),
             flow_needs_fit: true,
             filters_open: true,
-            filters: FilterState::default(),
+            filters,
             excluded_extensions: HashSet::new(),
             file_types_open: false,
             color_mode: ColorMode::Kind,
@@ -181,6 +248,8 @@ impl GraphViewerApp {
             degrees: Vec::new(),
             radii: Vec::new(),
             neighbors: Vec::new(),
+            incident_edges: Vec::new(),
+            cycle_nodes: Vec::new(),
             nodes_by_degree: Vec::new(),
             base_degrees: Vec::new(),
             base_hottest_order: Vec::new(),
@@ -189,6 +258,7 @@ impl GraphViewerApp {
             uncovered_count: 0,
             expanded_hot_node: None,
             layout: LayoutState::default(),
+            spatial_grid: SpatialGrid::default(),
             camera: Camera::default(),
             expand_slider: 0.0,
             needs_fit: false,
@@ -196,6 +266,19 @@ impl GraphViewerApp {
             last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
             is_interacting: false,
             geometry_rev: 1,
+            graph_rev: 1,
+            risk_rev: 1,
+            vis_cache: Arc::new(VisibilityCache::default()),
+            hot_list_cache: Arc::new(HotListCache::default()),
+            label_galleys: HashMap::new(),
+            view_is_truncated: true,
+            loaded_node_mask: [false; 4],
+            loaded_edge_mask: [false; 3],
+            pending_request_masks,
+            warmed_snapshot_repo: None,
+            snapshot_ready_repo: None,
+            initial_load_dispatched,
+            last_selection_connections_instant: false,
             gpu_version: 0,
             gpu_last_sig: None,
             gpu_payload: None,
@@ -211,6 +294,17 @@ impl GraphViewerApp {
             active_path_nodes: HashSet::new(),
             active_path_edges: HashSet::new(),
             active_path_summary: None,
+            load_started_at: Some(Instant::now()),
+            last_load_ms: 0.0,
+            gpu_rebuild_count: 0,
+            frame_count: 0,
+            recent_frame_ms: Vec::with_capacity(256),
+            screenshot_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            simulated_hover_pos: None,
+            last_hit_test_us: 0.0,
+            hover_bench: None,
+            zoom_bench: None,
+            stress_click: None,
         }
     }
 
@@ -220,6 +314,10 @@ impl GraphViewerApp {
 
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+
+    pub fn has_warm_snapshot(&self) -> bool {
+        self.snapshot_ready_repo.is_some() && self.snapshot_ready_repo == self.selected_repo
     }
 
     pub fn max_available_nodes(&self) -> usize {
@@ -239,7 +337,10 @@ impl GraphViewerApp {
             }
             sum.max(0) as usize
         } else {
-            self.nodes.len().max(DEFAULT_NODE_LIMIT)
+            self.nodes
+                .len()
+                .max(DEFAULT_NODE_LIMIT)
+                .max(self.filters.node_limit)
         }
     }
 
@@ -331,7 +432,8 @@ impl GraphViewerApp {
     fn apply_expand_change(&mut self) {
         self.auto_fit_layout = false;
         self.needs_fit = false;
-        self.layout.reheat_gentle();
+        let (origin, ratio) = self.layout.apply_expand_scale(self.expand_slider);
+        self.camera.center = origin + (self.camera.center - origin) * ratio;
         self.bump_geometry();
     }
 
@@ -377,6 +479,7 @@ impl GraphViewerApp {
 
     fn clear_risk_map_selection(&mut self) {
         if self.risk_map_selection.take().is_some() {
+            self.risk_rev = self.risk_rev.wrapping_add(1);
             self.needs_fit = true;
             self.bump_geometry();
         }
@@ -509,7 +612,6 @@ impl GraphViewerApp {
         self.node_details = None;
         self.details_loading_for = None;
         self.picking_path_from = None;
-        self.bump_geometry();
     }
 
     #[cfg(test)]
@@ -528,9 +630,21 @@ impl GraphViewerApp {
         let vis_nodes = node_vis.iter().filter(|&&v| v).count();
         let min_node_px = min_node_radius_px(vis_nodes);
         let spotlight = self.hovered_node.or(self.selected_node);
-        let candidates = self.select_label_candidates(rect, &node_vis, spotlight, None, min_node_px);
         let budget =
             label_budget_for_zoom(self.camera.zoom * self.expand_spacing_factor().max(1.0));
+        let max_general = if spotlight.is_some() || !self.active_path_nodes.is_empty() {
+            0
+        } else {
+            budget.saturating_mul(6).max(160)
+        };
+        let candidates = self.select_label_candidates(
+            rect,
+            &node_vis,
+            spotlight,
+            None,
+            min_node_px,
+            max_general,
+        );
 
         let mut placed: Vec<Rect> = Vec::new();
         let mut out: Vec<(String, Rect)> = Vec::new();
@@ -584,6 +698,10 @@ impl GraphViewerApp {
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
     }
 
+    fn bump_graph_rev(&mut self) {
+        self.graph_rev = self.graph_rev.wrapping_add(1);
+    }
+
     fn rebuild_nodes_by_degree(&mut self) {
         let mut order: Vec<usize> = (0..self.nodes.len()).collect();
         order.sort_by(|&a, &b| {
@@ -615,6 +733,118 @@ impl GraphViewerApp {
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
+                    ViewerCommand::SetNodeLimit { limit } => {
+                        self.set_node_limit(limit);
+                    }
+                    ViewerCommand::ShowAll { hide_unconnected } => {
+                        self.filters.show_files = true;
+                        self.filters.show_classes = true;
+                        self.filters.show_functions = true;
+                        self.filters.show_components = true;
+                        self.filters.show_calls = true;
+                        self.filters.show_imports = true;
+                        self.filters.show_extends = true;
+                        if let Some(h) = hide_unconnected {
+                            self.filters.hide_unconnected = h;
+                        }
+                        let max_avail = self.max_available_nodes().max(100_000);
+                        self.desired_node_limit = max_avail;
+                        self.filters.node_limit = max_avail;
+                        if self.can_apply_filters_client_side() {
+                            self.apply_filters_client_side();
+                        } else {
+                            self.request_filtered_graph(false);
+                        }
+                    }
+                    ViewerCommand::SetFilters {
+                        show_files,
+                        show_classes,
+                        show_functions,
+                        show_components,
+                        show_calls,
+                        show_imports,
+                        show_extends,
+                        node_limit,
+                        hide_unconnected,
+                    } => {
+                        let prev_max_avail = self.max_available_nodes();
+                        if let Some(v) = show_files {
+                            self.filters.show_files = v;
+                        }
+                        if let Some(v) = show_classes {
+                            self.filters.show_classes = v;
+                        }
+                        if let Some(v) = show_functions {
+                            self.filters.show_functions = v;
+                        }
+                        if let Some(v) = show_components {
+                            self.filters.show_components = v;
+                        }
+                        if let Some(v) = show_calls {
+                            self.filters.show_calls = v;
+                        }
+                        if let Some(v) = show_imports {
+                            self.filters.show_imports = v;
+                        }
+                        if let Some(v) = show_extends {
+                            self.filters.show_extends = v;
+                        }
+                        if let Some(v) = hide_unconnected {
+                            self.filters.hide_unconnected = v;
+                        }
+                        if let Some(lim) = node_limit {
+                            self.desired_node_limit = lim;
+                            self.filters.node_limit = lim.min(self.max_available_nodes());
+                        } else {
+                            let new_max = self.max_available_nodes();
+                            if new_max != prev_max_avail {
+                                self.filters.node_limit = self.desired_node_limit.min(new_max);
+                            } else if self.filters.node_limit > new_max {
+                                self.filters.node_limit = new_max;
+                            }
+                        }
+                        if self.can_apply_filters_client_side() {
+                            self.apply_filters_client_side();
+                        } else {
+                            self.request_filtered_graph(false);
+                        }
+                    }
+                    ViewerCommand::SelectNode { node_id } => {
+                        if let Some(&idx) = self.node_index.get(&node_id) {
+                            self.select_node_index(idx);
+                        }
+                    }
+                    ViewerCommand::Screenshot { path } => {
+                        self.trigger_screenshot(ctx, path);
+                    }
+                    ViewerCommand::Status => {
+                        self.emit_status_event();
+                    }
+                    ViewerCommand::HoverBench { samples } => {
+                        self.hover_bench = Some(HoverBenchState::new(samples.max(1), self.gpu_rebuild_count));
+                        ctx.request_repaint();
+                    }
+                    ViewerCommand::ZoomBench { steps } => {
+                        self.zoom_bench = Some(ZoomBenchState::new(steps.max(2), self.gpu_rebuild_count));
+                        ctx.request_repaint();
+                    }
+                    ViewerCommand::ClickAllFiles {
+                        max_files,
+                        wait_details,
+                        wait_connections,
+                        screenshot_dir,
+                        screenshot_every,
+                    } => {
+                        self.stress_click = Some(StressClickState::new(
+                            max_files,
+                            wait_details.unwrap_or(true),
+                            wait_connections.unwrap_or(true),
+                            screenshot_dir,
+                            screenshot_every,
+                            self.gpu_rebuild_count,
+                        ));
+                        ctx.request_repaint();
+                    }
                     ViewerCommand::Quit => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -632,6 +862,14 @@ impl GraphViewerApp {
             DataResponse::Repos(repos) => {
                 self.repos = repos;
                 self.status_error = None;
+                if self.initial_load_dispatched {
+                    self.initial_load_dispatched = false;
+                    if let Some(ref cur) = self.selected_repo {
+                        if self.repos.iter().any(|item| &item.repo_name == cur) {
+                            return;
+                        }
+                    }
+                }
                 let chosen_repo = self
                     .pending_initial_repo
                     .take()
@@ -673,7 +911,7 @@ impl GraphViewerApp {
             DataResponse::GraphLoaded {
                 repo,
                 title,
-                subgraph,
+                prepared,
                 focus_node,
                 is_overview,
                 seq,
@@ -682,18 +920,36 @@ impl GraphViewerApp {
                     return;
                 }
                 self.loading = false;
+                if let Some(started) = self.load_started_at.take() {
+                    self.last_load_ms = started.elapsed().as_secs_f64() * 1000.0;
+                }
                 self.status_error = None;
+                let loaded_repo = repo.clone();
                 if self.selected_repo.as_deref() != Some(repo.as_str()) {
                     self.selected_repo = Some(repo.clone());
                     self.request_repo_counts(repo, false);
+                }
+                if is_overview {
+                    if let Some((pseq, nm, em)) = self.pending_request_masks {
+                        if pseq == seq {
+                            self.loaded_node_mask = nm;
+                            self.loaded_edge_mask = em;
+                            self.pending_request_masks = None;
+                        }
+                    }
+                } else {
+                    self.loaded_node_mask = [false; 4];
+                    self.loaded_edge_mask = [false; 3];
                 }
                 self.view_title = title;
                 self.clear_path();
                 self.picking_path_from = None;
                 if !is_overview {
-                    self.filters.enable_for_subgraph(&subgraph);
+                    self.filters
+                        .enable_for_prepared(&prepared.nodes, &prepared.edges);
                 }
-                self.load_subgraph(subgraph, focus_node.as_deref());
+                self.load_prepared_graph(*prepared);
+                self.maybe_warm_snapshot(&loaded_repo);
                 if is_overview {
                     self.selected_node = None;
                     self.node_details = None;
@@ -701,6 +957,15 @@ impl GraphViewerApp {
                     if let Some(&idx) = self.node_index.get(&fid) {
                         self.select_node_index(idx);
                     }
+                }
+                if self.cmd_rx.is_some() {
+                    emit_json_event(serde_json::json!({
+                        "event": "graph_loaded",
+                        "repo": self.selected_repo,
+                        "nodes": self.nodes.len(),
+                        "edges": self.edges.len(),
+                        "load_ms": round2(self.last_load_ms),
+                    }));
                 }
             }
             DataResponse::PathFound {
@@ -752,8 +1017,35 @@ impl GraphViewerApp {
             }
             DataResponse::NodeDetails(details) => {
                 if self.selected_node_id() == Some(details.node_id.as_str()) {
+                    if let (Some(idx), Some(ref meta)) = (self.selected_node, &details.rich_meta) {
+                        if let Some(node) = self.nodes.get_mut(idx) {
+                            meta.apply_to(node);
+                        }
+                    }
                     self.details_loading_for = None;
                     self.node_details = Some(details);
+                    if let Some(st) = self.stress_click.as_mut() {
+                        st.mark_details_received();
+                    }
+                }
+            }
+            DataResponse::SnapshotWarmed {
+                repo,
+                node_count,
+                edge_count,
+                elapsed_ms,
+            } => {
+                if self.selected_repo.as_deref() == Some(repo.as_str()) {
+                    self.snapshot_ready_repo = Some(repo.clone());
+                }
+                if self.cmd_rx.is_some() {
+                    emit_json_event(serde_json::json!({
+                        "event": "snapshot_warmed",
+                        "repo": repo,
+                        "nodes": node_count,
+                        "edges": edge_count,
+                        "elapsed_ms": round2(elapsed_ms),
+                    }));
                 }
             }
             DataResponse::NodeConnections {
@@ -765,7 +1057,16 @@ impl GraphViewerApp {
                 if seq != self.selection_seq || self.selected_node_id() != Some(node_id.as_str()) {
                     return;
                 }
+                let merge_start = Instant::now();
+                let before_uncovered = self.uncovered_count;
                 self.merge_uncovered_connections(nodes, edges);
+                let merge_ms = merge_start.elapsed().as_secs_f64() * 1000.0;
+                if let Some(st) = self.stress_click.as_mut() {
+                    st.mark_connections_received(
+                        merge_ms,
+                        self.uncovered_count.saturating_sub(before_uncovered),
+                    );
+                }
             }
             DataResponse::Error(msg) => {
                 self.pending_reload_after_counts = false;
@@ -775,90 +1076,33 @@ impl GraphViewerApp {
         }
     }
 
-    fn load_subgraph(&mut self, subgraph: Subgraph, focus_node: Option<&str>) {
-        let mut nodes: Vec<GraphNode> = subgraph.nodes.into_values().collect();
-        nodes.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let mut node_index = HashMap::with_capacity(nodes.len());
-        for (i, node) in nodes.iter().enumerate() {
-            node_index.insert(node.id.clone(), i);
-        }
-
-        let mut edges = Vec::with_capacity(subgraph.edges.len());
-        let mut edge_pairs = Vec::with_capacity(subgraph.edges.len());
-        let mut degrees = vec![0usize; nodes.len()];
-        let mut neighbors = vec![Vec::<usize>::new(); nodes.len()];
-        let mut seen_pair = HashSet::new();
-
-        for edge in subgraph.edges {
-            let (Some(&src), Some(&dst)) =
-                (node_index.get(&edge.source), node_index.get(&edge.target))
-            else {
-                continue;
-            };
-            if src == dst {
-                continue;
-            }
-            if seen_pair.insert((src, dst, edge.kind)) {
-                edges.push(GraphEdgeIndexed {
-                    src,
-                    dst,
-                    kind: edge.kind,
-                });
-                edge_pairs.push((src, dst));
-                degrees[src] += 1;
-                degrees[dst] += 1;
-                neighbors[src].push(dst);
-                neighbors[dst].push(src);
-            }
-        }
-
-        for list in &mut neighbors {
-            list.sort_unstable();
-            list.dedup();
-        }
-
-        let group_keys: Vec<&str> = nodes
-            .iter()
-            .map(|n| n.file_path.split('/').next().unwrap_or(""))
+    fn load_prepared_graph(&mut self, prepared: PreparedGraph) {
+        let edges: Vec<GraphEdgeIndexed> = prepared
+            .edges
+            .into_iter()
+            .map(|(src, dst, kind)| GraphEdgeIndexed { src, dst, kind })
             .collect();
-        let root_idx = focus_node.and_then(|id| node_index.get(id).copied());
 
-        self.layout
-            .seed_for_nodes(nodes.len(), &group_keys, &degrees, root_idx);
-        let warmup = if nodes.len() > 8000 {
-            5
-        } else if nodes.len() > 2500 {
-            16
-        } else if nodes.len() > 400 {
-            40
-        } else {
-            90
-        };
-        for _ in 0..warmup {
-            if !self.layout.step(&edge_pairs) {
-                break;
-            }
-        }
-        if nodes.len() > 10_000 {
-            self.layout.running = false;
-        }
-
-        self.base_node_count = nodes.len();
+        self.base_node_count = prepared.nodes.len();
         self.base_edge_count = edges.len();
-        self.base_degrees = degrees.clone();
+        self.base_degrees = prepared.degrees.clone();
+        self.base_hottest_order = prepared.nodes_by_degree.clone();
         self.uncovered_count = 0;
         self.expanded_hot_node = None;
+        self.view_is_truncated = prepared.truncated;
 
-        self.nodes = nodes;
-        self.node_index = node_index;
+        self.nodes = prepared.nodes;
+        self.node_index = prepared.node_index;
         self.edges = edges;
-        self.edge_pairs = edge_pairs;
-        self.degrees = degrees;
+        self.edge_pairs = prepared.edge_pairs;
+        self.degrees = prepared.degrees;
         self.recompute_radii();
-        self.neighbors = neighbors;
-        self.rebuild_nodes_by_degree();
-        self.base_hottest_order = self.nodes_by_degree.clone();
+        self.neighbors = prepared.neighbors;
+        self.incident_edges = prepared.incident_edges;
+        self.cycle_nodes = prepared.cycle_nodes;
+        self.nodes_by_degree = prepared.nodes_by_degree;
+        self.layout = prepared.layout;
+        self.label_galleys.clear();
         self.selected_node = None;
         self.node_details = None;
         self.details_loading_for = None;
@@ -867,7 +1111,8 @@ impl GraphViewerApp {
         self.dragging_node = None;
         self.expand_slider = 0.0;
         self.needs_fit = true;
-        self.auto_fit_layout = true;
+        self.auto_fit_layout = self.layout.running;
+        self.bump_graph_rev();
         self.bump_geometry();
     }
 
@@ -880,9 +1125,7 @@ impl GraphViewerApp {
         let keep_nodes = self.base_node_count.min(self.nodes.len());
         let keep_edges = self.base_edge_count.min(self.edges.len());
         self.nodes.truncate(keep_nodes);
-        self.layout.positions.truncate(keep_nodes);
-        self.layout.velocities.truncate(keep_nodes);
-        self.layout.pinned.truncate(keep_nodes);
+        self.layout.truncate(keep_nodes);
         self.edges.truncate(keep_edges);
         self.edges.retain(|e| e.src < keep_nodes && e.dst < keep_nodes);
         self.edge_pairs = self.edges.iter().map(|e| (e.src, e.dst)).collect();
@@ -896,19 +1139,31 @@ impl GraphViewerApp {
 
         self.degrees = vec![0usize; self.nodes.len()];
         self.neighbors = vec![Vec::new(); self.nodes.len()];
-        for e in &self.edges {
+        self.incident_edges = vec![Vec::new(); self.nodes.len()];
+        for (ei, e) in self.edges.iter().enumerate() {
             self.degrees[e.src] += 1;
             self.degrees[e.dst] += 1;
             self.neighbors[e.src].push(e.dst);
             self.neighbors[e.dst].push(e.src);
+            self.incident_edges[e.src].push(ei);
+            self.incident_edges[e.dst].push(ei);
         }
         for list in &mut self.neighbors {
             list.sort_unstable();
             list.dedup();
         }
+        self.cycle_nodes = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.metrics.in_cycle.then_some(i))
+            .collect();
         self.recompute_radii();
         self.rebuild_nodes_by_degree();
         self.uncovered_count = 0;
+        if !self.label_galleys.is_empty() {
+            self.label_galleys.retain(|&(idx, _), _| idx < keep_nodes);
+        }
         if self.hovered_node.is_some_and(|h| h >= self.nodes.len()) {
             self.hovered_node = None;
         }
@@ -921,6 +1176,7 @@ impl GraphViewerApp {
         {
             self.expanded_hot_node = None;
         }
+        self.bump_graph_rev();
         self.bump_geometry();
     }
 
@@ -965,21 +1221,17 @@ impl GraphViewerApp {
             slot_in_ring += 1;
 
             let idx = self.nodes.len();
+            if node.metrics.in_cycle {
+                self.cycle_nodes.push(idx);
+            }
             self.node_index.insert(node.id.clone(), idx);
             self.nodes.push(node);
             self.degrees.push(0);
             self.radii.push(7.5);
             self.neighbors.push(Vec::new());
-            self.layout.positions.push(pos);
-            self.layout.velocities.push(Vec2::ZERO);
-            self.layout.pinned.push(true);
+            self.incident_edges.push(Vec::new());
+            self.layout.push_node(pos, true);
         }
-
-        let mut existing_edges: HashSet<(usize, usize, EdgeKind)> = self
-            .edges
-            .iter()
-            .map(|e| (e.src, e.dst, e.kind))
-            .collect();
 
         let mut added_edges = 0usize;
         for edge in extra_edges {
@@ -989,15 +1241,25 @@ impl GraphViewerApp {
             ) else {
                 continue;
             };
-            if u == v || !existing_edges.insert((u, v, edge.kind)) {
+            if u == v {
                 continue;
             }
+            let exists = self.incident_edges[u].iter().any(|&ei| {
+                let e = &self.edges[ei];
+                e.src == u && e.dst == v && e.kind == edge.kind
+            });
+            if exists {
+                continue;
+            }
+            let ei = self.edges.len();
             self.edges.push(GraphEdgeIndexed {
                 src: u,
                 dst: v,
                 kind: edge.kind,
             });
             self.edge_pairs.push((u, v));
+            self.incident_edges[u].push(ei);
+            self.incident_edges[v].push(ei);
             self.degrees[u] += 1;
             self.degrees[v] += 1;
             self.radii[u] = 7.0 + (self.degrees[u] as f32).sqrt().min(9.0) * 1.45;
@@ -1014,6 +1276,7 @@ impl GraphViewerApp {
         if added_nodes > 0 || added_edges > 0 {
             self.uncovered_count = self.nodes.len().saturating_sub(self.base_node_count);
             self.rebuild_nodes_by_degree();
+            self.bump_graph_rev();
             self.bump_geometry();
         }
     }
@@ -1027,6 +1290,7 @@ impl GraphViewerApp {
             .find_map(|n| self.node_index.get(&n.id).and_then(|&i| self.layout.positions.get(i).copied()))
             .unwrap_or(self.camera.center);
 
+        let prev_node_count = self.nodes.len();
         let mut added_any = false;
         let mut added_count = 0usize;
         for node in extra_nodes {
@@ -1035,16 +1299,17 @@ impl GraphViewerApp {
                 let angle = (added_count as f32) * 1.1;
                 let radius = 96.0 + (added_count as f32) * 24.0;
                 added_count += 1;
+                if node.metrics.in_cycle {
+                    self.cycle_nodes.push(idx);
+                }
                 self.node_index.insert(node.id.clone(), idx);
                 self.nodes.push(node);
                 self.degrees.push(0);
                 self.radii.push(7.0);
                 self.neighbors.push(Vec::new());
+                self.incident_edges.push(Vec::new());
                 self.layout
-                    .positions
-                    .push(anchor + Vec2::new(angle.cos() * radius, angle.sin() * radius));
-                self.layout.velocities.push(Vec2::ZERO);
-                self.layout.pinned.push(false);
+                    .push_node(anchor + Vec2::new(angle.cos() * radius, angle.sin() * radius), false);
                 added_any = true;
             }
         }
@@ -1053,18 +1318,21 @@ impl GraphViewerApp {
                 self.node_index.get(&edge.source),
                 self.node_index.get(&edge.target),
             ) {
-                if u != v
-                    && !self
-                        .edges
-                        .iter()
-                        .any(|e| e.src == u && e.dst == v && e.kind == edge.kind)
-                {
+                let exists = u != v
+                    && self.incident_edges[u].iter().any(|&ei| {
+                        let e = &self.edges[ei];
+                        e.src == u && e.dst == v && e.kind == edge.kind
+                    });
+                if u != v && !exists {
+                    let ei = self.edges.len();
                     self.edges.push(GraphEdgeIndexed {
                         src: u,
                         dst: v,
                         kind: edge.kind,
                     });
                     self.edge_pairs.push((u, v));
+                    self.incident_edges[u].push(ei);
+                    self.incident_edges[v].push(ei);
                     self.degrees[u] += 1;
                     self.degrees[v] += 1;
                     if !self.neighbors[u].contains(&v) {
@@ -1084,7 +1352,9 @@ impl GraphViewerApp {
             self.base_degrees = self.degrees.clone();
             self.rebuild_nodes_by_degree();
             self.base_hottest_order = self.nodes_by_degree.clone();
-            self.layout.reheat();
+            self.layout
+                .settle_added_nodes(prev_node_count, &self.edge_pairs, 30);
+            self.bump_graph_rev();
             self.bump_geometry();
         }
         if let Some(sel_id) = prev_selected_id {
@@ -1109,10 +1379,12 @@ impl GraphViewerApp {
         self.thresholds = MetricThresholds::default();
         self.thresholds_open = false;
         self.risk_map_selection = None;
+        self.risk_rev = self.risk_rev.wrapping_add(1);
         self.risk_map_drag_start = None;
         self.risk_map_hovered = None;
         self.desired_node_limit = DEFAULT_NODE_LIMIT;
         self.expand_slider = 0.0;
+        self.layout.apply_expand_scale(0.0);
         self.filters_open = true;
         self.search_query.clear();
         self.last_searched_query.clear();
@@ -1130,6 +1402,12 @@ impl GraphViewerApp {
         self.flow_needs_fit = true;
         self.clear_uncovered();
         self.clear_path();
+        self.loaded_node_mask = [false; 4];
+        self.loaded_edge_mask = [false; 3];
+        self.warmed_snapshot_repo = None;
+        self.snapshot_ready_repo = None;
+        self.bridge
+            .request(DataRequest::InvalidateSnapshot { repo: None });
 
         if self.selected_repo.is_none() {
             self.selected_repo = self.repos.first().map(|r| r.repo_name.clone());
@@ -1144,6 +1422,10 @@ impl GraphViewerApp {
     fn switch_repo(&mut self, repo: String) {
         self.selected_repo = Some(repo.clone());
         self.category_counts = None;
+        self.loaded_node_mask = [false; 4];
+        self.loaded_edge_mask = [false; 3];
+        self.warmed_snapshot_repo = None;
+        self.snapshot_ready_repo = None;
         self.excluded_extensions.clear();
         self.file_types_open = false;
         self.history.clear();
@@ -1152,6 +1434,7 @@ impl GraphViewerApp {
         self.selected_node = None;
         self.node_details = None;
         self.risk_map_selection = None;
+        self.risk_rev = self.risk_rev.wrapping_add(1);
         self.risk_map_hovered = None;
         self.clear_uncovered();
         self.desired_node_limit = DEFAULT_NODE_LIMIT;
@@ -1162,6 +1445,59 @@ impl GraphViewerApp {
         self.flow_sig = None;
         self.flow_needs_fit = true;
         self.request_repo_counts(repo, true);
+    }
+
+    fn maybe_warm_snapshot(&mut self, repo: &str) {
+        if self.warmed_snapshot_repo.as_deref() == Some(repo) {
+            return;
+        }
+        self.warmed_snapshot_repo = Some(repo.to_string());
+        self.bridge.request(DataRequest::WarmRepoSnapshot {
+            repo: repo.to_string(),
+        });
+    }
+
+    fn can_apply_filters_client_side(&self) -> bool {
+        if self.view_is_truncated || self.is_in_neighborhood() || !self.search_query.trim().is_empty()
+        {
+            return false;
+        }
+        let nm = self.filters.node_mask();
+        let em = self.filters.edge_mask();
+        let nodes_subset = nm
+            .iter()
+            .zip(self.loaded_node_mask.iter())
+            .all(|(&want, &have)| !want || have);
+        let edges_subset = em
+            .iter()
+            .zip(self.loaded_edge_mask.iter())
+            .all(|(&want, &have)| !want || have);
+        if !nodes_subset || !edges_subset {
+            return false;
+        }
+        self.filters.node_limit >= self.max_available_nodes()
+    }
+
+    fn apply_filters_client_side(&mut self) {
+        let started = Instant::now();
+        self.clear_uncovered();
+        self.last_loaded_limit = self.filters.node_limit;
+        if let Some(ViewRequest::Filtered { filters, .. }) = self.current_view.as_mut() {
+            *filters = self.filters.clone();
+        }
+        self.bump_geometry();
+        let vis = self.ensure_visibility();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.last_load_ms = elapsed_ms;
+        if self.cmd_rx.is_some() {
+            emit_json_event(serde_json::json!({
+                "event": "filter_applied",
+                "client_side": true,
+                "vis_nodes": vis.vis_nodes,
+                "vis_edges": vis.vis_edges,
+                "elapsed_ms": round2(elapsed_ms),
+            }));
+        }
     }
 
     fn request_filtered_graph(&mut self, push_history: bool) {
@@ -1181,6 +1517,7 @@ impl GraphViewerApp {
         let sort_by = self.focus_preset.sort_by();
         self.last_loaded_limit = max_nodes;
         let seq = self.next_seq();
+        self.pending_request_masks = Some((seq, self.filters.node_mask(), self.filters.edge_mask()));
         self.current_view = Some(ViewRequest::Filtered {
             repo: repo.clone(),
             filters: self.filters.clone(),
@@ -1188,6 +1525,7 @@ impl GraphViewerApp {
             query: query.clone(),
         });
         self.loading = true;
+        self.load_started_at = Some(Instant::now());
         self.bridge.request(DataRequest::LoadFiltered {
             repo,
             node_kind_groups,
@@ -1250,6 +1588,8 @@ impl GraphViewerApp {
                 let edge_kinds = self.filters.selected_edge_kinds();
                 let max_nodes = self.filters.node_limit;
                 let sort_by = self.focus_preset.sort_by();
+                self.pending_request_masks =
+                    Some((seq, self.filters.node_mask(), self.filters.edge_mask()));
                 self.bridge.request(DataRequest::LoadFiltered {
                     repo,
                     node_kind_groups,
@@ -1282,6 +1622,7 @@ impl GraphViewerApp {
             return;
         }
 
+        let mut promoted = false;
         let target_idx = if idx >= self.base_node_count {
             let promoted_node = self.nodes[idx].clone();
             let promoted_pos = self.layout.positions[idx];
@@ -1290,16 +1631,19 @@ impl GraphViewerApp {
                 existing
             } else {
                 let new_idx = self.nodes.len();
+                if promoted_node.metrics.in_cycle {
+                    self.cycle_nodes.push(new_idx);
+                }
                 self.node_index.insert(promoted_node.id.clone(), new_idx);
                 self.nodes.push(promoted_node);
                 self.degrees.push(0);
                 self.radii.push(8.0);
                 self.neighbors.push(Vec::new());
-                self.layout.positions.push(promoted_pos);
-                self.layout.velocities.push(Vec2::ZERO);
-                self.layout.pinned.push(true);
+                self.incident_edges.push(Vec::new());
+                self.layout.push_node(promoted_pos, true);
                 self.base_node_count = self.nodes.len();
                 self.rebuild_nodes_by_degree();
+                promoted = true;
                 new_idx
             }
         } else {
@@ -1308,20 +1652,35 @@ impl GraphViewerApp {
         };
 
         self.selected_node = Some(target_idx);
-        self.bump_geometry();
+        if promoted {
+            self.bump_graph_rev();
+            self.bump_geometry();
+        }
 
+        self.last_selection_connections_instant = false;
         if let Some(node) = self.nodes.get(target_idx) {
             let id = node.id.clone();
+            let repo_name = node.repo_name.clone();
+            let file_path = node.file_path.clone();
+            let kind = node.kind;
             if self.node_details.as_ref().map(|d| d.node_id.as_str()) != Some(id.as_str()) {
                 self.node_details = None;
                 self.details_loading_for = Some(id.clone());
-                self.bridge
-                    .request(DataRequest::LoadNodeDetails { node_id: id.clone() });
+                self.bridge.request(DataRequest::LoadNodeDetails {
+                    node_id: id.clone(),
+                    repo_name: Some(repo_name),
+                    file_path: Some(file_path),
+                    kind: Some(kind),
+                });
             }
 
             if self.canvas_mode != CanvasMode::Flow && !self.is_in_neighborhood() {
                 let edge_kinds = self.filters.selected_edge_kinds();
-                if !edge_kinds.is_empty() {
+                if edge_kinds.is_empty()
+                    || (!self.view_is_truncated && self.search_query.trim().is_empty())
+                {
+                    self.last_selection_connections_instant = true;
+                } else {
                     self.selection_seq += 1;
                     let node_kinds = self.filters.selected_node_kinds_flat();
                     self.bridge.request(DataRequest::LoadNodeConnections {
@@ -1357,7 +1716,90 @@ impl GraphViewerApp {
         matches!(self.current_view, Some(ViewRequest::Neighborhood { .. }))
     }
 
+    fn build_visibility_sig(&self) -> VisibilitySig {
+        VisibilitySig {
+            graph_rev: self.graph_rev,
+            show_files: self.filters.show_files,
+            show_classes: self.filters.show_classes,
+            show_functions: self.filters.show_functions,
+            show_components: self.filters.show_components,
+            show_calls: self.filters.show_calls,
+            show_imports: self.filters.show_imports,
+            show_extends: self.filters.show_extends,
+            hide_unconnected: self.filters.hide_unconnected,
+            search_query: self.search_query.trim().to_string(),
+            thresholds: self.thresholds.clone(),
+            ext_rev: hash_string_set(&self.excluded_extensions),
+            risk_rev: self.risk_rev,
+            path_rev: hash_string_set(&self.active_path_nodes)
+                ^ ((self.active_path_edges.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        }
+    }
+
+    fn ensure_visibility(&mut self) -> Arc<VisibilityCache> {
+        let sig = self.build_visibility_sig();
+        if self.vis_cache.sig.as_ref() == Some(&sig) {
+            if self.vis_cache.pinned_selected == self.selected_node {
+                return Arc::clone(&self.vis_cache);
+            }
+            if self.vis_cache.pinned_selected.is_none() {
+                let already_visible = match self.selected_node {
+                    None => true,
+                    Some(sel) => {
+                        self.vis_cache
+                            .node_visible
+                            .get(sel)
+                            .copied()
+                            .unwrap_or(false)
+                            && self
+                                .vis_cache
+                                .node_matches
+                                .get(sel)
+                                .copied()
+                                .unwrap_or(false)
+                    }
+                };
+                if already_visible {
+                    return Arc::clone(&self.vis_cache);
+                }
+            }
+        }
+
+        let (node_matches, node_visible, edge_visible, selected_was_pinned) =
+            self.compute_visibility_detailed();
+        let vis_nodes = node_visible.iter().filter(|&&v| v).count();
+        let vis_edges = self
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(ei, e)| edge_visible[*ei] && node_visible[e.src] && node_visible[e.dst])
+            .count();
+        let vis_hash = visibility_hash(&node_visible, &edge_visible);
+
+        let cache = Arc::new(VisibilityCache {
+            sig: Some(sig),
+            pinned_selected: if selected_was_pinned {
+                self.selected_node
+            } else {
+                None
+            },
+            node_matches,
+            node_visible,
+            edge_visible,
+            vis_nodes,
+            vis_edges,
+            vis_hash,
+        });
+        self.vis_cache = Arc::clone(&cache);
+        cache
+    }
+
     fn compute_visibility(&self) -> (Vec<bool>, Vec<bool>) {
+        let (_, node_visible, edge_visible, _) = self.compute_visibility_detailed();
+        (node_visible, edge_visible)
+    }
+
+    fn compute_visibility_detailed(&self) -> (Vec<bool>, Vec<bool>, Vec<bool>, bool) {
         let trimmed_query = self.search_query.trim();
         let search_active = !trimmed_query.is_empty();
         let thresholds_active = self.thresholds.is_active();
@@ -1366,15 +1808,12 @@ impl GraphViewerApp {
 
         let mut node_base_match = vec![false; self.nodes.len()];
         let mut node_matches = vec![false; self.nodes.len()];
+        let mut selected_was_pinned = false;
         for (i, node) in self.nodes.iter().enumerate() {
             let is_uncovered = i >= self.base_node_count;
-            let pinned_visible = self.selected_node == Some(i)
-                || self.active_path_nodes.contains(&node.id)
-                || is_uncovered;
-            if pinned_visible {
-                node_base_match[i] = true;
-                node_matches[i] = true;
-            } else if self.filters.allows_node(node.kind) {
+            let is_selected = self.selected_node == Some(i);
+            let other_pinned = self.active_path_nodes.contains(&node.id) || is_uncovered;
+            let natural_match = if self.filters.allows_node(node.kind) {
                 let query_ok = !search_active || fuzzy_match_node(trimmed_query, node).is_some();
                 let thresh_ok = !thresholds_active || self.thresholds.matches(node);
                 let risk_ok = risk_sel.is_none_or(|set| set.contains(&node.id));
@@ -1384,7 +1823,19 @@ impl GraphViewerApp {
                     || !self
                         .excluded_extensions
                         .contains(&file_extension_label(&node.file_path));
-                node_matches[i] = base_ok && ext_ok;
+                base_ok && ext_ok
+            } else {
+                false
+            };
+
+            if other_pinned || is_selected {
+                if is_selected && !other_pinned && !natural_match {
+                    selected_was_pinned = true;
+                }
+                node_base_match[i] = true;
+                node_matches[i] = true;
+            } else {
+                node_matches[i] = natural_match;
             }
         }
 
@@ -1421,17 +1872,19 @@ impl GraphViewerApp {
         let mut node_visible = vec![false; self.nodes.len()];
         for (i, node) in self.nodes.iter().enumerate() {
             let is_uncovered = i >= self.base_node_count;
-            let pinned_visible = self.selected_node == Some(i)
-                || self.active_path_nodes.contains(&node.id)
-                || is_uncovered;
-            if pinned_visible {
+            let is_selected = self.selected_node == Some(i);
+            let other_pinned = self.active_path_nodes.contains(&node.id) || is_uncovered;
+            if other_pinned || is_selected {
+                if is_selected && !other_pinned && enforce_connected && !connected_visible[i] {
+                    selected_was_pinned = true;
+                }
                 node_visible[i] = true;
             } else if node_matches[i] {
                 node_visible[i] = !enforce_connected || connected_visible[i];
             }
         }
 
-        (node_visible, edge_visible)
+        (node_matches, node_visible, edge_visible, selected_was_pinned)
     }
 
     fn fit_visible(&mut self, visible: &[bool], rect: Rect) {
@@ -1467,41 +1920,47 @@ impl GraphViewerApp {
     }
 
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
+        let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
         self.apply_dark_theme_once(&ctx);
         self.poll_background(&ctx);
+        self.prepare_benchmarks_pre_frame(&ctx);
 
         if self.canvas_mode == CanvasMode::Graph
             && !self.is_interacting
-            && self
-                .layout
-                .step_with_expand(&self.edge_pairs, self.expand_slider)
+            && self.layout.step(&self.edge_pairs)
         {
             self.bump_geometry();
             ctx.request_repaint();
         }
         self.is_interacting = false;
 
-        let (mut node_visible, mut edge_visible) = self.compute_visibility();
+        let mut vis = self.ensure_visibility();
 
-        self.render_top_bar(ui, &node_visible);
-        if self.render_left_filters(ui, &node_visible) {
-            let (nv, ev) = self.compute_visibility();
-            node_visible = nv;
-            edge_visible = ev;
+        self.render_top_bar(ui, &vis.node_visible);
+        if self.render_left_filters(ui, &vis) {
+            vis = self.ensure_visibility();
         }
         if self.selected_node.is_some() {
             self.render_right_inspector(ui);
         }
         match self.canvas_mode {
-            CanvasMode::Graph => self.render_canvas(ui, &node_visible, &edge_visible),
-            CanvasMode::Flow => self.render_flow_canvas(ui, &node_visible, &edge_visible),
+            CanvasMode::Graph => self.render_canvas(ui, &vis),
+            CanvasMode::Flow => self.render_flow_canvas(ui, &vis.node_visible, &vis.edge_visible),
         }
         if self.risk_map_open {
-            self.render_risk_map(ui, &node_visible);
+            self.render_risk_map(ui, &vis.node_visible);
         } else {
             self.risk_map_hovered = None;
         }
+
+        let frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        self.frame_count += 1;
+        if self.recent_frame_ms.len() >= 256 {
+            self.recent_frame_ms.remove(0);
+        }
+        self.recent_frame_ms.push(frame_ms);
+        self.finish_benchmarks_post_frame(&ctx, frame_ms);
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui, node_visible: &[bool]) {
@@ -1686,7 +2145,6 @@ impl GraphViewerApp {
                         }
                         ui.separator();
                         let prev_expand = self.expand_slider;
-                        let mut expand_dragged = false;
                         ui.scope(|ui| {
                             ui.spacing_mut().slider_width = 110.0;
                             let slider = ui
@@ -1698,7 +2156,6 @@ impl GraphViewerApp {
                                 .on_hover_text(
                                     "Slide right to push nodes apart, left to pull them closer (double-click to center)",
                                 );
-                            expand_dragged = slider.dragged();
                             if slider.double_clicked() {
                                 self.expand_slider = 0.0;
                             }
@@ -1714,55 +2171,48 @@ impl GraphViewerApp {
                         }
                         if (self.expand_slider - prev_expand).abs() > f32::EPSILON {
                             self.apply_expand_change();
-                        } else if expand_dragged && !self.layout.running {
-                            self.layout.reheat_gentle();
                         }
                     });
                 });
             });
     }
 
-    fn render_left_filters(&mut self, ui: &mut egui::Ui, node_visible: &[bool]) -> bool {
-        if !self.filters_open {
-            egui::Panel::left("graph_filters_collapsed")
-                .exact_size(34.0)
-                .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::same(4)))
-                .show(ui, |ui| {
-                    if ui.button(">").on_hover_text("Show Filters").clicked() {
-                        self.filters_open = true;
-                    }
-                });
-            return false;
+    fn ensure_hot_list(&mut self, vis: &VisibilityCache) -> Arc<HotListCache> {
+        let sig = HotListSig {
+            vis_hash: vis.vis_hash,
+            base_node_count: self.base_node_count,
+            hot_list_sort: self.hot_list_sort,
+            focus_preset: self.focus_preset,
+            color_mode: self.color_mode,
+        };
+        if self.hot_list_cache.sig == Some(sig) {
+            return Arc::clone(&self.hot_list_cache);
         }
 
-        let prev = self.filters.clone();
-        let prev_max_avail = self.max_available_nodes();
-        let counts = self.category_counts.clone();
-
-        let files_label = format_count_label("Files", counts.as_ref().map(|c| c.files));
-        let classes_label = format_count_label("Classes", counts.as_ref().map(|c| c.classes));
-        let functions_label = format_count_label("Functions", counts.as_ref().map(|c| c.functions));
-        let components_label =
-            format_count_label("Components", counts.as_ref().map(|c| c.components));
-
-        let calls_label = format_count_label("Calls", counts.as_ref().map(|c| c.calls));
-        let imports_label = format_count_label("Imports", counts.as_ref().map(|c| c.imports));
-        let extends_label = format_count_label("Extends", counts.as_ref().map(|c| c.extends));
-
-        let mut hot_indices: Vec<usize> = self
-            .base_hottest_order
-            .iter()
-            .copied()
-            .filter(|&idx| {
-                idx < self.base_node_count
-                    && node_visible.get(idx).copied().unwrap_or(false)
-            })
-            .collect();
-        match self.hot_list_sort {
-            HotListSort::Hits => {}
-            HotListSort::Risk => {
-                hot_indices.sort_by(|&a, &b| {
-                    self.nodes[b]
+        let top_indices: Vec<usize> = match self.hot_list_sort {
+            HotListSort::Hits => self
+                .base_hottest_order
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    idx < self.base_node_count
+                        && vis.node_visible.get(idx).copied().unwrap_or(false)
+                })
+                .take(100)
+                .collect(),
+            HotListSort::Risk | HotListSort::Complex | HotListSort::Nesting => {
+                let mut hot_indices: Vec<usize> = self
+                    .base_hottest_order
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        idx < self.base_node_count
+                            && vis.node_visible.get(idx).copied().unwrap_or(false)
+                    })
+                    .collect();
+                let cmp = |&a: &usize, &b: &usize| match self.hot_list_sort {
+                    HotListSort::Hits => std::cmp::Ordering::Equal,
+                    HotListSort::Risk => self.nodes[b]
                         .metrics
                         .hotspot_score
                         .total_cmp(&self.nodes[a].metrics.hotspot_score)
@@ -1778,12 +2228,8 @@ impl GraphViewerApp {
                                 .copied()
                                 .unwrap_or(0)
                                 .cmp(&self.base_degrees.get(a).copied().unwrap_or(0))
-                        })
-                });
-            }
-            HotListSort::Complex => {
-                hot_indices.sort_by(|&a, &b| {
-                    self.nodes[b]
+                        }),
+                    HotListSort::Complex => self.nodes[b]
                         .metrics
                         .cognitive
                         .cmp(&self.nodes[a].metrics.cognitive)
@@ -1798,12 +2244,8 @@ impl GraphViewerApp {
                                 .metrics
                                 .hotspot_score
                                 .total_cmp(&self.nodes[a].metrics.hotspot_score)
-                        })
-                });
-            }
-            HotListSort::Nesting => {
-                hot_indices.sort_by(|&a, &b| {
-                    self.nodes[b]
+                        }),
+                    HotListSort::Nesting => self.nodes[b]
                         .metrics
                         .max_nesting
                         .cmp(&self.nodes[a].metrics.max_nesting)
@@ -1812,14 +2254,19 @@ impl GraphViewerApp {
                                 .metrics
                                 .cognitive
                                 .cmp(&self.nodes[a].metrics.cognitive)
-                        })
-                });
+                        }),
+                };
+                if hot_indices.len() > 100 {
+                    hot_indices.select_nth_unstable_by(100, cmp);
+                    hot_indices.truncate(100);
+                }
+                hot_indices.sort_by(cmp);
+                hot_indices
             }
-        }
+        };
 
-        let hottest: Vec<(usize, String, String, Color32, String, Option<Color32>)> = hot_indices
+        let entries: Vec<HotListEntry> = top_indices
             .into_iter()
-            .take(100)
             .map(|idx| {
                 let n = &self.nodes[idx];
                 let m = &n.metrics;
@@ -1846,46 +2293,91 @@ impl GraphViewerApp {
                         Some(nesting_severity_color(m.max_nesting)),
                     ),
                 };
-                let (verdict, _, _) =
-                    node_health_summary(n, self.focus_preset, self.color_mode);
-                let tip = format!(
-                    "{} ({})\n{} — Risk {:.1}/100 ({})\nBlast radius: {} upstream ({} direct callers/importers)\nComplexity: Cog {} · {} paths · Nest {} deep{}",
-                    n.qualified_name,
-                    n.file_path,
-                    verdict,
-                    m.hotspot_score,
-                    hotspot_tier_label(m.hotspot_score),
-                    m.impact_count,
-                    m.fan_in,
-                    m.cognitive,
-                    m.cyclomatic,
-                    m.max_nesting,
-                    if m.in_cycle {
-                        format!("\nIn a {}-node circular dependency loop", m.cycle_size)
-                    } else {
-                        String::new()
-                    }
-                );
-                (
+                HotListEntry {
                     idx,
-                    node_label_text(n).to_string(),
-                    tip,
-                    self.node_color(n),
+                    name: node_label_text(n).to_string(),
+                    color: self.node_color(n),
                     badge,
                     badge_color,
-                )
+                }
             })
             .collect();
+
+        let cache = Arc::new(HotListCache {
+            sig: Some(sig),
+            entries,
+        });
+        self.hot_list_cache = Arc::clone(&cache);
+        cache
+    }
+
+    fn format_hot_node_tooltip(&self, idx: usize) -> String {
+        let Some(n) = self.nodes.get(idx) else {
+            return String::new();
+        };
+        let m = &n.metrics;
+        let (verdict, _, _) = node_health_summary(n, self.focus_preset, self.color_mode);
+        format!(
+            "{} ({})\n{} — Risk {:.1}/100 ({})\nBlast radius: {} upstream ({} direct callers/importers)\nComplexity: Cog {} · {} paths · Nest {} deep{}",
+            n.qualified_name,
+            n.file_path,
+            verdict,
+            m.hotspot_score,
+            hotspot_tier_label(m.hotspot_score),
+            m.impact_count,
+            m.fan_in,
+            m.cognitive,
+            m.cyclomatic,
+            m.max_nesting,
+            if m.in_cycle {
+                format!("\nIn a {}-node circular dependency loop", m.cycle_size)
+            } else {
+                String::new()
+            }
+        )
+    }
+
+    fn render_left_filters(&mut self, ui: &mut egui::Ui, vis: &VisibilityCache) -> bool {
+        if !self.filters_open {
+            egui::Panel::left("graph_filters_collapsed")
+                .exact_size(34.0)
+                .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::same(4)))
+                .show(ui, |ui| {
+                    if ui.button(">").on_hover_text("Show Filters").clicked() {
+                        self.filters_open = true;
+                    }
+                });
+            return false;
+        }
+
+        let prev = self.filters.clone();
+        let prev_max_avail = self.max_available_nodes();
+        let counts = self.category_counts.clone();
+
+        let files_label = format_count_label("Files", counts.as_ref().map(|c| c.files));
+        let classes_label = format_count_label("Classes", counts.as_ref().map(|c| c.classes));
+        let functions_label = format_count_label("Functions", counts.as_ref().map(|c| c.functions));
+        let components_label =
+            format_count_label("Components", counts.as_ref().map(|c| c.components));
+
+        let calls_label = format_count_label("Calls", counts.as_ref().map(|c| c.calls));
+        let imports_label = format_count_label("Imports", counts.as_ref().map(|c| c.imports));
+        let extends_label = format_count_label("Extends", counts.as_ref().map(|c| c.extends));
+
+        let hottest = self.ensure_hot_list(vis);
 
         let expanded_connections: Vec<(usize, String, String, Color32, &'static str)> =
             if let Some(exp_idx) = self.expanded_hot_node {
                 if exp_idx < self.nodes.len() {
                     let mut edge_kind_by_nbr: HashMap<usize, EdgeKind> = HashMap::new();
-                    for e in &self.edges {
-                        if e.src == exp_idx {
-                            edge_kind_by_nbr.entry(e.dst).or_insert(e.kind);
-                        } else if e.dst == exp_idx {
-                            edge_kind_by_nbr.entry(e.src).or_insert(e.kind);
+                    if let Some(inc) = self.incident_edges.get(exp_idx) {
+                        for &ei in inc {
+                            let e = &self.edges[ei];
+                            if e.src == exp_idx {
+                                edge_kind_by_nbr.entry(e.dst).or_insert(e.kind);
+                            } else if e.dst == exp_idx {
+                                edge_kind_by_nbr.entry(e.src).or_insert(e.kind);
+                            }
                         }
                     }
                     let mut list: Vec<(usize, String, String, Color32, &'static str)> = self
@@ -2320,75 +2812,83 @@ impl GraphViewerApp {
                 });
                 ui.add_space(4.0);
 
-                if hottest.is_empty() {
+                if hottest.entries.is_empty() {
                     ui.label(RichText::new("No visible nodes").weak().size(11.0));
                 } else {
-                    egui::ScrollArea::vertical()
+                    let row_height = ui.spacing().interact_size.y.max(18.0);
+                    let scroll = egui::ScrollArea::vertical()
                         .id_salt("hottest_nodes_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for (idx, name, tooltip, color, badge, badge_color) in &hottest {
-                                let is_sel = self.selected_node == Some(*idx);
-                                let is_expanded = self.expanded_hot_node == Some(*idx);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let arrow = if is_expanded { "v" } else { ">" };
-                                    let arrow_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(arrow).weak().size(10.0),
-                                            )
-                                            .frame(false)
-                                            .min_size(Vec2::splat(16.0)),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(if is_expanded {
-                                            "Collapse connections"
-                                        } else {
-                                            "Expand connections"
-                                        });
-                                    if arrow_resp.clicked() {
-                                        toggled_hot_arrow_idx = Some(*idx);
-                                    }
-                                    let (dot_rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                    ui.painter()
-                                        .circle_filled(dot_rect.center(), 3.5, *color);
-
-                                    ui.with_layout(
-                                        Layout::right_to_left(Align::Center),
-                                        |ui| {
-                                            let mut rt = RichText::new(badge).size(10.5);
-                                            if let Some(c) = badge_color {
-                                                rt = rt.color(*c).strong();
-                                            } else {
-                                                rt = rt.weak();
-                                            }
-                                            ui.label(rt);
-                                            ui.with_layout(
-                                                Layout::left_to_right(Align::Center),
-                                                |ui| {
-                                                    let resp = ui
-                                                        .add(
-                                                            egui::Button::selectable(
-                                                                is_sel,
-                                                                RichText::new(name.as_str())
-                                                                    .size(11.5),
-                                                            )
-                                                            .truncate(),
-                                                        )
-                                                        .on_hover_text(tooltip);
-                                                    if resp.clicked() {
-                                                        clicked_hot_idx = Some(*idx);
-                                                    }
-                                                },
-                                            );
-                                        },
-                                    );
+                        .auto_shrink([false, false]);
+                    let mut render_hot_row = |ui: &mut egui::Ui, entry: &HotListEntry| {
+                        let idx = entry.idx;
+                        let is_sel = self.selected_node == Some(idx);
+                        let is_expanded = self.expanded_hot_node == Some(idx);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let arrow = if is_expanded { "v" } else { ">" };
+                            let arrow_resp = ui
+                                .add(
+                                    egui::Button::new(RichText::new(arrow).weak().size(10.0))
+                                        .frame(false)
+                                        .min_size(Vec2::splat(16.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if is_expanded {
+                                    "Collapse connections"
+                                } else {
+                                    "Expand connections"
                                 });
+                            if arrow_resp.clicked() {
+                                toggled_hot_arrow_idx = Some(idx);
+                            }
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.5, entry.color);
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut rt = RichText::new(&entry.badge).size(10.5);
+                                if let Some(c) = entry.badge_color {
+                                    rt = rt.color(c).strong();
+                                } else {
+                                    rt = rt.weak();
+                                }
+                                ui.label(rt);
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                is_sel,
+                                                RichText::new(entry.name.as_str()).size(11.5),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            ui.label(self.format_hot_node_tooltip(idx));
+                                        });
+                                    if resp.clicked() {
+                                        clicked_hot_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        });
+                    };
+
+                    if self.expanded_hot_node.is_none() {
+                        scroll.show_rows(ui, row_height, hottest.entries.len(), |ui, row_range| {
+                            for entry in &hottest.entries[row_range] {
+                                render_hot_row(ui, entry);
+                            }
+                        });
+                    } else {
+                        scroll.show(ui, |ui| {
+                            for entry in &hottest.entries {
+                                let idx = entry.idx;
+                                let is_expanded = self.expanded_hot_node == Some(idx);
+                                render_hot_row(ui, entry);
 
                                 if is_expanded {
-                                    ui.indent(Id::unique(("hot_acc", *idx)), |ui| {
+                                    ui.indent(Id::unique(("hot_acc", idx)), |ui| {
                                         if expanded_connections.is_empty() {
                                             ui.label(
                                                 RichText::new("No connections").weak().size(10.5),
@@ -2437,7 +2937,8 @@ impl GraphViewerApp {
                                                                         )
                                                                         .on_hover_text(ctip);
                                                                     if resp.clicked() {
-                                                                        clicked_conn_idx = Some(*cidx);
+                                                                        clicked_conn_idx =
+                                                                            Some(*cidx);
                                                                     }
                                                                 },
                                                             );
@@ -2460,6 +2961,7 @@ impl GraphViewerApp {
                                 }
                             }
                         });
+                    }
                 }
             });
 
@@ -2495,6 +2997,7 @@ impl GraphViewerApp {
             self.filters.show_calls = true;
         }
 
+        let user_changed_limit = prev.node_limit != self.filters.node_limit;
         let new_max_avail = self.max_available_nodes();
         if new_max_avail != prev_max_avail {
             self.filters.node_limit = self.desired_node_limit.min(new_max_avail);
@@ -2520,6 +3023,7 @@ impl GraphViewerApp {
             self.expanded_hot_node = None;
             self.picking_path_from = None;
             self.risk_map_selection = None;
+            self.risk_rev = self.risk_rev.wrapping_add(1);
             self.risk_map_drag_start = None;
             self.risk_map_hovered = None;
             self.expand_slider = 0.0;
@@ -2546,11 +3050,17 @@ impl GraphViewerApp {
         let limit_committed =
             !slider_dragging && self.filters.node_limit != self.last_loaded_limit;
 
+        let mut client_filtered = false;
         if !ext_filter_changed && (checkboxes_changed || limit_committed) && !self.is_in_neighborhood() {
-            self.request_filtered_graph(false);
+            if !user_changed_limit && self.can_apply_filters_client_side() {
+                self.apply_filters_client_side();
+                client_filtered = true;
+            } else {
+                self.request_filtered_graph(false);
+            }
         }
 
-        hide_changed || thresholds_changed || ext_filter_changed
+        hide_changed || thresholds_changed || ext_filter_changed || client_filtered
     }
 
     fn render_right_inspector(&mut self, ui: &mut egui::Ui) {
@@ -3263,37 +3773,60 @@ impl GraphViewerApp {
         }
     }
 
-    fn render_canvas(
-        &mut self,
-        ui: &mut egui::Ui,
-        node_visible: &[bool],
-        edge_visible: &[bool],
-    ) {
+    fn all_visible_in_rect(&self, visible: &[bool], rect: Rect, margin: f32) -> bool {
+        let inner = rect.shrink(margin);
+        if !inner.is_positive() {
+            return true;
+        }
+        for (i, &pos) in self.layout.positions.iter().enumerate() {
+            if !visible.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let screen = self.camera.world_to_screen(pos, rect);
+            if !inner.contains(screen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn render_canvas(&mut self, ui: &mut egui::Ui, vis: &VisibilityCache) {
         let canvas_bg = Color32::from_rgb(9, 14, 26);
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(canvas_bg))
             .show(ui, |ui| {
                 let rect = ui.available_rect_before_wrap();
+                let rect_resized = (rect.size() - self.last_canvas_rect.size()).length_sq() > 1.0;
                 self.last_canvas_rect = rect;
 
-                if (self.needs_fit || self.auto_fit_layout)
-                    && rect.width() > 10.0
-                    && rect.height() > 10.0
-                {
-                    self.fit_visible(node_visible, rect);
-                    self.needs_fit = false;
-                    if !self.layout.running {
-                        self.auto_fit_layout = false;
+                if !self.needs_fit && rect_resized {
+                    self.auto_fit_layout = false;
+                }
+
+                if rect.width() > 10.0 && rect.height() > 10.0 {
+                    if self.needs_fit {
+                        self.fit_visible(&vis.node_visible, rect);
+                        self.needs_fit = false;
+                        if !self.layout.running {
+                            self.auto_fit_layout = false;
+                        }
+                    } else if self.auto_fit_layout {
+                        if !self.all_visible_in_rect(&vis.node_visible, rect, 12.0) {
+                            self.fit_visible(&vis.node_visible, rect);
+                        }
+                        if !self.layout.running {
+                            self.auto_fit_layout = false;
+                        }
                     }
                 }
 
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
-                self.handle_canvas_input(ui, rect, &response, node_visible);
+                self.handle_canvas_input(ui, rect, &response, &vis.node_visible);
 
                 let painter = ui.painter_at(rect);
-                self.paint_graph(&painter, rect, node_visible, edge_visible);
-                self.render_canvas_hud(ui, rect, node_visible, edge_visible);
+                self.paint_graph(&painter, rect, vis);
+                self.render_canvas_hud(ui, rect, vis);
             });
     }
 
@@ -3304,10 +3837,18 @@ impl GraphViewerApp {
         response: &egui::Response,
         node_visible: &[bool],
     ) {
-        let pointer_pos = response.hover_pos();
+        let pointer_pos = response.hover_pos().or(self.simulated_hover_pos);
+        let need_hit = pointer_pos.is_some()
+            || response.double_clicked_by(PointerButton::Primary)
+            || response.clicked_by(PointerButton::Primary);
+        if need_hit {
+            self.spatial_grid
+                .ensure_built(&self.layout.positions, self.geometry_rev);
+        }
         if self.dragging_node.is_none() {
+            let hit_start = Instant::now();
             self.hovered_node = pointer_pos.and_then(|pos| {
-                hit_test_node(
+                self.spatial_grid.hit_test(
                     pos,
                     rect,
                     &self.camera,
@@ -3316,6 +3857,9 @@ impl GraphViewerApp {
                     node_visible,
                 )
             });
+            if pointer_pos.is_some() {
+                self.last_hit_test_us = hit_start.elapsed().as_secs_f64() * 1_000_000.0;
+            }
         }
 
         let middle_drag = response.dragged_by(PointerButton::Middle);
@@ -3348,7 +3892,7 @@ impl GraphViewerApp {
 
         if response.drag_started_by(PointerButton::Primary) {
             if let Some(pos) = pointer_pos {
-                if let Some(hit) = hit_test_node(
+                if let Some(hit) = self.spatial_grid.hit_test(
                     pos,
                     rect,
                     &self.camera,
@@ -3369,8 +3913,8 @@ impl GraphViewerApp {
             self.auto_fit_layout = false;
             let delta = response.drag_delta();
             if let Some(idx) = self.dragging_node {
-                if let Some(pos) = self.layout.positions.get_mut(idx) {
-                    *pos += delta / self.camera.zoom;
+                if idx < self.layout.positions.len() {
+                    self.layout.move_node(idx, delta / self.camera.zoom);
                     self.bump_geometry();
                 }
             } else {
@@ -3384,7 +3928,7 @@ impl GraphViewerApp {
 
         if response.double_clicked_by(PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
-                if let Some(hit) = hit_test_node(
+                if let Some(hit) = self.spatial_grid.hit_test(
                     pos,
                     rect,
                     &self.camera,
@@ -3401,7 +3945,7 @@ impl GraphViewerApp {
 
         if response.clicked_by(PointerButton::Primary) {
             if let Some(pos) = response.interact_pointer_pos() {
-                if let Some(hit) = hit_test_node(
+                if let Some(hit) = self.spatial_grid.hit_test(
                     pos,
                     rect,
                     &self.camera,
@@ -3436,77 +3980,104 @@ impl GraphViewerApp {
         spotlight: Option<usize>,
         spotlight_neighbors: Option<&HashSet<usize>>,
         min_node_px: f32,
+        max_general: usize,
     ) -> Vec<(usize, Pos2, f32, bool)> {
         let visible_rect = rect.expand(16.0);
         let mut seen: HashSet<usize> = HashSet::new();
         let mut out: Vec<(usize, Pos2, f32, bool)> = Vec::new();
+        let mut general_added = 0usize;
 
-        let mut push_node = |idx: usize, is_priority: bool| {
+        let push_node = |seen: &mut HashSet<usize>,
+                         out: &mut Vec<(usize, Pos2, f32, bool)>,
+                         idx: usize,
+                         is_priority: bool|
+         -> bool {
             if idx >= self.nodes.len() || !node_visible[idx] || !seen.insert(idx) {
-                return;
+                return false;
             }
             let pos = self
                 .camera
                 .world_to_screen(self.layout.positions[idx], rect);
             if !visible_rect.contains(pos) {
-                return;
+                return false;
             }
             let radius = (self.radii[idx] * self.camera.zoom).clamp(min_node_px, 24.0);
             out.push((idx, pos, radius, is_priority));
+            true
         };
 
         if let Some(hov) = self.hovered_node {
-            push_node(hov, true);
+            push_node(&mut seen, &mut out, hov, true);
         }
         if let Some(sel) = self.selected_node {
             if self.hovered_node.is_none() || self.hovered_node == Some(sel) {
-                push_node(sel, true);
+                push_node(&mut seen, &mut out, sel, true);
             }
         }
         if !self.active_path_nodes.is_empty() {
-            for &idx in &self.nodes_by_degree {
-                if self.active_path_nodes.contains(&self.nodes[idx].id) {
-                    push_node(idx, true);
-                }
+            let mut path_indices: Vec<usize> = self
+                .active_path_nodes
+                .iter()
+                .filter_map(|id| self.node_index.get(id).copied())
+                .collect();
+            path_indices.sort_by(|&a, &b| self.degrees[b].cmp(&self.degrees[a]));
+            for idx in path_indices {
+                push_node(&mut seen, &mut out, idx, true);
             }
         }
         if let Some(spot) = spotlight {
             if let Some(adj) = self.neighbors.get(spot) {
                 let mut sorted_adj = adj.clone();
-                sorted_adj.sort_by(|&a, &b| self.degrees[b].cmp(&self.degrees[a]));
+                if sorted_adj.len() > 160 {
+                    sorted_adj.select_nth_unstable_by(160, |&a, &b| {
+                        self.degrees[b].cmp(&self.degrees[a])
+                    });
+                    sorted_adj.truncate(160);
+                }
+                sorted_adj.sort_unstable_by(|&a, &b| self.degrees[b].cmp(&self.degrees[a]));
                 for nidx in sorted_adj {
-                    push_node(nidx, true);
+                    push_node(&mut seen, &mut out, nidx, true);
                 }
             }
         }
         if let Some(set) = spotlight_neighbors {
-            let mut rest: Vec<usize> = set.iter().copied().collect();
-            rest.sort_by(|&a, &b| self.degrees[b].cmp(&self.degrees[a]));
-            for nidx in rest {
-                push_node(nidx, true);
+            if set.len() > seen.len() {
+                let mut rest: Vec<usize> = set
+                    .iter()
+                    .copied()
+                    .filter(|idx| !seen.contains(idx))
+                    .collect();
+                if rest.len() > 160 {
+                    rest.select_nth_unstable_by(160, |&a, &b| {
+                        self.degrees[b].cmp(&self.degrees[a])
+                    });
+                    rest.truncate(160);
+                }
+                rest.sort_unstable_by(|&a, &b| self.degrees[b].cmp(&self.degrees[a]));
+                for nidx in rest {
+                    push_node(&mut seen, &mut out, nidx, true);
+                }
             }
         }
-        for &idx in &self.nodes_by_degree {
-            push_node(idx, false);
+        if max_general > 0 {
+            for &idx in &self.nodes_by_degree {
+                if push_node(&mut seen, &mut out, idx, false) {
+                    general_added += 1;
+                    if general_added >= max_general {
+                        break;
+                    }
+                }
+            }
         }
 
         out
     }
 
-    fn paint_graph(
-        &mut self,
-        painter: &egui::Painter,
-        rect: Rect,
-        node_visible: &[bool],
-        edge_visible: &[bool],
-    ) {
-        let vis_nodes = node_visible.iter().filter(|&&v| v).count();
-        let vis_edges = self
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(ei, e)| edge_visible[*ei] && node_visible[e.src] && node_visible[e.dst])
-            .count();
+    fn paint_graph(&mut self, painter: &egui::Painter, rect: Rect, vis: &VisibilityCache) {
+        let node_visible = &vis.node_visible;
+        let edge_visible = &vis.edge_visible;
+        let vis_nodes = vis.vis_nodes;
+        let vis_edges = vis.vis_edges;
 
         let spotlight = self.hovered_node.or(self.selected_node);
         let has_path = !self.active_path_nodes.is_empty();
@@ -3518,6 +4089,17 @@ impl GraphViewerApp {
         };
 
         let spotlight_neighbors: Option<HashSet<usize>> = spotlight.map(|root_idx| {
+            if spotlight_hops == 1 {
+                let adj = self.neighbors.get(root_idx).map(Vec::as_slice).unwrap_or(&[]);
+                let mut set = HashSet::with_capacity(adj.len() + 1);
+                set.insert(root_idx);
+                for &v in adj {
+                    if node_visible.get(v).copied().unwrap_or(false) {
+                        set.insert(v);
+                    }
+                }
+                return set;
+            }
             let mut set = HashSet::new();
             set.insert(root_idx);
             let mut frontier = vec![root_idx];
@@ -3540,9 +4122,6 @@ impl GraphViewerApp {
             set
         });
 
-        let draw_priority: Vec<f32> = (0..self.nodes.len())
-            .map(|i| self.node_draw_priority(i, has_path, &spotlight_neighbors))
-            .collect();
         let min_node_px = min_node_radius_px(vis_nodes);
         let edge_half_width_px = if vis_edges > 15_000 {
             0.40
@@ -3555,47 +4134,31 @@ impl GraphViewerApp {
         };
 
         if self.use_gpu_renderer {
-            let vis_hash = visibility_hash(node_visible, edge_visible);
             let sig = GpuBuildSig {
                 geometry_rev: self.geometry_rev,
-                hovered: self.hovered_node,
-                selected: self.selected_node,
-                depth: spotlight_hops,
                 path_nodes: self.active_path_nodes.len(),
                 vis_nodes,
                 vis_edges,
-                vis_hash,
+                vis_hash: vis.vis_hash,
                 color_mode: self.color_mode,
             };
 
             if self.gpu_last_sig != Some(sig) {
                 self.gpu_version = self.gpu_version.wrapping_add(1).max(1);
+                self.gpu_rebuild_count += 1;
                 let mut gpu_edges = Vec::with_capacity(vis_edges);
                 for (ei, edge) in self.edges.iter().enumerate() {
                     if !edge_visible[ei] || !node_visible[edge.src] || !node_visible[edge.dst] {
                         continue;
                     }
-                    let is_path_edge = self.active_path_edges.contains(&(edge.src, edge.dst));
+                    let is_path_edge = has_path && self.active_path_edges.contains(&(edge.src, edge.dst));
                     let is_cycle_edge = self.color_mode == ColorMode::Cycles
                         && self.nodes[edge.src].metrics.in_cycle
                         && self.nodes[edge.dst].metrics.in_cycle;
-                    let is_spotlight_edge = if spotlight_hops <= 1 {
-                        spotlight.is_some_and(|s| s == edge.src || s == edge.dst)
-                    } else {
-                        spotlight_neighbors
-                            .as_ref()
-                            .is_some_and(|set| set.contains(&edge.src) && set.contains(&edge.dst))
-                    };
                     let color = if is_path_edge {
                         Color32::from_rgb(223, 138, 95)
                     } else if has_path {
                         dim_edge_color(vis_edges)
-                    } else if spotlight.is_some() {
-                        if is_spotlight_edge {
-                            bright_edge_color(edge.kind)
-                        } else {
-                            dim_edge_color(vis_edges)
-                        }
                     } else if is_cycle_edge {
                         Color32::from_rgba_unmultiplied(224, 108, 117, 175)
                     } else if self.color_mode == ColorMode::Cycles {
@@ -3610,6 +4173,9 @@ impl GraphViewerApp {
                     ));
                 }
 
+                let draw_priority: Vec<f32> = (0..self.nodes.len())
+                    .map(|i| self.node_draw_priority(i, has_path, &None))
+                    .collect();
                 let mut node_draw_order: Vec<usize> = (0..self.nodes.len())
                     .filter(|&i| node_visible[i])
                     .collect();
@@ -3619,25 +4185,15 @@ impl GraphViewerApp {
                 for i in node_draw_order {
                     let node = &self.nodes[i];
                     let base_color = self.node_color(node);
-                    let is_selected = self.selected_node == Some(i);
-                    let is_hovered = self.hovered_node == Some(i);
-                    let is_path_node = self.active_path_nodes.contains(&node.id);
-                    let is_lit = if has_path {
-                        is_path_node || is_hovered || is_selected
-                    } else if let Some(ref set) = spotlight_neighbors {
-                        set.contains(&i)
-                    } else {
-                        true
-                    };
-                    let fill = if is_lit {
-                        base_color
-                    } else {
+                    let fill = if has_path && !self.active_path_nodes.contains(&node.id) {
                         Color32::from_rgba_unmultiplied(
                             base_color.r(),
                             base_color.g(),
                             base_color.b(),
                             26,
                         )
+                    } else {
+                        base_color
                     };
                     gpu_nodes.push((self.layout.positions[i], self.radii[i], fill));
                 }
@@ -3670,6 +4226,7 @@ impl GraphViewerApp {
                 vis_edges,
                 min_node_px,
                 spotlight,
+                spotlight_hops,
                 has_path,
                 &spotlight_neighbors,
                 true,
@@ -3684,6 +4241,7 @@ impl GraphViewerApp {
                 vis_edges,
                 min_node_px,
                 spotlight,
+                spotlight_hops,
                 has_path,
                 &spotlight_neighbors,
                 false,
@@ -3693,7 +4251,7 @@ impl GraphViewerApp {
 
     #[allow(clippy::too_many_arguments)]
     fn paint_overlays(
-        &self,
+        &mut self,
         painter: &egui::Painter,
         rect: Rect,
         node_visible: &[bool],
@@ -3702,6 +4260,7 @@ impl GraphViewerApp {
         vis_edges: usize,
         min_node_px: f32,
         spotlight: Option<usize>,
+        spotlight_hops: usize,
         has_path: bool,
         spotlight_neighbors: &Option<HashSet<usize>>,
         gpu_already_drew_base: bool,
@@ -3711,9 +4270,6 @@ impl GraphViewerApp {
         let spotlight_active = spotlight.is_some() || has_path;
         let draw_general_arrows =
             !spotlight_active && vis_edges <= 600 && (self.camera.zoom >= 0.50 || vis_nodes <= 40);
-        let draw_priority: Vec<f32> = (0..self.nodes.len())
-            .map(|i| self.node_draw_priority(i, has_path, spotlight_neighbors))
-            .collect();
 
         let is_lit_node = |i: usize| -> bool {
             if has_path {
@@ -3728,10 +4284,8 @@ impl GraphViewerApp {
         };
 
         let is_lit_edge = |edge: &GraphEdgeIndexed| -> (bool, bool) {
-            let is_path_edge = self.active_path_edges.contains(&(edge.src, edge.dst));
-            let is_spotlight_edge = if self.filters.depth <= 1
-                || (self.hovered_node.is_some() && self.hovered_node != self.selected_node)
-            {
+            let is_path_edge = has_path && self.active_path_edges.contains(&(edge.src, edge.dst));
+            let is_spotlight_edge = if spotlight_hops <= 1 {
                 spotlight.is_some_and(|s| s == edge.src || s == edge.dst)
             } else {
                 spotlight_neighbors
@@ -3741,8 +4295,10 @@ impl GraphViewerApp {
             (is_path_edge, is_spotlight_edge)
         };
 
-        // Background edges & nodes (CPU fallback only; GPU already rendered them).
         if !gpu_already_drew_base {
+            let draw_priority: Vec<f32> = (0..self.nodes.len())
+                .map(|i| self.node_draw_priority(i, has_path, spotlight_neighbors))
+                .collect();
             let normal_width = if vis_edges > 1_000 { 0.95 } else { 1.15 };
             for (ei, edge) in self.edges.iter().enumerate() {
                 if !edge_visible[ei] || !node_visible[edge.src] || !node_visible[edge.dst] {
@@ -3839,17 +4395,25 @@ impl GraphViewerApp {
             }
         }
 
-        // Spotlight veil + crisp foreground edges & lit nodes on top of the dimmed graph.
         if spotlight_active {
-            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(9, 14, 26, 115));
+            let veil_alpha = if gpu_already_drew_base && !has_path {
+                212
+            } else {
+                115
+            };
+            painter.rect_filled(
+                rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(9, 14, 26, veil_alpha),
+            );
 
-            for (ei, edge) in self.edges.iter().enumerate() {
-                if !edge_visible[ei] || !node_visible[edge.src] || !node_visible[edge.dst] {
-                    continue;
+            let draw_fg_edge = |ei: usize, is_path_edge: bool, with_arrow: bool| {
+                if !edge_visible[ei] {
+                    return;
                 }
-                let (is_path_edge, is_spotlight_edge) = is_lit_edge(edge);
-                if !is_path_edge && !(spotlight.is_some() && !has_path && is_spotlight_edge) {
-                    continue;
+                let edge = &self.edges[ei];
+                if !node_visible[edge.src] || !node_visible[edge.dst] {
+                    return;
                 }
                 let p1 = self
                     .camera
@@ -3858,7 +4422,7 @@ impl GraphViewerApp {
                     .camera
                     .world_to_screen(self.layout.positions[edge.dst], rect);
                 if !visible_rect.contains(p1) && !visible_rect.contains(p2) {
-                    continue;
+                    return;
                 }
                 let (color, width) = if is_path_edge {
                     (Color32::from_rgb(223, 138, 95), 2.8)
@@ -3866,14 +4430,78 @@ impl GraphViewerApp {
                     (bright_edge_color(edge.kind), 2.0)
                 };
                 painter.line_segment([p1, p2], Stroke::new(width, color));
-                let dst_r = (self.radii[edge.dst] * self.camera.zoom).clamp(min_node_px, 24.0);
-                paint_arrowhead(painter, p1, p2, dst_r, color, width);
+                if with_arrow {
+                    let dst_r = (self.radii[edge.dst] * self.camera.zoom).clamp(min_node_px, 24.0);
+                    paint_arrowhead(painter, p1, p2, dst_r, color, width);
+                }
+            };
+
+            if has_path {
+                for id in &self.active_path_nodes {
+                    if let Some(&u) = self.node_index.get(id) {
+                        if let Some(inc) = self.incident_edges.get(u) {
+                            for &ei in inc {
+                                let e = &self.edges[ei];
+                                if e.src == u && self.active_path_edges.contains(&(e.src, e.dst)) {
+                                    draw_fg_edge(ei, true, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if spotlight_hops <= 1 {
+                if let Some(spot) = spotlight {
+                    if let Some(inc) = self.incident_edges.get(spot) {
+                        let with_arrow = inc.len() <= 250;
+                        for &ei in inc {
+                            draw_fg_edge(ei, false, with_arrow);
+                        }
+                    }
+                }
+            } else if let Some(ref set) = spotlight_neighbors {
+                let with_arrow = set.len() <= 250;
+                for &u in set {
+                    if let Some(inc) = self.incident_edges.get(u) {
+                        for &ei in inc {
+                            let e = &self.edges[ei];
+                            if e.src == u && set.contains(&e.dst) {
+                                draw_fg_edge(ei, false, with_arrow);
+                            }
+                        }
+                    }
+                }
             }
 
-            let mut lit_nodes: Vec<usize> = (0..self.nodes.len())
-                .filter(|&i| node_visible[i] && is_lit_node(i))
-                .collect();
-            lit_nodes.sort_by(|&a, &b| draw_priority[a].total_cmp(&draw_priority[b]));
+            let mut lit_nodes: Vec<usize> = if has_path {
+                let mut v: Vec<usize> = self
+                    .active_path_nodes
+                    .iter()
+                    .filter_map(|id| self.node_index.get(id).copied())
+                    .filter(|&i| node_visible.get(i).copied().unwrap_or(false))
+                    .collect();
+                if let Some(h) = self.hovered_node {
+                    if node_visible.get(h).copied().unwrap_or(false) && !v.contains(&h) {
+                        v.push(h);
+                    }
+                }
+                if let Some(s) = self.selected_node {
+                    if node_visible.get(s).copied().unwrap_or(false) && !v.contains(&s) {
+                        v.push(s);
+                    }
+                }
+                v
+            } else if let Some(ref set) = spotlight_neighbors {
+                set.iter()
+                    .copied()
+                    .filter(|&i| node_visible.get(i).copied().unwrap_or(false))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            lit_nodes.sort_by(|&a, &b| {
+                self.node_draw_priority(a, has_path, spotlight_neighbors)
+                    .total_cmp(&self.node_draw_priority(b, has_path, spotlight_neighbors))
+            });
             let lit_rim = Stroke::new(1.2, Color32::from_rgba_unmultiplied(9, 14, 26, 235));
             for i in lit_nodes {
                 let pos = self.camera.world_to_screen(self.layout.positions[i], rect);
@@ -3890,14 +4518,13 @@ impl GraphViewerApp {
             }
         }
 
-        // Draw cycle indicator rings in focus modes & Risk Map hover highlight.
         if self.color_mode != ColorMode::Kind && self.color_mode != ColorMode::SemanticCluster {
             let mut drawn_cycle_rings = 0usize;
-            for (i, node) in self.nodes.iter().enumerate() {
-                if !node_visible[i] || !node.metrics.in_cycle {
+            for &i in &self.cycle_nodes {
+                if i >= self.nodes.len() || !node_visible[i] {
                     continue;
                 }
-                if has_path && !self.active_path_nodes.contains(&node.id) {
+                if has_path && !self.active_path_nodes.contains(&self.nodes[i].id) {
                     continue;
                 }
                 if let Some(ref set) = spotlight_neighbors {
@@ -3937,7 +4564,6 @@ impl GraphViewerApp {
             }
         }
 
-        // Draw highlight rings for selected, hovered, path, and direct neighbor nodes.
         if let Some(ref set) = spotlight_neighbors {
             for &i in set {
                 if i >= self.nodes.len() || !node_visible[i] {
@@ -3965,8 +4591,11 @@ impl GraphViewerApp {
             }
         }
         if has_path {
-            for (i, node) in self.nodes.iter().enumerate() {
-                if !node_visible[i] || !self.active_path_nodes.contains(&node.id) {
+            for id in &self.active_path_nodes {
+                let Some(&i) = self.node_index.get(id) else {
+                    continue;
+                };
+                if !node_visible[i] {
                     continue;
                 }
                 let pos = self.camera.world_to_screen(self.layout.positions[i], rect);
@@ -3982,20 +4611,30 @@ impl GraphViewerApp {
             }
         }
 
-        // Importance-ranked, non-overlapping zoom-aware labels.
-        // During hover/selection/path spotlight, hide unrelated background labels so highlighted nodes and text stand out clearly.
+        let budget =
+            label_budget_for_zoom(self.camera.zoom * self.expand_spacing_factor().max(1.0));
+        let max_general = if spotlight_active {
+            0
+        } else {
+            budget.saturating_mul(6).max(160)
+        };
         let candidates = self.select_label_candidates(
             rect,
             node_visible,
             spotlight,
             spotlight_neighbors.as_ref(),
             min_node_px,
+            max_general,
         );
-        let budget =
-            label_budget_for_zoom(self.camera.zoom * self.expand_spacing_factor().max(1.0));
 
-        let mut placed_rects: Vec<Rect> = Vec::with_capacity(budget + 24);
+        let mut placed_rects: Vec<Rect> = Vec::with_capacity(budget + 84);
         let mut general_drawn = 0usize;
+        let mut priority_drawn = 0usize;
+        const MAX_PRIORITY_LABELS: usize = 80;
+
+        if self.label_galleys.len() > 2048 {
+            self.label_galleys.clear();
+        }
 
         for (idx, pos, radius, is_priority) in candidates {
             if spotlight_active && !is_priority {
@@ -4005,9 +4644,13 @@ impl GraphViewerApp {
                 break;
             }
             let is_focus = self.selected_node == Some(idx) || self.hovered_node == Some(idx);
+            if is_priority && !is_focus && priority_drawn >= MAX_PRIORITY_LABELS {
+                continue;
+            }
             let label_text = node_label_text(&self.nodes[idx]);
-            let (font_size, text_col, bg_col, border_stroke) = if is_focus {
+            let (style_key, font_size, text_col, bg_col, border_stroke) = if is_focus {
                 (
+                    0u8,
                     12.5,
                     Color32::from_rgb(248, 250, 252),
                     Color32::from_rgba_unmultiplied(9, 14, 26, 248),
@@ -4015,6 +4658,7 @@ impl GraphViewerApp {
                 )
             } else if spotlight_active {
                 (
+                    1u8,
                     11.5,
                     Color32::from_rgb(226, 232, 240),
                     Color32::from_rgba_unmultiplied(9, 14, 26, 242),
@@ -4022,15 +4666,37 @@ impl GraphViewerApp {
                 )
             } else {
                 (
+                    2u8,
                     11.0,
                     Color32::from_rgb(226, 232, 240),
                     Color32::from_rgba_unmultiplied(9, 14, 26, 228),
                     Stroke::new(0.8, Color32::from_rgba_unmultiplied(51, 65, 85, 160)),
                 )
             };
-            let galley =
-                painter.layout_no_wrap(label_text.to_string(), FontId::proportional(font_size), text_col);
             let text_pos = Pos2::new(pos.x, pos.y + radius + 3.5);
+            if !is_focus && !self.label_galleys.contains_key(&(idx, style_key)) {
+                let est_w = (label_text.len() as f32 * font_size * 0.48).max(font_size);
+                let est_h = font_size * 1.15;
+                let est_bg = Rect::from_center_size(
+                    Pos2::new(text_pos.x, text_pos.y + est_h * 0.5),
+                    Vec2::new(est_w + 7.0, est_h + 2.5),
+                );
+                let est_padded = est_bg.expand2(Vec2::new(7.0, 5.0));
+                if placed_rects.iter().any(|r| r.intersects(est_padded)) {
+                    continue;
+                }
+            }
+            let galley = self
+                .label_galleys
+                .entry((idx, style_key))
+                .or_insert_with(|| {
+                    painter.layout_no_wrap(
+                        label_text.to_string(),
+                        FontId::proportional(font_size),
+                        text_col,
+                    )
+                })
+                .clone();
             let bg_rect = Rect::from_center_size(
                 Pos2::new(text_pos.x, text_pos.y + galley.size().y * 0.5),
                 galley.size() + Vec2::new(7.0, 2.5),
@@ -4042,7 +4708,9 @@ impl GraphViewerApp {
             }
 
             placed_rects.push(padded);
-            if !is_priority {
+            if is_priority {
+                priority_drawn += 1;
+            } else {
                 general_drawn += 1;
             }
 
@@ -4053,13 +4721,8 @@ impl GraphViewerApp {
                 border_stroke,
                 StrokeKind::Outside,
             );
-            painter.text(
-                text_pos,
-                Align2::CENTER_TOP,
-                label_text,
-                FontId::proportional(font_size),
-                text_col,
-            );
+            let galley_pos = Pos2::new(text_pos.x - galley.size().x * 0.5, text_pos.y);
+            painter.galley(galley_pos, galley, text_col);
         }
     }
 
@@ -4763,20 +5426,9 @@ impl GraphViewerApp {
         }
     }
 
-    fn render_canvas_hud(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        node_visible: &[bool],
-        edge_visible: &[bool],
-    ) {
-        let vis_nodes = node_visible.iter().filter(|&&v| v).count();
-        let vis_edges = self
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(ei, e)| edge_visible[*ei] && node_visible[e.src] && node_visible[e.dst])
-            .count();
+    fn render_canvas_hud(&mut self, ui: &mut egui::Ui, rect: Rect, vis: &VisibilityCache) {
+        let vis_nodes = vis.vis_nodes;
+        let vis_edges = vis.vis_edges;
 
         let hud_fill = Color32::from_rgba_unmultiplied(17, 24, 39, 228);
         let hud_stroke = Stroke::new(1.0, Color32::from_rgb(51, 65, 85));
@@ -5134,6 +5786,7 @@ impl GraphViewerApp {
         }
         if let Some(set) = new_selection {
             self.risk_map_selection = Some(set);
+            self.risk_rev = self.risk_rev.wrapping_add(1);
             self.needs_fit = true;
             self.bump_geometry();
         }
@@ -5146,6 +5799,534 @@ impl GraphViewerApp {
             }
         }
     }
+
+    fn trigger_screenshot(&self, ctx: &egui::Context, path: String) {
+        use std::sync::atomic::Ordering;
+        self.screenshot_in_flight.store(true, Ordering::SeqCst);
+        let flag = Arc::clone(&self.screenshot_in_flight);
+        let wake = ctx.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+            egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                let w = image.resolution()[0];
+                let h = image.resolution()[1];
+                match save_color_image_png(&path, &image) {
+                    Ok(()) => emit_json_event(serde_json::json!({
+                        "event": "screenshot_saved",
+                        "path": path,
+                        "width": w,
+                        "height": h,
+                    })),
+                    Err(err) => emit_json_event(serde_json::json!({
+                        "event": "screenshot_error",
+                        "path": path,
+                        "error": err.to_string(),
+                    })),
+                }
+                flag.store(false, Ordering::SeqCst);
+                wake.request_repaint();
+            }),
+        ));
+    }
+
+    fn emit_status_event(&self) {
+        let stats = percentile_stats(&self.recent_frame_ms);
+        emit_json_event(serde_json::json!({
+            "event": "status",
+            "repo": self.selected_repo,
+            "loading": self.loading,
+            "layout_running": self.layout.running,
+            "nodes": self.nodes.len(),
+            "base_nodes": self.base_node_count,
+            "edges": self.edges.len(),
+            "uncovered": self.uncovered_count,
+            "selected_node": self.selected_node_id(),
+            "hovered_node": self.hovered_node.and_then(|i| self.nodes.get(i)).map(|n| n.id.as_str()),
+            "zoom": self.camera.zoom,
+            "use_gpu": self.use_gpu_renderer,
+            "snapshot_ready": self.snapshot_ready_repo.is_some() && self.snapshot_ready_repo == self.selected_repo,
+            "gpu_rebuilds": self.gpu_rebuild_count,
+            "frame_count": self.frame_count,
+            "last_load_ms": round2(self.last_load_ms),
+            "frame_ms": stats,
+        }));
+    }
+
+    fn prepare_benchmarks_pre_frame(&mut self, ctx: &egui::Context) {
+        self.simulated_hover_pos = None;
+        if self.loading || self.nodes.is_empty() {
+            if self.hover_bench.is_some()
+                || self.zoom_bench.is_some()
+                || self.stress_click.is_some()
+            {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        if let Some(ref mut hb) = self.hover_bench {
+            if hb.targets.is_empty() {
+                hb.targets = self
+                    .nodes_by_degree
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < self.base_node_count)
+                    .collect();
+            }
+            if hb.index < hb.samples && !hb.targets.is_empty() {
+                let node_idx = hb.targets[hb.index % hb.targets.len()];
+                if let Some(&world) = self.layout.positions.get(node_idx) {
+                    let screen = self.camera.world_to_screen(world, self.last_canvas_rect);
+                    self.simulated_hover_pos = Some(screen);
+                }
+            }
+        }
+
+        if let Some(ref mut zb) = self.zoom_bench {
+            if zb.index < zb.steps {
+                let half = zb.steps / 2;
+                let factor = if zb.index < half { 1.045 } else { 1.0 / 1.045 };
+                let center = self.last_canvas_rect.center();
+                self.auto_fit_layout = false;
+                self.is_interacting = true;
+                self.camera.zoom_at(center, self.last_canvas_rect, factor);
+            }
+        }
+
+        let mut click_next: Option<(usize, Option<String>)> = None;
+        if let Some(ref mut st) = self.stress_click {
+            if !st.initialized {
+                let mut files: Vec<usize> = (0..self.base_node_count)
+                    .filter(|&i| self.nodes[i].kind == NodeKind::File)
+                    .collect();
+                if let Some(max_f) = st.max_files {
+                    files.truncate(max_f);
+                }
+                st.file_indices = files;
+                st.initialized = true;
+                st.started_at = Instant::now();
+                st.gpu_rebuilds_start = self.gpu_rebuild_count;
+                emit_json_event(serde_json::json!({
+                    "event": "stress_start",
+                    "total_files": st.file_indices.len(),
+                    "nodes": self.nodes.len(),
+                    "edges": self.edges.len(),
+                }));
+            }
+            if st.in_flight.is_none()
+                && !self
+                    .screenshot_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                && st.next_pos < st.file_indices.len()
+            {
+                let idx = st.file_indices[st.next_pos];
+                let shot_path = st.screenshot_path_for(st.next_pos);
+                click_next = Some((idx, shot_path));
+            }
+        }
+
+        if let Some((idx, shot_path)) = click_next {
+            let t0 = Instant::now();
+            self.select_node_index(idx);
+            let click_sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let connections_ms = self.last_selection_connections_instant.then_some(0.0);
+            if let Some(ref mut st) = self.stress_click {
+                st.in_flight = Some(StressInFlight {
+                    clicked_at: t0,
+                    click_sync_ms,
+                    connections_ms,
+                    details_ms: None,
+                    merge_ms: 0.0,
+                    uncovered_added: 0,
+                    frames_waited: 0,
+                    pending_shot: shot_path,
+                });
+            }
+        }
+    }
+
+    fn finish_benchmarks_post_frame(&mut self, ctx: &egui::Context, frame_ms: f64) {
+        if let Some(mut hb) = self.hover_bench.take() {
+            if !self.loading && !self.nodes.is_empty() {
+                hb.frame_ms.push(frame_ms);
+                hb.hit_test_us.push(self.last_hit_test_us);
+                if self.hovered_node.is_some() {
+                    hb.hits += 1;
+                }
+                hb.index += 1;
+            }
+            if hb.index >= hb.samples {
+                let rebuilds = self.gpu_rebuild_count.saturating_sub(hb.gpu_rebuilds_start);
+                self.simulated_hover_pos = None;
+                self.hovered_node = None;
+                emit_json_event(serde_json::json!({
+                    "event": "hover_bench",
+                    "samples": hb.frame_ms.len(),
+                    "hits": hb.hits,
+                    "gpu_rebuilds": rebuilds,
+                    "frame_ms": percentile_stats(&hb.frame_ms),
+                    "hit_test_us": percentile_stats(&hb.hit_test_us),
+                }));
+            } else {
+                self.hover_bench = Some(hb);
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some(mut zb) = self.zoom_bench.take() {
+            if !self.loading && !self.nodes.is_empty() {
+                zb.frame_ms.push(frame_ms);
+                zb.index += 1;
+            }
+            if zb.index >= zb.steps {
+                let rebuilds = self.gpu_rebuild_count.saturating_sub(zb.gpu_rebuilds_start);
+                emit_json_event(serde_json::json!({
+                    "event": "zoom_bench",
+                    "steps": zb.frame_ms.len(),
+                    "gpu_rebuilds": rebuilds,
+                    "frame_ms": percentile_stats(&zb.frame_ms),
+                }));
+            } else {
+                self.zoom_bench = Some(zb);
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some(mut st) = self.stress_click.take() {
+            if !st.initialized {
+                self.stress_click = Some(st);
+                ctx.request_repaint();
+                return;
+            }
+            st.frame_ms.push(frame_ms);
+            let mut request_shot: Option<String> = None;
+            let mut completed_step = false;
+            if let Some(ref mut inflight) = st.in_flight {
+                inflight.frames_waited += 1;
+                let elapsed = inflight.clicked_at.elapsed();
+                let timed_out = elapsed > Duration::from_secs(5);
+                let conn_ready = !st.wait_connections || inflight.connections_ms.is_some() || timed_out;
+                let det_ready = !st.wait_details || inflight.details_ms.is_some() || timed_out;
+                if conn_ready && det_ready {
+                    if let Some(path) = inflight.pending_shot.take() {
+                        request_shot = Some(path);
+                    } else if !self
+                        .screenshot_in_flight
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        completed_step = true;
+                    }
+                }
+            }
+            if let Some(path) = request_shot {
+                self.trigger_screenshot(ctx, path);
+            }
+            if completed_step {
+                if let Some(inflight) = st.in_flight.take() {
+                    st.click_sync_ms.push(inflight.click_sync_ms);
+                    if let Some(c) = inflight.connections_ms {
+                        st.connections_ms.push(c);
+                    } else {
+                        st.connection_timeouts += 1;
+                    }
+                    if let Some(d) = inflight.details_ms {
+                        st.details_ms.push(d);
+                    } else if st.wait_details {
+                        st.detail_timeouts += 1;
+                    }
+                    st.merge_ms.push(inflight.merge_ms);
+                    st.total_uncovered_added += inflight.uncovered_added;
+                    st.next_pos += 1;
+                    if st.next_pos % 200 == 0 && st.next_pos < st.file_indices.len() {
+                        emit_json_event(serde_json::json!({
+                            "event": "stress_progress",
+                            "clicked": st.next_pos,
+                            "total": st.file_indices.len(),
+                            "elapsed_s": round2(st.started_at.elapsed().as_secs_f64()),
+                            "gpu_rebuilds": self.gpu_rebuild_count.saturating_sub(st.gpu_rebuilds_start),
+                        }));
+                    }
+                }
+            }
+
+            if st.next_pos >= st.file_indices.len()
+                && st.in_flight.is_none()
+                && !self
+                    .screenshot_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let total_s = st.started_at.elapsed().as_secs_f64();
+                let rebuilds = self.gpu_rebuild_count.saturating_sub(st.gpu_rebuilds_start);
+                emit_json_event(serde_json::json!({
+                    "event": "stress_done",
+                    "files_clicked": st.next_pos,
+                    "total_s": round2(total_s),
+                    "files_per_sec": round2(if total_s > 0.0 { st.next_pos as f64 / total_s } else { 0.0 }),
+                    "gpu_rebuilds": rebuilds,
+                    "total_uncovered_added": st.total_uncovered_added,
+                    "connection_timeouts": st.connection_timeouts,
+                    "detail_timeouts": st.detail_timeouts,
+                    "click_sync_ms": percentile_stats(&st.click_sync_ms),
+                    "connections_ms": percentile_stats(&st.connections_ms),
+                    "details_ms": percentile_stats(&st.details_ms),
+                    "merge_ms": percentile_stats(&st.merge_ms),
+                    "frame_ms": percentile_stats(&st.frame_ms),
+                }));
+            } else {
+                self.stress_click = Some(st);
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+struct HoverBenchState {
+    samples: usize,
+    index: usize,
+    targets: Vec<usize>,
+    frame_ms: Vec<f64>,
+    hit_test_us: Vec<f64>,
+    hits: usize,
+    gpu_rebuilds_start: u64,
+}
+
+impl HoverBenchState {
+    fn new(samples: usize, gpu_rebuilds_start: u64) -> Self {
+        Self {
+            samples,
+            index: 0,
+            targets: Vec::new(),
+            frame_ms: Vec::with_capacity(samples),
+            hit_test_us: Vec::with_capacity(samples),
+            hits: 0,
+            gpu_rebuilds_start,
+        }
+    }
+}
+
+struct ZoomBenchState {
+    steps: usize,
+    index: usize,
+    frame_ms: Vec<f64>,
+    gpu_rebuilds_start: u64,
+}
+
+impl ZoomBenchState {
+    fn new(steps: usize, gpu_rebuilds_start: u64) -> Self {
+        Self {
+            steps,
+            index: 0,
+            frame_ms: Vec::with_capacity(steps),
+            gpu_rebuilds_start,
+        }
+    }
+}
+
+struct StressInFlight {
+    clicked_at: Instant,
+    click_sync_ms: f64,
+    connections_ms: Option<f64>,
+    details_ms: Option<f64>,
+    merge_ms: f64,
+    uncovered_added: usize,
+    frames_waited: usize,
+    pending_shot: Option<String>,
+}
+
+struct StressClickState {
+    max_files: Option<usize>,
+    wait_details: bool,
+    wait_connections: bool,
+    screenshot_dir: Option<String>,
+    screenshot_every: Option<usize>,
+    initialized: bool,
+    file_indices: Vec<usize>,
+    next_pos: usize,
+    in_flight: Option<StressInFlight>,
+    started_at: Instant,
+    gpu_rebuilds_start: u64,
+    click_sync_ms: Vec<f64>,
+    connections_ms: Vec<f64>,
+    details_ms: Vec<f64>,
+    merge_ms: Vec<f64>,
+    frame_ms: Vec<f64>,
+    total_uncovered_added: usize,
+    connection_timeouts: usize,
+    detail_timeouts: usize,
+}
+
+impl StressClickState {
+    fn new(
+        max_files: Option<usize>,
+        wait_details: bool,
+        wait_connections: bool,
+        screenshot_dir: Option<String>,
+        screenshot_every: Option<usize>,
+        gpu_rebuilds_start: u64,
+    ) -> Self {
+        Self {
+            max_files,
+            wait_details,
+            wait_connections,
+            screenshot_dir,
+            screenshot_every,
+            initialized: false,
+            file_indices: Vec::new(),
+            next_pos: 0,
+            in_flight: None,
+            started_at: Instant::now(),
+            gpu_rebuilds_start,
+            click_sync_ms: Vec::new(),
+            connections_ms: Vec::new(),
+            details_ms: Vec::new(),
+            merge_ms: Vec::new(),
+            frame_ms: Vec::new(),
+            total_uncovered_added: 0,
+            connection_timeouts: 0,
+            detail_timeouts: 0,
+        }
+    }
+
+    fn mark_details_received(&mut self) {
+        if let Some(ref mut inflight) = self.in_flight {
+            if inflight.details_ms.is_none() {
+                inflight.details_ms = Some(inflight.clicked_at.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    fn mark_connections_received(&mut self, merge_ms: f64, uncovered_added: usize) {
+        if let Some(ref mut inflight) = self.in_flight {
+            if inflight.connections_ms.is_none() {
+                inflight.connections_ms =
+                    Some(inflight.clicked_at.elapsed().as_secs_f64() * 1000.0);
+                inflight.merge_ms = merge_ms;
+                inflight.uncovered_added = uncovered_added;
+            }
+        }
+    }
+
+    fn screenshot_path_for(&self, pos: usize) -> Option<String> {
+        let dir = self.screenshot_dir.as_deref()?;
+        let every = self.screenshot_every.unwrap_or(0);
+        if every == 0 {
+            return None;
+        }
+        if pos == 0 || pos.is_multiple_of(every) {
+            Some(format!("{dir}/stress_{pos:04}.png"))
+        } else {
+            None
+        }
+    }
+}
+
+fn hash_string_set(set: &HashSet<String>) -> u64 {
+    let mut acc = (set.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for s in set {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for b in s.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        acc ^= h.rotate_left(7);
+    }
+    acc
+}
+
+fn emit_json_event(val: serde_json::Value) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{val}");
+    let _ = out.flush();
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn percentile_stats(samples: &[f64]) -> serde_json::Value {
+    if samples.is_empty() {
+        return serde_json::json!({
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "max": 0.0,
+        });
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let mean = sorted.iter().sum::<f64>() / n as f64;
+    let pct = |p: f64| -> f64 {
+        let idx = (((n - 1) as f64) * p).round() as usize;
+        sorted[idx.min(n - 1)]
+    };
+    serde_json::json!({
+        "count": n,
+        "mean": round2(mean),
+        "p50": round2(pct(0.50)),
+        "p95": round2(pct(0.95)),
+        "p99": round2(pct(0.99)),
+        "max": round2(sorted[n - 1]),
+    })
+}
+
+fn save_color_image_png(path: &str, image: &egui::ColorImage) -> std::io::Result<()> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let width = image.resolution()[0] as u32;
+    let height = image.resolution()[1] as u32;
+    let pixels = image.pixels();
+    let mut raw = Vec::with_capacity((height as usize) * (1 + (width as usize) * 4));
+    for y in 0..height as usize {
+        raw.push(0u8);
+        let row = &pixels[y * width as usize..(y + 1) * width as usize];
+        for px in row {
+            raw.extend_from_slice(&px.to_array());
+        }
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw)?;
+    let compressed = encoder.finish()?;
+
+    let mut png = Vec::with_capacity(compressed.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &compressed);
+    write_png_chunk(&mut png, b"IEND", &[]);
+
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, png)
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in kind.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
 impl eframe::App for GraphViewerApp {

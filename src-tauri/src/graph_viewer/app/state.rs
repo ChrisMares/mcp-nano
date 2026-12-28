@@ -350,6 +350,19 @@ impl FilterState {
         self.show_calls || self.show_imports || self.show_extends
     }
 
+    pub fn node_mask(&self) -> [bool; 4] {
+        [
+            self.show_files,
+            self.show_classes,
+            self.show_functions,
+            self.show_components,
+        ]
+    }
+
+    pub fn edge_mask(&self) -> [bool; 3] {
+        [self.show_calls, self.show_imports, self.show_extends]
+    }
+
     pub fn selected_node_kind_groups(&self) -> Vec<Vec<NodeKind>> {
         let mut groups = Vec::new();
         if self.show_files {
@@ -386,6 +399,28 @@ impl FilterState {
             kinds.extend(EdgeCategory::Extends.edge_kinds());
         }
         kinds
+    }
+
+    pub fn enable_for_prepared(
+        &mut self,
+        nodes: &[crate::services::graph::GraphNode],
+        edges: &[(usize, usize, EdgeKind)],
+    ) {
+        for node in nodes {
+            match NodeCategory::from_kind(node.kind) {
+                NodeCategory::Files => self.show_files = true,
+                NodeCategory::Classes => self.show_classes = true,
+                NodeCategory::Functions => self.show_functions = true,
+                NodeCategory::Components => self.show_components = true,
+            }
+        }
+        for &(_, _, kind) in edges {
+            match EdgeCategory::from_kind(kind) {
+                EdgeCategory::Calls => self.show_calls = true,
+                EdgeCategory::Imports => self.show_imports = true,
+                EdgeCategory::Extends => self.show_extends = true,
+            }
+        }
     }
 
     pub fn enable_for_subgraph(&mut self, subgraph: &Subgraph) {
@@ -432,14 +467,65 @@ pub struct GraphEdgeIndexed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuBuildSig {
     pub geometry_rev: u64,
-    pub hovered: Option<usize>,
-    pub selected: Option<usize>,
-    pub depth: usize,
     pub path_nodes: usize,
     pub vis_nodes: usize,
     pub vis_edges: usize,
     pub vis_hash: u64,
     pub color_mode: ColorMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilitySig {
+    pub graph_rev: u64,
+    pub show_files: bool,
+    pub show_classes: bool,
+    pub show_functions: bool,
+    pub show_components: bool,
+    pub show_calls: bool,
+    pub show_imports: bool,
+    pub show_extends: bool,
+    pub hide_unconnected: bool,
+    pub search_query: String,
+    pub thresholds: MetricThresholds,
+    pub ext_rev: u64,
+    pub risk_rev: u64,
+    pub path_rev: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct VisibilityCache {
+    pub sig: Option<VisibilitySig>,
+    pub pinned_selected: Option<usize>,
+    pub node_matches: Vec<bool>,
+    pub node_visible: Vec<bool>,
+    pub edge_visible: Vec<bool>,
+    pub vis_nodes: usize,
+    pub vis_edges: usize,
+    pub vis_hash: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotListSig {
+    pub vis_hash: u64,
+    pub base_node_count: usize,
+    pub hot_list_sort: HotListSort,
+    pub focus_preset: FocusPreset,
+    pub color_mode: ColorMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct HotListEntry {
+    pub idx: usize,
+    pub name: String,
+    pub color: Color32,
+    pub badge: String,
+    pub badge_color: Option<Color32>,
+}
+
+#[derive(Debug, Default)]
+pub struct HotListCache {
+    pub sig: Option<HotListSig>,
+    pub entries: Vec<HotListEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
