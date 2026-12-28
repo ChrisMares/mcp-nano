@@ -15,6 +15,7 @@ import { Loader2, Trash2, Plus, Cable, ArrowRight } from "lucide-react";
 import PageHead from "@/components/shared/PageHead";
 import ExpandableCard from "@/components/mcp/ExpandableCard";
 import ToolWizard from "@/components/mcp/ToolWizard";
+import ToolSourcesSummary from "@/components/mcp/ToolSourcesSummary";
 import NumberStepper from "@/components/ui/NumberStepper";
 import type { McpServer, ToolDefinition, ToolFormData, ToolPayload } from "@/types/mcp";
 import { toolFormToPayload, toolToFormData, DEFAULT_MAX_CHUNK_LIMIT } from "@/types/mcp";
@@ -288,36 +289,43 @@ const McpManage: React.FC = () => {
                                 <span className={tool.active ? "text-success" : ""}>{tool.active ? "Active" : "Inactive"}</span>
                               </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <div className="flex items-center gap-1">
-                                <span className="text-xs text-muted-foreground">Max Chunks</span>
-                                <NumberStepper
-                                  size="sm"
-                                  value={tool.max_chunk_limit ?? DEFAULT_MAX_CHUNK_LIMIT}
-                                  onChange={(value) => handleUpdateMaxChunkLimit(tool, value)}
-                                  min={1}
-                                  max={50}
-                                  disabled={savingMaxChunkToolId === tool.id}
-                                />
+                            <div className="flex flex-col items-end gap-1.5 shrink-0">
+                              <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1">
+                                  <span className="text-xs text-muted-foreground">Max Chunks</span>
+                                  <NumberStepper
+                                    size="sm"
+                                    value={tool.max_chunk_limit ?? DEFAULT_MAX_CHUNK_LIMIT}
+                                    onChange={(value) => handleUpdateMaxChunkLimit(tool, value)}
+                                    min={1}
+                                    max={50}
+                                    disabled={savingMaxChunkToolId === tool.id}
+                                  />
+                                </div>
+                                <button
+                                  onClick={() => handleToggleToolActive(tool)}
+                                  className={`${btnSecondary} px-3 py-1.5 text-xs`}
+                                >
+                                  {tool.active ? "Disable" : "Enable"}
+                                </button>
+                                <button
+                                  onClick={() => { setSelectedTool(tool); setManageMode("edit"); }}
+                                  className={`${btnSecondary} px-3 py-1.5 text-xs`}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteToolById(tool.id)}
+                                  className={`${btnDeleteSmall} px-3 py-1.5 text-xs`}
+                                >
+                                  Delete
+                                </button>
                               </div>
-                              <button
-                                onClick={() => handleToggleToolActive(tool)}
-                                className={`${btnSecondary} px-3 py-1.5 text-xs`}
-                              >
-                                {tool.active ? "Disable" : "Enable"}
-                              </button>
-                              <button
-                                onClick={() => { setSelectedTool(tool); setManageMode("edit"); }}
-                                className={`${btnSecondary} px-3 py-1.5 text-xs`}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                onClick={() => handleDeleteToolById(tool.id)}
-                                className={`${btnDeleteSmall} px-3 py-1.5 text-xs`}
-                              >
-                                Delete
-                              </button>
+                              <ToolSourcesSummary
+                                tool={tool}
+                                websiteOptions={websiteOptions}
+                                groupOptions={groupOptions}
+                              />
                             </div>
                           </div>
                         </div>

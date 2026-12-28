@@ -57,8 +57,6 @@ const UploadFiles: React.FC = () => {
   const [websiteDepth, setWebsiteDepth] = useState<number>(1);
   const [websiteSameDomainOnly, setWebsiteSameDomainOnly] = useState<boolean>(true);
   const [websiteRenderJavascript, setWebsiteRenderJavascript] = useState<boolean>(false);
-  const [websiteChunkSize, setWebsiteChunkSize] = useState<number>(448);
-  const [websiteChunkOverlap, setWebsiteChunkOverlap] = useState<number>(50);
   const [websiteUrls, setWebsiteUrls] = useState<string[]>([]);
   const [websiteCrawlError, setWebsiteCrawlError] = useState<boolean>(false);
   const [websiteEmbedError, setWebsiteEmbedError] = useState<string | null>(null);
@@ -169,7 +167,7 @@ const UploadFiles: React.FC = () => {
     async (urls: string[]) => {
       setWebsiteEmbedError(null);
       try {
-        const res = await embedWebsite(urls, urlToGroupName(websiteUrl), websiteRenderJavascript, websiteChunkSize, websiteChunkOverlap);
+        const res = await embedWebsite(urls, urlToGroupName(websiteUrl), websiteRenderJavascript);
         const jobId = res.job_id;
         websiteEmbedJobIdRef.current = jobId;
         setWebsiteEmbedJobId(jobId);
@@ -184,7 +182,7 @@ const UploadFiles: React.FC = () => {
         setWebsiteEmbedError(`Failed to start website embedding: ${errorMessage(err)}`);
       }
     },
-    [websiteUrl, websiteRenderJavascript, websiteChunkSize, websiteChunkOverlap, trackQueuedJob],
+    [websiteUrl, websiteRenderJavascript, trackQueuedJob],
   );
 
   // Fetch repo names when codebase is selected
@@ -359,8 +357,6 @@ const UploadFiles: React.FC = () => {
             depth={websiteDepth}
             sameDomainOnly={websiteSameDomainOnly}
             renderJavascript={websiteRenderJavascript}
-            chunkSize={websiteChunkSize}
-            chunkOverlap={websiteChunkOverlap}
             isCrawling={websiteCrawling}
             crawlCurrentUrl={crawlCurrentUrl}
             crawlFoundCount={crawlFoundCount}
@@ -368,8 +364,6 @@ const UploadFiles: React.FC = () => {
             onDepthChange={setWebsiteDepth}
             onSameDomainChange={setWebsiteSameDomainOnly}
             onRenderJavascriptChange={setWebsiteRenderJavascript}
-            onChunkSizeChange={setWebsiteChunkSize}
-            onChunkOverlapChange={setWebsiteChunkOverlap}
             onCancelCrawl={handleCancelCrawl}
             onBack={handleWebsiteBack}
             onNext={handleWebsiteSubmit}

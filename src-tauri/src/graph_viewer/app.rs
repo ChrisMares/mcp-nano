@@ -915,6 +915,12 @@ impl GraphViewerApp {
         if self.selected_node.is_some_and(|s| s >= self.nodes.len()) {
             self.selected_node = None;
         }
+        if self
+            .expanded_hot_node
+            .is_some_and(|expanded| expanded >= self.nodes.len())
+        {
+            self.expanded_hot_node = None;
+        }
         self.bump_geometry();
     }
 
@@ -1328,6 +1334,22 @@ impl GraphViewerApp {
                     });
                 }
             }
+        }
+    }
+
+    fn focus_selected_node(&mut self, min_zoom: f32) {
+        let Some(sel) = self.selected_node else {
+            return;
+        };
+        if self.canvas_mode == CanvasMode::Flow {
+            if let Some(node) = self.nodes.get(sel) {
+                self.flow_root = Some(node.id.clone());
+                self.flow_needs_fit = true;
+            }
+        } else if let Some(&pos) = self.layout.positions.get(sel) {
+            self.camera.center = pos;
+            self.camera.zoom = self.camera.zoom.max(min_zoom);
+            self.auto_fit_layout = false;
         }
     }
 
@@ -1857,7 +1879,7 @@ impl GraphViewerApp {
 
         let expanded_connections: Vec<(usize, String, String, Color32, &'static str)> =
             if let Some(exp_idx) = self.expanded_hot_node {
-                if self.selected_node == Some(exp_idx) {
+                if exp_idx < self.nodes.len() {
                     let mut edge_kind_by_nbr: HashMap<usize, EdgeKind> = HashMap::new();
                     for e in &self.edges {
                         if e.src == exp_idx {
@@ -1904,6 +1926,7 @@ impl GraphViewerApp {
         let mut ext_filter_changed = false;
         let mut slider_dragging = false;
         let mut clicked_hot_idx: Option<usize> = None;
+        let mut toggled_hot_arrow_idx: Option<usize> = None;
         let mut clicked_conn_idx: Option<usize> = None;
 
         let repo_extensions: Vec<(String, usize)> = self
@@ -1925,7 +1948,8 @@ impl GraphViewerApp {
             });
 
         egui::Panel::left("graph_filters")
-            .exact_size(246.0)
+            .default_size(270.0)
+            .size_range(246.0..=420.0)
             .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::same(12)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2273,7 +2297,7 @@ impl GraphViewerApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("HOTTEST NODES").strong().size(11.5))
                         .on_hover_text(
-                            "Top visible nodes ranked by the selected metric. Click any row to focus and inspect it.",
+                            "Top visible nodes ranked by the selected metric. Click a row to focus and inspect it, or use the arrow to expand connections.",
                         );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("hot_list_sort_selector")
@@ -2305,16 +2329,17 @@ impl GraphViewerApp {
                         .show(ui, |ui| {
                             for (idx, name, tooltip, color, badge, badge_color) in &hottest {
                                 let is_sel = self.selected_node == Some(*idx);
-                                let is_expanded =
-                                    is_sel && self.expanded_hot_node == Some(*idx);
+                                let is_expanded = self.expanded_hot_node == Some(*idx);
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
                                     let arrow = if is_expanded { "v" } else { ">" };
                                     let arrow_resp = ui
                                         .add(
-                                            egui::Label::new(
+                                            egui::Button::new(
                                                 RichText::new(arrow).weak().size(10.0),
                                             )
-                                            .sense(Sense::click()),
+                                            .frame(false)
+                                            .min_size(Vec2::splat(16.0)),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(if is_expanded {
@@ -2323,33 +2348,43 @@ impl GraphViewerApp {
                                             "Expand connections"
                                         });
                                     if arrow_resp.clicked() {
-                                        clicked_hot_idx = Some(*idx);
+                                        toggled_hot_arrow_idx = Some(*idx);
                                     }
                                     let (dot_rect, _) =
                                         ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                                     ui.painter()
                                         .circle_filled(dot_rect.center(), 3.5, *color);
 
-                                    let short_name = truncate_chars(name, 16);
-                                    let resp = ui
-                                        .selectable_label(
-                                            is_sel,
-                                            RichText::new(short_name).size(11.5),
-                                        )
-                                        .on_hover_text(tooltip);
-                                    if resp.clicked() {
-                                        clicked_hot_idx = Some(*idx);
-                                    }
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let mut rt = RichText::new(badge).size(10.5);
-                                        if let Some(c) = badge_color {
-                                            rt = rt.color(*c).strong();
-                                        } else {
-                                            rt = rt.weak();
-                                        }
-                                        ui.label(rt);
-                                    });
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            let mut rt = RichText::new(badge).size(10.5);
+                                            if let Some(c) = badge_color {
+                                                rt = rt.color(*c).strong();
+                                            } else {
+                                                rt = rt.weak();
+                                            }
+                                            ui.label(rt);
+                                            ui.with_layout(
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    let resp = ui
+                                                        .add(
+                                                            egui::Button::selectable(
+                                                                is_sel,
+                                                                RichText::new(name.as_str())
+                                                                    .size(11.5),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(tooltip);
+                                                    if resp.clicked() {
+                                                        clicked_hot_idx = Some(*idx);
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
                                 });
 
                                 if is_expanded {
@@ -2371,24 +2406,13 @@ impl GraphViewerApp {
                                                 expanded_connections.iter().take(40)
                                             {
                                                 ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
                                                     let (dr, _) = ui.allocate_exact_size(
                                                         Vec2::splat(7.0),
                                                         Sense::hover(),
                                                     );
                                                     ui.painter()
                                                         .circle_filled(dr.center(), 3.0, *ccolor);
-                                                    let resp = ui
-                                                        .selectable_label(
-                                                            false,
-                                                            RichText::new(truncate_chars(
-                                                                cname, 15,
-                                                            ))
-                                                            .size(11.0),
-                                                        )
-                                                        .on_hover_text(ctip);
-                                                    if resp.clicked() {
-                                                        clicked_conn_idx = Some(*cidx);
-                                                    }
                                                     ui.with_layout(
                                                         Layout::right_to_left(Align::Center),
                                                         |ui| {
@@ -2396,6 +2420,26 @@ impl GraphViewerApp {
                                                                 RichText::new(*ctag)
                                                                     .weak()
                                                                     .size(9.5),
+                                                            );
+                                                            ui.with_layout(
+                                                                Layout::left_to_right(Align::Center),
+                                                                |ui| {
+                                                                    let resp = ui
+                                                                        .add(
+                                                                            egui::Button::selectable(
+                                                                                false,
+                                                                                RichText::new(
+                                                                                    cname.as_str(),
+                                                                                )
+                                                                                .size(11.0),
+                                                                            )
+                                                                            .truncate(),
+                                                                        )
+                                                                        .on_hover_text(ctip);
+                                                                    if resp.clicked() {
+                                                                        clicked_conn_idx = Some(*cidx);
+                                                                    }
+                                                                },
                                                             );
                                                         },
                                                     );
@@ -2419,40 +2463,19 @@ impl GraphViewerApp {
                 }
             });
 
-        if let Some(idx) = clicked_hot_idx {
-            if self.selected_node == Some(idx) && self.expanded_hot_node == Some(idx) {
+        if let Some(idx) = toggled_hot_arrow_idx {
+            if self.expanded_hot_node == Some(idx) {
                 self.expanded_hot_node = None;
             } else {
                 self.expanded_hot_node = Some(idx);
-                self.select_node_index(idx);
-                if let Some(sel) = self.selected_node {
-                    if self.canvas_mode == CanvasMode::Flow {
-                        if let Some(node) = self.nodes.get(sel) {
-                            self.flow_root = Some(node.id.clone());
-                            self.flow_needs_fit = true;
-                        }
-                    } else if let Some(&pos) = self.layout.positions.get(sel) {
-                        self.camera.center = pos;
-                        self.camera.zoom = self.camera.zoom.max(0.35);
-                        self.auto_fit_layout = false;
-                    }
-                }
             }
+        }
+        if let Some(idx) = clicked_hot_idx {
+            self.select_node_index(idx);
+            self.focus_selected_node(0.35);
         } else if let Some(cidx) = clicked_conn_idx {
             self.select_node_index(cidx);
-            self.expanded_hot_node = self.selected_node;
-            if let Some(sel) = self.selected_node {
-                if self.canvas_mode == CanvasMode::Flow {
-                    if let Some(node) = self.nodes.get(sel) {
-                        self.flow_root = Some(node.id.clone());
-                        self.flow_needs_fit = true;
-                    }
-                } else if let Some(&pos) = self.layout.positions.get(sel) {
-                    self.camera.center = pos;
-                    self.camera.zoom = self.camera.zoom.max(0.45);
-                    self.auto_fit_layout = false;
-                }
-            }
+            self.focus_selected_node(0.45);
         }
 
         if !prev.show_files && self.filters.show_files && !self.filters.show_imports {
@@ -4127,11 +4150,23 @@ impl GraphViewerApp {
                 }
 
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                let geometry_before = self.geometry_rev;
+                let flow_root_before = self.flow_root.clone();
                 self.handle_flow_input(ui, rect, &response);
+
+                let mut vis_nodes = node_visible.iter().filter(|&&v| v).count();
+                if self.geometry_rev != geometry_before || self.flow_root != flow_root_before {
+                    let (node_visible, edge_visible) = self.compute_visibility();
+                    vis_nodes = node_visible.iter().filter(|&&v| v).count();
+                    self.ensure_flow_layout(&node_visible, &edge_visible);
+                }
+                if self.flow_needs_fit && rect.width() > 10.0 && rect.height() > 10.0 {
+                    self.fit_flow_view(rect);
+                    self.flow_needs_fit = false;
+                }
 
                 let painter = ui.painter_at(rect);
                 self.paint_flow_graph(&painter, rect);
-                let vis_nodes = node_visible.iter().filter(|&&v| v).count();
                 self.render_canvas_banners(ui, rect, vis_nodes);
                 self.render_flow_hud(ui, rect);
             });
@@ -4139,8 +4174,9 @@ impl GraphViewerApp {
 
     fn handle_flow_input(&mut self, ui: &egui::Ui, rect: Rect, response: &egui::Response) {
         let pointer_pos = response.hover_pos();
-        self.hovered_node =
-            pointer_pos.and_then(|pos| hit_test_flow_node(pos, rect, &self.flow_camera, &self.flow_layout));
+        self.hovered_node = pointer_pos
+            .and_then(|pos| hit_test_flow_node(pos, rect, &self.flow_camera, &self.flow_layout))
+            .filter(|&idx| idx < self.nodes.len());
 
         if response.dragged_by(PointerButton::Primary) || response.dragged_by(PointerButton::Middle) {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -4175,14 +4211,15 @@ impl GraphViewerApp {
         } else if response.clicked() {
             if let Some(hit) = self.hovered_node {
                 if let Some(from_id) = self.picking_path_from.take() {
-                    let to_id = self.nodes[hit].id.clone();
-                    if to_id != from_id {
-                        self.bridge.request(DataRequest::LoadPath {
-                            from_id,
-                            to_id,
-                            max_depth: 6,
-                            seq: self.request_seq,
-                        });
+                    if let Some(to_id) = self.nodes.get(hit).map(|node| node.id.clone()) {
+                        if to_id != from_id {
+                            self.bridge.request(DataRequest::LoadPath {
+                                from_id,
+                                to_id,
+                                max_depth: 6,
+                                seq: self.request_seq,
+                            });
+                        }
                     }
                 } else {
                     self.select_node_index(hit);
@@ -4287,12 +4324,49 @@ impl GraphViewerApp {
             ) else {
                 continue;
             };
-            let src_rect = self.flow_layout.nodes[si].rect;
-            let dst_rect = self.flow_layout.nodes[di].rect;
+            let (Some(src_node), Some(dst_node)) = (
+                self.flow_layout.nodes.get(si),
+                self.flow_layout.nodes.get(di),
+            ) else {
+                continue;
+            };
+            let src_rect = src_node.rect;
+            let dst_rect = dst_node.rect;
 
             let is_path_edge = self.active_path_edges.contains(&(edge.src, edge.dst));
             let is_focus_edge = focus_idx.is_some_and(|f| f == edge.src || f == edge.dst);
             let is_same_layer = edge.class == FlowEdgeClass::SameLayer;
+
+            let (p0, p1, p2, p3) = if edge.is_back_edge {
+                let top_y = src_rect.min.y.min(dst_rect.min.y);
+                let dist = (src_rect.center().x - dst_rect.center().x).abs().max(80.0);
+                let lane = ((edge.src.wrapping_mul(31) ^ edge.dst.wrapping_mul(17)) % 3) as f32;
+                let arc_h = (32.0 + dist * 0.14).clamp(32.0, 140.0) + lane * 14.0;
+                let w0 = Pos2::new(src_rect.center().x, src_rect.min.y);
+                let w3 = Pos2::new(dst_rect.center().x, dst_rect.min.y);
+                let w1 = Pos2::new(w0.x, top_y - arc_h);
+                let w2 = Pos2::new(w3.x, top_y - arc_h);
+                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3))
+            } else if is_same_layer {
+                let w0 = Pos2::new(src_rect.max.x, src_rect.center().y);
+                let w3 = Pos2::new(dst_rect.max.x, dst_rect.center().y);
+                let bow = 58.0;
+                let w1 = Pos2::new(w0.x + bow, w0.y);
+                let w2 = Pos2::new(w3.x + bow, w3.y);
+                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3))
+            } else {
+                let w0 = Pos2::new(src_rect.max.x, src_rect.center().y);
+                let w3 = Pos2::new(dst_rect.min.x, dst_rect.center().y);
+                let dx = ((w3.x - w0.x) * 0.5).max(36.0);
+                let w1 = Pos2::new(w0.x + dx, w0.y);
+                let w2 = Pos2::new(w3.x - dx, w3.y);
+                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3))
+            };
+
+            let edge_bounds = Rect::from_points(&[p0, p1, p2, p3]).expand(24.0);
+            if !edge_bounds.intersects(rect) {
+                continue;
+            }
 
             let (color, stroke_w) = if is_path_edge {
                 (Color32::from_rgb(244, 162, 97), 2.4)
@@ -4311,56 +4385,35 @@ impl GraphViewerApp {
                 (bright_edge_color(edge.kind).gamma_multiply(0.72), 1.25)
             };
 
-            let (p0, p1, p2, p3, pts) = if edge.is_back_edge {
-                let top_y = src_rect.min.y.min(dst_rect.min.y);
-                let dist = (src_rect.center().x - dst_rect.center().x).abs().max(80.0);
-                let lane = ((edge.src.wrapping_mul(31) ^ edge.dst.wrapping_mul(17)) % 3) as f32;
-                let arc_h = (32.0 + dist * 0.14).clamp(32.0, 140.0) + lane * 14.0;
-                let w0 = Pos2::new(src_rect.center().x, src_rect.min.y);
-                let w3 = Pos2::new(dst_rect.center().x, dst_rect.min.y);
-                let w1 = Pos2::new(w0.x, top_y - arc_h);
-                let w2 = Pos2::new(w3.x, top_y - arc_h);
-                let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 18);
-                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
-            } else if is_same_layer {
-                let w0 = Pos2::new(src_rect.max.x, src_rect.center().y);
-                let w3 = Pos2::new(dst_rect.max.x, dst_rect.center().y);
-                let bow = 58.0;
-                let w1 = Pos2::new(w0.x + bow, w0.y);
-                let w2 = Pos2::new(w3.x + bow, w3.y);
-                let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 18);
-                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
+            let approx_len = (p1 - p0).length() + (p2 - p1).length() + (p3 - p2).length();
+            let segments = ((approx_len / 36.0).ceil() as usize).clamp(6, 18);
+            let pts = sample_cubic_bezier(p0, p1, p2, p3, segments);
+            let arrow_dir = if pts.len() >= 2 {
+                let dir = (pts[pts.len() - 1] - pts[pts.len() - 2]).normalized();
+                dir.is_finite().then(|| (pts[pts.len() - 1], dir))
             } else {
-                let w0 = Pos2::new(src_rect.max.x, src_rect.center().y);
-                let w3 = Pos2::new(dst_rect.min.x, dst_rect.center().y);
-                let dx = ((w3.x - w0.x) * 0.5).max(36.0);
-                let w1 = Pos2::new(w0.x + dx, w0.y);
-                let w2 = Pos2::new(w3.x - dx, w3.y);
-                let pts = sample_cubic_bezier(to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), 16);
-                (to_screen(w0), to_screen(w1), to_screen(w2), to_screen(w3), pts)
+                None
             };
 
+            let stroke = Stroke::new(stroke_w, color);
             if edge.is_back_edge {
-                paint_dashed_polyline(painter, &pts, Stroke::new(stroke_w, color), 6.0 * zoom, 4.0 * zoom);
+                let dash = (6.0 * zoom).clamp(3.0, 20.0);
+                let gap = (4.0 * zoom).clamp(2.0, 14.0);
+                paint_dashed_polyline(painter, &pts, stroke, dash, gap);
             } else {
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(stroke_w, color)));
+                painter.add(egui::Shape::line(pts, stroke));
             }
 
-            if pts.len() >= 2 {
-                let tip = pts[pts.len() - 1];
-                let prev = pts[pts.len() - 2];
-                let dir = (tip - prev).normalized();
-                if dir.is_finite() {
-                    let perp = Vec2::new(-dir.y, dir.x);
-                    let arrow_len = (6.5 * zoom.clamp(0.65, 1.2)).max(4.5);
-                    let arrow_w = arrow_len * 0.58;
-                    let base = tip - dir * arrow_len;
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![tip, base + perp * arrow_w, base - perp * arrow_w],
-                        color,
-                        Stroke::NONE,
-                    ));
-                }
+            if let Some((tip, dir)) = arrow_dir {
+                let perp = Vec2::new(-dir.y, dir.x);
+                let arrow_len = (6.5 * zoom.clamp(0.65, 1.2)).max(4.5);
+                let arrow_w = arrow_len * 0.58;
+                let base = tip - dir * arrow_len;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, base + perp * arrow_w, base - perp * arrow_w],
+                    color,
+                    Stroke::NONE,
+                ));
             }
 
             if (is_focus_edge || is_path_edge || (zoom >= 0.85 && self.flow_layout.edges.len() <= 45))
@@ -4403,7 +4456,9 @@ impl GraphViewerApp {
                 continue;
             }
 
-            let node = &self.nodes[fn_node.idx];
+            let Some(node) = self.nodes.get(fn_node.idx) else {
+                continue;
+            };
             let is_sel = self.selected_node == Some(fn_node.idx);
             let is_hov = self.hovered_node == Some(fn_node.idx);
             let is_path = self.active_path_nodes.contains(&node.id);
@@ -4454,8 +4509,8 @@ impl GraphViewerApp {
             }
 
             if zoom >= 0.34 {
-                let name_sz = (12.0 * zoom).clamp(8.5, 13.5);
-                let sub_sz = (9.5 * zoom).clamp(7.0, 10.5);
+                let name_sz = (12.0 * zoom).clamp(8.5, 13.5).round().clamp(8.5, 13.5);
+                let sub_sz = (9.5 * zoom).clamp(7.0, 10.5).round().clamp(7.0, 10.5);
                 let max_chars = if card.width() >= 150.0 { 22 } else { 16 };
                 let title = truncate_chars(node_label_text(node), max_chars);
                 let text_col = if dimmed {
@@ -5418,6 +5473,209 @@ pub fn extract_signature_params(sig: &str) -> Vec<String> {
     params
 }
 
+fn clip_segment_to_rect(a: Pos2, b: Pos2, clip: Rect) -> Option<(f32, f32)> {
+    if !clip.is_positive() {
+        return None;
+    }
+    let delta = b - a;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-delta.x, a.x - clip.min.x),
+        (delta.x, clip.max.x - a.x),
+        (-delta.y, a.y - clip.min.y),
+        (delta.y, clip.max.y - a.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let r = q / p;
+        if p < 0.0 {
+            if r > t1 {
+                return None;
+            }
+            if r > t0 {
+                t0 = r;
+            }
+        } else {
+            if r < t0 {
+                return None;
+            }
+            if r < t1 {
+                t1 = r;
+            }
+        }
+    }
+    (t0.is_finite() && t1.is_finite() && t0 <= t1).then_some((t0, t1))
+}
+
+fn advance_dash_phase(
+    in_dash: &mut bool,
+    phase_remaining: &mut f32,
+    mut dist: f32,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    if !dist.is_finite() || dist <= 0.0 {
+        return;
+    }
+    if dist < *phase_remaining {
+        *phase_remaining -= dist;
+        return;
+    }
+    dist -= *phase_remaining;
+    *in_dash = !*in_dash;
+    let period = dash_len + gap_len;
+    if dist >= period {
+        let cycles = (dist / period).floor();
+        let rem = dist - cycles * period;
+        dist = if rem > 0.0 { rem } else { 0.0 };
+    }
+    let cur_len = if *in_dash { dash_len } else { gap_len };
+    if dist >= cur_len {
+        dist -= cur_len;
+        *in_dash = !*in_dash;
+        let next_len = if *in_dash { dash_len } else { gap_len };
+        *phase_remaining = (next_len - dist).max(1e-4);
+    } else {
+        *phase_remaining = (cur_len - dist).max(1e-4);
+    }
+}
+
+fn walk_dashed_polyline(
+    pts: &[Pos2],
+    dash_len: f32,
+    gap_len: f32,
+    clip: Option<Rect>,
+    mut emit: impl FnMut(Pos2, Pos2),
+) {
+    if pts.len() < 2
+        || !dash_len.is_finite()
+        || dash_len <= 0.0
+        || !gap_len.is_finite()
+        || gap_len < 0.0
+    {
+        return;
+    }
+    if gap_len <= 0.0 {
+        for pair in pts.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let delta = b - a;
+            if !(delta.length() > 0.0001) {
+                continue;
+            }
+            if let Some(clip_rect) = clip {
+                if let Some((t0, t1)) = clip_segment_to_rect(a, b, clip_rect) {
+                    if t1 > t0 {
+                        emit(a + delta * t0, a + delta * t1);
+                    }
+                }
+            } else {
+                emit(a, b);
+            }
+        }
+        return;
+    }
+
+    let mut in_dash = true;
+    let mut phase_remaining = dash_len;
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let delta = b - a;
+        let seg_len = delta.length();
+        if !seg_len.is_finite() || seg_len <= 0.0001 {
+            continue;
+        }
+        let (local_start, local_end) = if let Some(clip_rect) = clip {
+            let Some((t0, t1)) = clip_segment_to_rect(a, b, clip_rect) else {
+                advance_dash_phase(
+                    &mut in_dash,
+                    &mut phase_remaining,
+                    seg_len,
+                    dash_len,
+                    gap_len,
+                );
+                continue;
+            };
+            let start = (t0.clamp(0.0, 1.0) * seg_len).max(0.0);
+            let end = (t1.clamp(0.0, 1.0) * seg_len).min(seg_len);
+            if end <= start {
+                advance_dash_phase(
+                    &mut in_dash,
+                    &mut phase_remaining,
+                    seg_len,
+                    dash_len,
+                    gap_len,
+                );
+                continue;
+            }
+            (start, end)
+        } else {
+            (0.0, seg_len)
+        };
+
+        if local_start > 0.0 {
+            advance_dash_phase(
+                &mut in_dash,
+                &mut phase_remaining,
+                local_start,
+                dash_len,
+                gap_len,
+            );
+        }
+        let dir = delta / seg_len;
+        let mut local = local_start;
+        while local < local_end {
+            let left = local_end - local;
+            if left <= 0.0 {
+                break;
+            }
+            let step = phase_remaining.min(left);
+            let next_local = local + step;
+            if next_local <= local {
+                break;
+            }
+            if in_dash {
+                emit(a + dir * local, a + dir * next_local);
+            }
+            local = next_local;
+            phase_remaining -= step;
+            if phase_remaining <= 1e-4 {
+                in_dash = !in_dash;
+                phase_remaining = if in_dash { dash_len } else { gap_len };
+            }
+        }
+        let tail = seg_len - local_end;
+        if tail > 0.0 {
+            advance_dash_phase(
+                &mut in_dash,
+                &mut phase_remaining,
+                tail,
+                dash_len,
+                gap_len,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn dashed_polyline_segments(
+    pts: &[Pos2],
+    dash_len: f32,
+    gap_len: f32,
+) -> Vec<(Pos2, Pos2)> {
+    let mut segments = Vec::new();
+    walk_dashed_polyline(pts, dash_len, gap_len, None, |start, end| {
+        segments.push((start, end));
+    });
+    segments
+}
+
 fn paint_dashed_polyline(
     painter: &egui::Painter,
     pts: &[Pos2],
@@ -5425,39 +5683,87 @@ fn paint_dashed_polyline(
     dash_len: f32,
     gap_len: f32,
 ) {
-    if pts.len() < 2 || dash_len <= 0.0 || gap_len < 0.0 {
-        return;
-    }
-    let cycle = dash_len + gap_len;
-    let mut distance = 0.0f32;
-    for pair in pts.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let seg_len = (b - a).length();
-        if seg_len <= 0.0001 {
-            continue;
-        }
-        let dir = (b - a) / seg_len;
-        let mut local = 0.0f32;
-        while local < seg_len {
-            let phase = (distance + local) % cycle;
-            if phase < dash_len {
-                let remaining_dash = dash_len - phase;
-                let step = remaining_dash.min(seg_len - local);
-                painter.line_segment(
-                    [
-                        a + dir * local,
-                        a + dir * (local + step),
-                    ],
-                    stroke,
-                );
-                local += step;
-            } else {
-                let remaining_gap = cycle - phase;
-                local += remaining_gap.min(seg_len - local);
+    let clip = painter.clip_rect().expand(16.0);
+    walk_dashed_polyline(pts, dash_len, gap_len, Some(clip), |start, end| {
+        painter.line_segment([start, end], stroke);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashed_polyline_terminates_across_fractional_zooms() {
+        let pts = sample_cubic_bezier(
+            Pos2::new(48.0, 34.0),
+            Pos2::new(420.0, -260.0),
+            Pos2::new(880.0, 420.0),
+            Pos2::new(1210.0, 34.0),
+            18,
+        );
+        let total_len: f32 = pts.windows(2).map(|pair| (pair[1] - pair[0]).length()).sum();
+
+        for i in 0..4000 {
+            let zoom = 0.006 + i as f32 * 0.0011;
+            let dash = (6.0 * zoom).clamp(3.0, 20.0);
+            let gap = (4.0 * zoom).clamp(2.0, 14.0);
+            let segments = dashed_polyline_segments(&pts, dash, gap);
+            let max_segments =
+                (total_len / (dash + gap)).ceil() as usize + pts.len() + 2;
+            assert!(!segments.is_empty());
+            assert!(
+                segments.len() <= max_segments,
+                "zoom={zoom} dash={dash} gap={gap} segments={} max={max_segments}",
+                segments.len()
+            );
+            for (start, end) in segments {
+                assert!(start.x.is_finite() && start.y.is_finite());
+                assert!(end.x.is_finite() && end.y.is_finite());
             }
         }
-        distance += seg_len;
+
+        for i in 0..1000 {
+            let zoom = 0.4 + i as f32 * 0.0021;
+            let segments = dashed_polyline_segments(&pts, 6.0 * zoom, 4.0 * zoom);
+            assert!(!segments.is_empty());
+            assert!(segments.iter().all(|(start, end)| {
+                start.x.is_finite()
+                    && start.y.is_finite()
+                    && end.x.is_finite()
+                    && end.y.is_finite()
+            }));
+        }
+
+        assert!(dashed_polyline_segments(&[], 4.0, 2.0).is_empty());
+        let solid = dashed_polyline_segments(&pts, 4.0, 0.0);
+        assert_eq!(solid.len(), pts.len() - 1);
+    }
+
+    #[test]
+    fn dashed_polyline_clips_offscreen_parts_and_preserves_phase() {
+        let pts = [Pos2::new(0.0, 0.0), Pos2::new(100.0, 0.0), Pos2::new(100.0, 100.0)];
+        let clip = Rect::from_min_max(Pos2::new(90.0, 20.0), Pos2::new(110.0, 40.0));
+        let mut clipped = Vec::new();
+        walk_dashed_polyline(&pts, 10.0, 5.0, Some(clip), |start, end| {
+            clipped.push((start, end));
+        });
+        assert_eq!(clipped.len(), 2);
+        assert!((clipped[0].0.x - 100.0).abs() < 1e-3);
+        assert!((clipped[0].0.y - 20.0).abs() < 1e-3);
+        assert!((clipped[0].1.x - 100.0).abs() < 1e-3);
+        assert!((clipped[0].1.y - 30.0).abs() < 1e-3);
+        assert!((clipped[1].0.x - 100.0).abs() < 1e-3);
+        assert!((clipped[1].0.y - 35.0).abs() < 1e-3);
+        assert!((clipped[1].1.x - 100.0).abs() < 1e-3);
+        assert!((clipped[1].1.y - 40.0).abs() < 1e-3);
+
+        let far_clip = Rect::from_min_max(Pos2::new(-50.0, -50.0), Pos2::new(-40.0, -40.0));
+        let mut far_segments = Vec::new();
+        walk_dashed_polyline(&pts, 10.0, 5.0, Some(far_clip), |start, end| {
+            far_segments.push((start, end));
+        });
+        assert!(far_segments.is_empty());
     }
 }
 

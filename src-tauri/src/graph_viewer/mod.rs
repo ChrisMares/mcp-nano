@@ -174,6 +174,41 @@ mod tests {
         svc
     }
 
+    async fn build_cyclic_graph() -> GraphService {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let svc = GraphService::new(pool);
+
+        let exts = vec![
+            extract_file(
+                "cyclic-repo",
+                "src/a.ts",
+                Language::TypeScript,
+                "import { b } from './b';\nexport function a() { return b(); }",
+            ),
+            extract_file(
+                "cyclic-repo",
+                "src/b.ts",
+                Language::TypeScript,
+                "import { c } from './c';\nexport function b() { return c(); }",
+            ),
+            extract_file(
+                "cyclic-repo",
+                "src/c.ts",
+                Language::TypeScript,
+                "import { a } from './a';\nexport function c() { return a(); }",
+            ),
+        ];
+        svc.index_repo_extractions("cyclic-repo", &exts)
+            .await
+            .unwrap();
+        svc
+    }
+
     fn wait_for_idle(harness: &mut Harness<'_, GraphViewerApp>) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while harness.state().loading && Instant::now() < deadline {
@@ -454,13 +489,27 @@ mod tests {
         assert_eq!(harness.state().visible_node_count(), 3);
         assert_eq!(harness.state().visible_edge_count(), 2);
 
-        // Verify Hottest Nodes click selects node, expands its accordion, and Copy Info button exists!
+        // Verify Hottest Nodes click selects node without expanding; only the caret expands it.
         let hottest_file = harness.state().top_degree_node_id().unwrap();
         harness.get_by_label("Header.tsx").click();
         harness.run_steps(2);
         assert_eq!(harness.state().selected_node_id(), Some(hottest_file.as_str()));
-        assert!(harness.state().expanded_hot_node.is_some());
+        assert!(harness.state().expanded_hot_node.is_none());
         assert_eq!(harness.state().filters.depth, 1);
+
+        harness
+            .get_all_by_role_and_label(eframe::egui::accesskit::Role::Button, ">")
+            .next()
+            .unwrap()
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().expanded_hot_node.is_some());
+
+        harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Button, "v")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().expanded_hot_node.is_none());
 
         // Verify Copy Info button at top of right inspector works without panicking.
         harness.get_by_label("Copy Info").click();
@@ -1393,5 +1442,69 @@ mod tests {
         harness.step();
         wait_for_idle(&mut harness);
         assert_eq!(harness.state().canvas_mode, super::app::CanvasMode::Graph);
+    }
+
+    #[test]
+    fn graph_viewer_flow_mode_with_cycle_and_uncovered_selection_is_safe() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .unwrap(),
+        );
+        let svc = rt.block_on(build_cyclic_graph());
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let app = GraphViewerApp::new(bridge, None, Some("cyclic-repo".into()), None, false);
+
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1280.0, 820.0))
+            .build_ui_state(|ui, app: &mut GraphViewerApp| app.render_ui(ui), app);
+
+        wait_for_idle(&mut harness);
+        harness.state_mut().filters.hide_unconnected = false;
+        harness.step();
+        harness.state_mut().set_node_limit(1);
+        harness.step();
+        wait_for_idle(&mut harness);
+        assert_eq!(harness.state().node_count(), 1);
+        assert_eq!(harness.state().visible_node_count(), 1);
+
+        let top_id = harness.state().top_degree_node_id().unwrap();
+        assert!(harness.state_mut().select_node_by_id(&top_id));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while harness.state().uncovered_count == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+            harness.step();
+        }
+        harness.run_steps(2);
+        assert!(harness.state().uncovered_count >= 1);
+
+        harness.get_by_label("Flow").click();
+        harness.run_steps(4);
+        assert_eq!(harness.state().canvas_mode, super::app::CanvasMode::Flow);
+
+        let click_pos = eframe::egui::Pos2::new(880.0, 760.0);
+        harness
+            .input_mut()
+            .events
+            .push(eframe::egui::Event::PointerMoved(click_pos));
+        harness.input_mut().events.push(eframe::egui::Event::PointerButton {
+            pos: click_pos,
+            button: eframe::egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.input_mut().events.push(eframe::egui::Event::PointerButton {
+            pos: click_pos,
+            button: eframe::egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.run_steps(3);
+        assert!(harness.state().selected_node_id().is_none());
+        assert_eq!(harness.state().uncovered_count, 0);
     }
 }
