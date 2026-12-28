@@ -209,7 +209,7 @@ async fn run_loop(
     // Graceful shutdown: flag running rows as pending so the next launch can
     // pick them up, cancel per-job tokens so tasks stop early, and bound the
     // drain wait so exit cannot hang forever.
-    warn!(
+    info!(
         "worker shutting down: stopping {} inflight tasks",
         inflight.len()
     );

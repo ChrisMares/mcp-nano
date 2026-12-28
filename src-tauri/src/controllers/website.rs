@@ -58,9 +58,6 @@ pub async fn crawl_website(
     let depth = depth.unwrap_or(1).max(0) as usize;
     let same_domain = same_domain_only.unwrap_or(true);
     let render_js = render_javascript.unwrap_or(false);
-    info!(
-        "crawl_website: start url={url:?} depth={depth} same_domain_only={same_domain} render_javascript={render_js}"
-    );
     let crawl_id = crawl_state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let cancellation = CancellationToken::new();
     let previous = {
@@ -131,10 +128,6 @@ pub async fn crawl_website(
         format!("crawling {url}: {e:#}")
     })?;
     let count = urls.len() as i64;
-    info!(
-        "crawl_website: done url={url:?} urls={count} elapsed_ms={}",
-        started_at.elapsed().as_millis()
-    );
     Ok(CrawlResponse { urls, count })
 }
 

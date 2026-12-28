@@ -20,7 +20,7 @@ use qdrant_client::qdrant::{
 };
 use qdrant_client::Qdrant;
 use tauri::{AppHandle, Emitter, Manager};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -661,7 +661,6 @@ pub async fn init(app: AppHandle, http_port: u16, grpc_port: u16) -> Result<(), 
         s.http_port = Some(http_port);
         s.grpc_port = Some(grpc_port);
     });
-    info!("Qdrant initialization complete");
     Ok(())
 }
 
@@ -671,18 +670,18 @@ pub async fn wait_for_readyz(http_port: u16) -> Result<(), String> {
     for attempt in 0..MAX_RETRIES {
         match reqwest::get(&url).await {
             Ok(resp) if resp.status().is_success() => {
-                info!("Qdrant /readyz ok on port {http_port}");
+                debug!("Qdrant /readyz ok on port {http_port}");
                 return Ok(());
             }
             Ok(resp) => {
-                warn!(
+                debug!(
                     "Qdrant /readyz status {} (attempt {}/{MAX_RETRIES})",
                     resp.status(),
                     attempt + 1
                 );
             }
             Err(error) => {
-                warn!(
+                debug!(
                     "Qdrant /readyz not ready (attempt {}/{MAX_RETRIES}): {error}",
                     attempt + 1
                 );
@@ -736,12 +735,8 @@ pub async fn ensure_collections(client: &Qdrant) -> Result<(), String> {
         .into_iter()
         .map(|collection| collection.name)
         .collect();
-    info!("Qdrant collections found: {existing:?}");
-
     for name in COLLECTIONS {
-        if existing.iter().any(|collection| collection == name) {
-            info!("Collection '{name}' exists.");
-        } else {
+        if !existing.iter().any(|collection| collection == name) {
             client
                 .create_collection(hybrid_collection_builder(name, EMBEDDING_DIM))
                 .await
@@ -799,7 +794,7 @@ async fn ensure_payload_indexes(client: &Qdrant, collection: &str) -> Result<(),
         result.map_err(|error| {
             format!("failed to create index '{field}' on '{collection}': {error}")
         })?;
-        info!("Created index '{field}' on '{collection}' (tenant={is_tenant})");
+        debug!("Created index '{field}' on '{collection}' (tenant={is_tenant})");
     }
 
     Ok(())

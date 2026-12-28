@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use qdrant_client::qdrant::{Condition, Filter};
 use qdrant_client::Qdrant;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use tracing::{error, info, warn};
 
 use crate::services::graph::{
     EdgeKind, GraphEdge, GraphNode, GraphService, NodeDegreeSummary, NodeKind, NodeSortBy,
@@ -133,13 +134,27 @@ pub struct DataBridge {
     res_rx: Receiver<DataResponse>,
 }
 
+impl DataRequest {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::LoadRepos => "load_repos",
+            Self::LoadRepoCounts { .. } => "load_repo_counts",
+            Self::LoadFiltered { .. } => "load_filtered",
+            Self::LoadNeighborhood { .. } => "load_neighborhood",
+            Self::LoadPath { .. } => "load_path",
+            Self::LoadNodeDetails { .. } => "load_node_details",
+            Self::LoadNodeConnections { .. } => "load_node_connections",
+        }
+    }
+}
+
 impl DataBridge {
     pub fn spawn(
         runtime: Arc<tokio::runtime::Runtime>,
         graph: GraphService,
         qdrant: Option<QdrantService>,
         repaint_callback: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
+    ) -> Result<Self> {
         let (req_tx, req_rx) = mpsc::channel::<DataRequest>();
         let (res_tx, res_rx) = mpsc::channel::<DataResponse>();
 
@@ -151,7 +166,10 @@ impl DataBridge {
                     let next_req = if backlog.is_empty() {
                         match req_rx.recv() {
                             Ok(r) => r,
-                            Err(_) => break,
+                            Err(_) => {
+                                info!("graph-viewer data channel closed; stopping data thread");
+                                break;
+                            }
                         }
                     } else {
                         match backlog.pop_front() {
@@ -201,18 +219,34 @@ impl DataBridge {
                         next_req
                     };
 
-                    let resp = runtime.block_on(handle_request(&graph, qdrant.as_ref(), req));
-                    let _ = res_tx.send(resp);
+                    let label = req.label();
+                    let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        runtime.block_on(handle_request(&graph, qdrant.as_ref(), req))
+                    })) {
+                        Ok(resp) => resp,
+                        Err(payload) => {
+                            let msg = crate::logging::panic_payload_to_string(&*payload);
+                            error!("graph-viewer request {label} panicked: {msg}");
+                            DataResponse::Error(format!("Graph request {label} panicked: {msg}"))
+                        }
+                    };
+                    if res_tx.send(resp).is_err() {
+                        info!("graph-viewer response receiver closed; stopping data thread");
+                        break;
+                    }
                     repaint_callback();
                 }
             })
-            .expect("spawn graph-viewer-data thread");
+            .context("spawning graph-viewer-data thread")?;
 
-        Self { req_tx, res_rx }
+        Ok(Self { req_tx, res_rx })
     }
 
     pub fn request(&self, req: DataRequest) {
-        let _ = self.req_tx.send(req);
+        let label = req.label();
+        if let Err(error) = self.req_tx.send(req) {
+            error!("failed to queue graph request {label}: {error}");
+        }
     }
 
     pub fn try_recv(&self) -> Option<DataResponse> {
@@ -236,14 +270,16 @@ pub async fn open_readonly_graph(db_path: &Path) -> Result<GraphService> {
     Ok(GraphService::new(pool))
 }
 
-pub fn connect_optional_qdrant(grpc_port: Option<u16>) -> Option<QdrantService> {
-    let port = grpc_port?;
+pub fn connect_optional_qdrant(grpc_port: Option<u16>) -> Result<Option<QdrantService>> {
+    let Some(port) = grpc_port else {
+        return Ok(None);
+    };
     let url = format!("http://127.0.0.1:{port}");
-    Qdrant::from_url(&url)
+    let client = Qdrant::from_url(&url)
         .skip_compatibility_check()
         .build()
-        .ok()
-        .map(QdrantService::new)
+        .with_context(|| format!("building optional Qdrant client for {url}"))?;
+    Ok(Some(QdrantService::new(client)))
 }
 
 pub async fn handle_request(
@@ -254,7 +290,10 @@ pub async fn handle_request(
     match req {
         DataRequest::LoadRepos => match graph.list_repos().await {
             Ok(repos) => DataResponse::Repos(repos),
-            Err(e) => DataResponse::Error(format!("Failed to list repositories: {e:#}")),
+            Err(e) => {
+                error!("graph-viewer: failed to list repositories: {e:#}");
+                DataResponse::Error(format!("Failed to list repositories: {e:#}"))
+            }
         },
         DataRequest::LoadRepoCounts {
             repo,
@@ -298,18 +337,26 @@ pub async fn handle_request(
                         | EdgeKind::Returns => counts.extends += cnt,
                     }
                 }
-                if let Ok(paths) = graph.store().get_all_file_paths(&repo).await {
-                    let mut ext_map: HashMap<String, usize> = HashMap::new();
-                    for p in paths {
-                        *ext_map.entry(file_extension_label(&p)).or_insert(0) += 1;
+                match graph.store().get_all_file_paths(&repo).await {
+                    Ok(paths) => {
+                        let mut ext_map: HashMap<String, usize> = HashMap::new();
+                        for p in paths {
+                            *ext_map.entry(file_extension_label(&p)).or_insert(0) += 1;
+                        }
+                        let mut ext_list: Vec<(String, usize)> = ext_map.into_iter().collect();
+                        ext_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        counts.file_extensions = ext_list;
                     }
-                    let mut ext_list: Vec<(String, usize)> = ext_map.into_iter().collect();
-                    ext_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    counts.file_extensions = ext_list;
+                    Err(e) => {
+                        warn!("graph-viewer: failed to list file extensions repo={repo}: {e:#}");
+                    }
                 }
                 DataResponse::RepoCounts { repo, counts, seq }
             }
-            Err(e) => DataResponse::Error(format!("Failed to load category counts: {e:#}")),
+            Err(e) => {
+                error!("graph-viewer: failed to load category counts repo={repo}: {e:#}");
+                DataResponse::Error(format!("Failed to load category counts: {e:#}"))
+            }
         },
         DataRequest::LoadFiltered {
             repo,
@@ -350,10 +397,13 @@ pub async fn handle_request(
 
             match res {
                 Ok(mut subgraph) => {
-                    let _ = graph
+                    if let Err(e) = graph
                         .store()
                         .attach_semantics_to_map(&mut subgraph.nodes)
-                        .await;
+                        .await
+                    {
+                        warn!("graph-viewer: failed to attach semantics repo={repo}: {e:#}");
+                    }
                     let title = if trimmed.is_empty() {
                         repo.clone()
                     } else {
@@ -368,7 +418,12 @@ pub async fn handle_request(
                         seq,
                     }
                 }
-                Err(e) => DataResponse::Error(format!("Failed to load graph: {e:#}")),
+                Err(e) => {
+                    error!(
+                        "graph-viewer: failed to load graph repo={repo} query={trimmed:?}: {e:#}"
+                    );
+                    DataResponse::Error(format!("Failed to load graph: {e:#}"))
+                }
             }
         }
         DataRequest::LoadNeighborhood {
@@ -378,10 +433,13 @@ pub async fn handle_request(
             seq,
         } => match load_neighborhood(graph, &node_id, mode, depth).await {
             Ok((repo, title, mut subgraph)) => {
-                let _ = graph
+                if let Err(e) = graph
                     .store()
                     .attach_semantics_to_map(&mut subgraph.nodes)
-                    .await;
+                    .await
+                {
+                    warn!("graph-viewer: failed to attach semantics repo={repo} node={node_id}: {e:#}");
+                }
                 DataResponse::GraphLoaded {
                     repo,
                     title,
@@ -391,7 +449,10 @@ pub async fn handle_request(
                     seq,
                 }
             }
-            Err(e) => DataResponse::Error(format!("Failed to traverse node: {e:#}")),
+            Err(e) => {
+                error!("graph-viewer: failed to traverse node={node_id} mode={mode:?}: {e:#}");
+                DataResponse::Error(format!("Failed to traverse node: {e:#}"))
+            }
         },
         DataRequest::LoadPath {
             from_id,
@@ -420,24 +481,43 @@ pub async fn handle_request(
                 extra_nodes: Vec::new(),
                 seq,
             },
-            Err(e) => DataResponse::Error(format!("Shortest path failed: {e:#}")),
+            Err(e) => {
+                error!("graph-viewer: shortest path failed from={from_id} to={to_id}: {e:#}");
+                DataResponse::Error(format!("Shortest path failed: {e:#}"))
+            }
         },
         DataRequest::LoadNodeDetails { node_id } => {
-            let degree = graph
-                .get_node_degree_summary(&node_id)
-                .await
-                .unwrap_or_default();
-            let node_opt = graph.get_node_by_id(&node_id).await.ok().flatten();
+            let degree = match graph.get_node_degree_summary(&node_id).await {
+                Ok(degree) => degree,
+                Err(e) => {
+                    warn!("graph-viewer: failed to load degree summary node={node_id}: {e:#}");
+                    NodeDegreeSummary::default()
+                }
+            };
+            let node_opt = match graph.get_node_by_id(&node_id).await {
+                Ok(node) => node,
+                Err(e) => {
+                    warn!("graph-viewer: failed to load node={node_id}: {e:#}");
+                    None
+                }
+            };
             let mut file_size_bytes = None;
             let mut file_symbol_count = None;
             let mut file_imports = Vec::new();
             if let Some(ref node) = node_opt {
-                if let Ok(Some(frec)) = graph
+                match graph
                     .get_file_record(&node.repo_name, &node.file_path)
                     .await
                 {
-                    file_size_bytes = Some(frec.size);
-                    file_symbol_count = Some(frec.node_count);
+                    Ok(Some(frec)) => {
+                        file_size_bytes = Some(frec.size);
+                        file_symbol_count = Some(frec.node_count);
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(
+                        "graph-viewer: failed to load file record node={node_id} path={}: {e:#}",
+                        node.file_path
+                    ),
                 }
                 if matches!(
                     node.kind,
@@ -450,21 +530,25 @@ pub async fn handle_request(
                         | NodeKind::TypeAlias
                         | NodeKind::Module
                 ) {
-                    if let Ok(deps) = graph
+                    match graph
                         .get_file_dependencies(&node.repo_name, &node.file_path)
                         .await
                     {
-                        file_imports = deps.into_iter().take(40).collect();
+                        Ok(deps) => file_imports = deps.into_iter().take(40).collect(),
+                        Err(e) => warn!(
+                            "graph-viewer: failed to load file dependencies node={node_id} path={}: {e:#}",
+                            node.file_path
+                        ),
                     }
                 }
             }
-            let children: Vec<GraphNode> = graph
-                .get_children(&node_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .take(40)
-                .collect();
+            let children: Vec<GraphNode> = match graph.get_children(&node_id).await {
+                Ok(children) => children.into_iter().take(40).collect(),
+                Err(e) => {
+                    warn!("graph-viewer: failed to load children node={node_id}: {e:#}");
+                    Vec::new()
+                }
+            };
             let mut code = fetch_node_code(qdrant, &node_id).await;
             if let Some(ref node) = node_opt {
                 if node.kind == NodeKind::File {
@@ -478,20 +562,25 @@ pub async fn handle_request(
                         }
                     }
                 } else if code.is_none() {
-                    if let Ok(ancestors) = graph.get_ancestors(&node_id).await {
-                        for anc in ancestors {
-                            if anc.kind == NodeKind::File {
-                                break;
+                    match graph.get_ancestors(&node_id).await {
+                        Ok(ancestors) => {
+                            for anc in ancestors {
+                                if anc.kind == NodeKind::File {
+                                    break;
+                                }
+                                if let Some(parent_code) = fetch_node_code(qdrant, &anc.id).await {
+                                    code = Some(format!(
+                                        "// Shown from enclosing {} {}\n{}",
+                                        anc.kind.as_str(),
+                                        anc.name,
+                                        parent_code
+                                    ));
+                                    break;
+                                }
                             }
-                            if let Some(parent_code) = fetch_node_code(qdrant, &anc.id).await {
-                                code = Some(format!(
-                                    "// Shown from enclosing {} {}\n{}",
-                                    anc.kind.as_str(),
-                                    anc.name,
-                                    parent_code
-                                ));
-                                break;
-                            }
+                        }
+                        Err(e) => {
+                            warn!("graph-viewer: failed to load ancestors node={node_id}: {e:#}")
                         }
                     }
                 }
@@ -551,7 +640,10 @@ pub async fn handle_request(
                     }
                 }
             }
-            Err(e) => DataResponse::Error(format!("Failed to load node connections: {e:#}")),
+            Err(e) => {
+                error!("graph-viewer: failed to load connections node={node_id}: {e:#}");
+                DataResponse::Error(format!("Failed to load node connections: {e:#}"))
+            }
         },
     }
 }
@@ -660,9 +752,7 @@ pub fn fuzzy_match_node(query: &str, node: &GraphNode) -> Option<i32> {
             }
         } else {
             if let Some(qn_lower) = qname_lower.as_deref() {
-                if let Some(s) =
-                    fuzzy_score_lower(tok, &node.qualified_name, qn_lower)
-                {
+                if let Some(s) = fuzzy_score_lower(tok, &node.qualified_name, qn_lower) {
                     best = Some(best.map_or(s + 120, |cur| cur.max(s + 120)));
                 }
             }
@@ -830,7 +920,10 @@ async fn load_neighborhood(
         )
         .await?;
 
-    if matches!(mode, DrillMode::Isolate) && subgraph.nodes.len() <= 1 && root.kind == NodeKind::File {
+    if matches!(mode, DrillMode::Isolate)
+        && subgraph.nodes.len() <= 1
+        && root.kind == NodeKind::File
+    {
         let remaining = NEIGHBORHOOD_NODE_LIMIT.saturating_sub(subgraph.nodes.len());
         let children = graph.get_children(node_id).await?;
         for child in children.into_iter().take(remaining) {
@@ -865,10 +958,16 @@ fn merge_edges(existing: &mut Vec<GraphEdge>, extra: Vec<GraphEdge>) {
 async fn fetch_node_code(qdrant: Option<&QdrantService>, node_id: &str) -> Option<String> {
     let qdrant = qdrant?;
     let filter = Filter::must([Condition::matches("node_id", node_id.to_string())]);
-    let raw = qdrant
+    let raw = match qdrant
         .scroll_items_ordered(CODE_COLLECTION, filter, 6, "chunk_index")
         .await
-        .ok()?;
+    {
+        Ok(raw) => raw,
+        Err(e) => {
+            warn!("graph-viewer: code lookup failed node={node_id}: {e:#}");
+            return None;
+        }
+    };
     let docs = raw.documents.first()?;
     let metas = raw.metadatas.first()?;
     let mut chunks: Vec<(i64, String)> = Vec::new();
@@ -962,7 +1061,12 @@ mod tests {
 
     #[test]
     fn fuzzy_match_handles_prefix_subsequence_and_rejects_cross_segment_noise() {
-        let llama_file = sample_node(NodeKind::File, "llama.cpp", "src/llama.cpp", "src/llama.cpp");
+        let llama_file = sample_node(
+            NodeKind::File,
+            "llama.cpp",
+            "src/llama.cpp",
+            "src/llama.cpp",
+        );
         let llama_model = sample_node(
             NodeKind::Class,
             "LlamaModel",
@@ -988,7 +1092,12 @@ mod tests {
 
         // Turkish dotted capital I (`İ`) expands to two chars on `.to_lowercase()`;
         // must not panic when computing camelCase/separator boundaries.
-        let unicode_node = sample_node(NodeKind::Class, "İstanbulService", "İstanbulService", "src/İstanbul.ts");
+        let unicode_node = sample_node(
+            NodeKind::Class,
+            "İstanbulService",
+            "İstanbulService",
+            "src/İstanbul.ts",
+        );
         let _ = fuzzy_match_node("service", &unicode_node);
         assert!(fuzzy_match_node("istanbul", &unicode_node).is_some());
     }

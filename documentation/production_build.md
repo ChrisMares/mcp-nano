@@ -356,8 +356,10 @@ com.mcpquick.mcp-nano/
 ├── uploads/                    # copies of ingested zips/files for jobs
 │   └── <job_uuid>_<filename>
 ├── logs/
-│   ├── mcp-nano.log            # release rotating logs (flexi_logger)
-│   ├── mcp-nano-debug.log      # debug builds
+│   ├── mcp-nano_rCURRENT.log   # active rotating app log (flexi_logger)
+│   ├── mcp-nano_r00000.log     # rotated app log copies (up to 3 kept)
+│   ├── graph-viewer.log        # native Code Graph viewer process log
+│   ├── graph-viewer.log.1      # previous graph viewer log after rotation
 │   ├── qdrant-sidecar.log      # Qdrant stdout/stderr
 │   ├── ingest-current.txt      # last ingestion breadcrumb
 │   └── last-panic.log          # panic dumps
@@ -491,4 +493,4 @@ Check logs:
 - Linux: `~/.local/share/com.mcpquick.mcp-nano/logs/`
 - Windows: `%LOCALAPPDATA%\com.mcpquick.mcp-nano\logs\`
 
-Especially `qdrant-sidecar.log` and `mcp-nano.log` / `mcp-nano-debug.log`.
+Especially `mcp-nano_rCURRENT.log`, `graph-viewer.log`, and `qdrant-sidecar.log`.

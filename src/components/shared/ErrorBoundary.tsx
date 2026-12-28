@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { btnPrimary } from "@/styles/classes";
+import { logFrontendError } from "@/utils/apicalls";
 
 interface Props {
   children: ReactNode;
@@ -18,6 +19,10 @@ class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("Uncaught render error", error, info);
+    void logFrontendError(String(error.stack ?? error.message ?? error), {
+      level: "error",
+      context: `React ErrorBoundary: ${info.componentStack ?? "unknown component"}`,
+    }).catch(() => {});
   }
 
   render() {

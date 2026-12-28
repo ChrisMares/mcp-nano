@@ -35,7 +35,7 @@ variables are honored at runtime:
 | --- | --- |
 | `MCP_NANO_DEVICE=cpu` | Force embedding inference onto the CPU. |
 | `WEBSITE_BROWSER_PATH` | Chromium-family browser used for JavaScript rendering (auto-detected otherwise). |
-| `RUST_LOG` | Log filter, e.g. `info,mcp_nano=debug`. |
+| `RUST_LOG` | Log filter override, e.g. `info,mcp_nano_lib=debug`. Defaults suppress noisy dependency INFO logs. |
 
 ## Run The Frontend
 

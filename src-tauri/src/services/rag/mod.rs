@@ -290,7 +290,7 @@ impl RagService {
             .await
             .map_err(|e| anyhow!("dense encode_query task failed: {e}"))?
             .context("encoding query")?;
-            info!(
+            debug!(
                 "RAG dense encode_query done device={device} dim={} elapsed_ms={}",
                 encoded.len(),
                 encode_start.elapsed().as_millis()
@@ -323,7 +323,7 @@ impl RagService {
             .await
             .with_context(|| format!("querying collection '{collection}'"))?;
         let results = vec_db_to_rag_results(&vec_result);
-        info!(
+        debug!(
             "RAG qdrant retrieve done collection={collection} candidates={} elapsed_ms={}",
             results.len(),
             retrieve_start.elapsed().as_millis()
@@ -357,7 +357,7 @@ impl RagService {
         let max_chars = docs.iter().map(|d| d.len()).max().unwrap_or(0);
         let batches = docs.len().div_ceil(RERANK_BATCH_SIZE.max(1));
         let start = Instant::now();
-        info!(
+        debug!(
             "RAG rerank begin device={device} docs={} batch_size={RERANK_BATCH_SIZE} batches={batches} total_chars={total_chars} max_doc_chars={max_chars} top={top}",
             docs.len()
         );
@@ -381,7 +381,7 @@ impl RagService {
             results.len()
         );
 
-        info!(
+        debug!(
             "RAG rerank done device={device} scores={} elapsed_ms={}",
             scores.len(),
             start.elapsed().as_millis()

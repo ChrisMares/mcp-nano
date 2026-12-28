@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tracing::info;
+use tracing::debug;
 
 use crate::models::response::ModelStatusResponse;
 use crate::services::embedders::dense::InferenceDevice;
@@ -62,10 +62,6 @@ impl EmbedderState {
             _ => dense.device().label(),
         }
         .to_string();
-        info!(
-            "Inference ready: dense={device_mode}, reranker={}",
-            reranker.device().label()
-        );
 
         let state = Self {
             dense,
@@ -91,7 +87,7 @@ impl EmbedderState {
     ) -> Result<(T, Option<String>)> {
         let mut failures = Vec::new();
         for &device in devices {
-            info!("Trying {role} on {}", device.label());
+            debug!("Trying {role} on {}", device.label());
             match load(device) {
                 Ok(model) => return Ok((model, None)),
                 Err(error) => {

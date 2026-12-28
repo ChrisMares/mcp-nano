@@ -107,3 +107,14 @@ export const openGraphViewer = (options?: {
     repo: options?.repo ?? null,
     nodeId: options?.nodeId ?? null,
   });
+
+
+export const logFrontendError = (
+  message: string,
+  options?: { level?: "error" | "warn" | "info" | "debug"; context?: string },
+) =>
+  invoke<void>("log_frontend_error", {
+    level: options?.level ?? "error",
+    message,
+    context: options?.context ?? null,
+  });

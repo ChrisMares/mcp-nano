@@ -308,7 +308,7 @@ fn load_spreadsheet(
 fn load_pdf(path: &Path, file_name: &str) -> anyhow::Result<Vec<DocumentChunk>> {
     if let Some(text) = try_pdftotext(path) {
         let chunks = pdf_page_chunks(file_name, text.split('\x0c').map(str::to_string));
-        tracing::info!(
+        tracing::debug!(
             "pdf extraction complete path={} extractor=pdftotext pages={} chars={}",
             path.display(),
             chunks.len(),
@@ -323,7 +323,7 @@ fn load_pdf(path: &Path, file_name: &str) -> anyhow::Result<Vec<DocumentChunk>> 
     let bytes = std::fs::read(path)?;
     let pages = extract_pdf_pages_fallback(&bytes)?;
     let chunks = pdf_numbered_page_chunks(file_name, pages);
-    tracing::info!(
+    tracing::debug!(
         "pdf extraction complete path={} extractor=pdf-extract pages={} chars={}",
         path.display(),
         chunks.len(),

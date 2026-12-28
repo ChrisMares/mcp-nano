@@ -9,6 +9,7 @@ use std::io::{self, BufRead};
 use std::sync::{mpsc, Arc, Mutex};
 
 use eframe::egui;
+use tracing::{error, info, warn};
 
 use self::app::GraphViewerApp;
 use self::data::{connect_optional_qdrant, open_readonly_graph, DataBridge};
@@ -16,19 +17,39 @@ use self::ipc::{parse_launch_args, ViewerCommand, ViewerLaunchArgs};
 
 pub use self::ipc::GRAPH_VIEWER_FLAG;
 
+fn log_startup_error(args: std::fmt::Arguments<'_>) {
+    if crate::logging::logging_active() {
+        error!("{args}");
+    } else {
+        eprintln!("[mcp-nano graph-viewer] {args}");
+    }
+}
+
 pub fn run_if_requested() -> Option<i32> {
     let parsed = parse_launch_args(std::env::args())?;
     let args = match parsed {
         Ok(a) => a,
         Err(msg) => {
-            eprintln!("[mcp-nano graph-viewer] {msg}");
+            log_startup_error(format_args!("invalid launch arguments: {msg}"));
             return Some(2);
         }
     };
+    if let Some(log_dir) = args.log_dir.as_deref() {
+        if let Err(error) = crate::logging::init_graph_viewer_logging(log_dir) {
+            eprintln!("[mcp-nano graph-viewer] failed to initialize log file: {error}");
+        }
+    }
     Some(run_viewer(args))
 }
 
 fn run_viewer(args: ViewerLaunchArgs) -> i32 {
+    info!(
+        "graph-viewer starting db={} qdrant_grpc={:?} repo={:?} node={:?}",
+        args.db_path.display(),
+        args.qdrant_grpc_port,
+        args.initial_repo,
+        args.initial_node_id
+    );
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -36,7 +57,7 @@ fn run_viewer(args: ViewerLaunchArgs) -> i32 {
     {
         Ok(rt) => Arc::new(rt),
         Err(e) => {
-            eprintln!("[mcp-nano graph-viewer] failed to start tokio runtime: {e}");
+            log_startup_error(format_args!("failed to start tokio runtime: {e}"));
             return 1;
         }
     };
@@ -44,14 +65,23 @@ fn run_viewer(args: ViewerLaunchArgs) -> i32 {
     let graph = match runtime.block_on(open_readonly_graph(&args.db_path)) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("[mcp-nano graph-viewer] {e:#}");
+            log_startup_error(format_args!(
+                "failed to open graph database {}: {e:#}",
+                args.db_path.display()
+            ));
             return 1;
         }
     };
 
     let qdrant = {
         let _guard = runtime.enter();
-        connect_optional_qdrant(args.qdrant_grpc_port)
+        match connect_optional_qdrant(args.qdrant_grpc_port) {
+            Ok(qdrant) => qdrant,
+            Err(error) => {
+                warn!("optional Qdrant connection unavailable; code snippets may be missing: {error:#}");
+                None
+            }
+        }
     };
     let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCommand>();
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -66,27 +96,50 @@ fn run_viewer(args: ViewerLaunchArgs) -> i32 {
     });
 
     let stdin_wake = Arc::clone(&wake_ui);
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("graph-viewer-stdin".into())
         .spawn(move || {
             let stdin = io::stdin();
-            for line in stdin.lock().lines().map_while(Result::ok) {
+            for line in stdin.lock().lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => {
+                        warn!("failed to read viewer command from stdin: {error}");
+                        break;
+                    }
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Ok(cmd) = ViewerCommand::from_json_line(&line) {
-                    let is_quit = matches!(cmd, ViewerCommand::Quit);
-                    let _ = cmd_tx.send(cmd);
-                    stdin_wake();
-                    if is_quit {
-                        break;
+                let cmd = match ViewerCommand::from_json_line(&line) {
+                    Ok(cmd) => cmd,
+                    Err(error) => {
+                        warn!("ignoring invalid viewer command: {error}");
+                        continue;
                     }
+                };
+                let is_quit = matches!(cmd, ViewerCommand::Quit);
+                if cmd_tx.send(cmd).is_err() {
+                    info!("viewer command receiver closed; stopping stdin reader");
+                    break;
+                }
+                stdin_wake();
+                if is_quit {
+                    break;
                 }
             }
         })
-        .ok();
+    {
+        warn!("failed to start graph-viewer stdin reader thread: {error}");
+    }
 
-    let bridge = DataBridge::spawn(runtime, graph, qdrant, wake_ui);
+    let bridge = match DataBridge::spawn(runtime, graph, qdrant, wake_ui) {
+        Ok(bridge) => bridge,
+        Err(error) => {
+            log_startup_error(format_args!("failed to start data bridge: {error:#}"));
+            return 1;
+        }
+    };
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -107,9 +160,23 @@ fn run_viewer(args: ViewerLaunchArgs) -> i32 {
                 *guard = Some(cc.egui_ctx.clone());
             }
             let use_gpu = if let Some(rs) = cc.wgpu_render_state.as_ref() {
-                renderer::init_wgpu_renderer(rs);
-                true
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    renderer::init_wgpu_renderer(rs);
+                })) {
+                    Ok(()) => {
+                        info!("graph-viewer using wgpu renderer");
+                        true
+                    }
+                    Err(payload) => {
+                        let msg = crate::logging::panic_payload_to_string(&*payload);
+                        error!(
+                            "wgpu renderer initialization failed; using egui fallback renderer: {msg}"
+                        );
+                        false
+                    }
+                }
             } else {
+                warn!("wgpu render state unavailable; using egui fallback renderer");
                 false
             };
             Ok(Box::new(GraphViewerApp::new(
@@ -121,9 +188,12 @@ fn run_viewer(args: ViewerLaunchArgs) -> i32 {
             )))
         }),
     ) {
-        Ok(()) => 0,
+        Ok(()) => {
+            info!("graph-viewer exited normally");
+            0
+        }
         Err(e) => {
-            eprintln!("[mcp-nano graph-viewer] eframe error: {e}");
+            log_startup_error(format_args!("eframe error: {e}"));
             1
         }
     }
@@ -228,7 +298,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(build_sample_graph());
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc.clone(), None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc.clone(), None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, None, None, None, false);
 
         let mut harness = Harness::builder()
@@ -397,7 +467,7 @@ mod tests {
             .id;
 
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let bridge = DataBridge::spawn(rt, svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(rt, svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, Some(cmd_rx), None, None, false);
 
         let mut harness = Harness::builder()
@@ -475,7 +545,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(build_sample_graph());
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, None, None, None, false);
 
         let mut harness = Harness::builder()
@@ -713,7 +783,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(super::data::open_readonly_graph(&db_path)).unwrap();
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(
             bridge,
             None,
@@ -934,7 +1004,7 @@ mod tests {
             svc
         });
 
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, None, Some("vis-repo".into()), None, false);
 
         let mut harness = Harness::builder()
@@ -1160,7 +1230,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(build_sample_graph());
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, None, Some("demo-repo".into()), None, false);
 
         let mut harness = Harness::builder()
@@ -1273,7 +1343,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(super::data::open_readonly_graph(&db_path)).unwrap();
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(
             bridge,
             None,
@@ -1409,7 +1479,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(build_sample_graph());
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, None, Some("demo-repo".into()), None, false);
 
         let mut harness = Harness::builder()
@@ -1454,7 +1524,7 @@ mod tests {
                 .unwrap(),
         );
         let svc = rt.block_on(build_cyclic_graph());
-        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {}));
+        let bridge = DataBridge::spawn(Arc::clone(&rt), svc, None, Arc::new(|| {})).expect("spawn data bridge");
         let app = GraphViewerApp::new(bridge, None, Some("cyclic-repo".into()), None, false);
 
         let mut harness = Harness::builder()

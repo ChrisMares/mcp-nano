@@ -29,6 +29,7 @@ impl ViewerCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerLaunchArgs {
     pub db_path: PathBuf,
+    pub log_dir: Option<PathBuf>,
     pub qdrant_grpc_port: Option<u16>,
     pub initial_repo: Option<String>,
     pub initial_node_id: Option<String>,
@@ -45,6 +46,7 @@ where
     }
 
     let mut db_path: Option<PathBuf> = None;
+    let mut log_dir: Option<PathBuf> = None;
     let mut qdrant_grpc_port: Option<u16> = None;
     let mut initial_repo: Option<String> = None;
     let mut initial_node_id: Option<String> = None;
@@ -64,6 +66,13 @@ where
             "--db" => {
                 if let Some(val) = next_arg(&items, &mut i) {
                     db_path = Some(PathBuf::from(val));
+                }
+            }
+            "--log-dir" => {
+                if let Some(val) = next_arg(&items, &mut i) {
+                    if !val.trim().is_empty() {
+                        log_dir = Some(PathBuf::from(val));
+                    }
                 }
             }
             "--qdrant-grpc" => {
@@ -101,6 +110,7 @@ where
 
     Some(Ok(ViewerLaunchArgs {
         db_path,
+        log_dir,
         qdrant_grpc_port,
         initial_repo,
         initial_node_id,
@@ -118,14 +128,8 @@ mod tests {
 
     #[test]
     fn missing_flag_value_does_not_swallow_next_flag() {
-        let parsed = parse_launch_args([
-            "mcp-nano",
-            "--graph-viewer",
-            "--db",
-            "--repo",
-            "my-repo",
-        ])
-        .unwrap();
+        let parsed =
+            parse_launch_args(["mcp-nano", "--graph-viewer", "--db", "--repo", "my-repo"]).unwrap();
         assert!(parsed.is_err());
     }
 
@@ -136,6 +140,8 @@ mod tests {
             "--graph-viewer",
             "--db",
             "/tmp/app.db",
+            "--log-dir",
+            "/tmp/logs",
             "--qdrant-grpc",
             "6334",
             "--repo",
@@ -147,6 +153,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(parsed.db_path, PathBuf::from("/tmp/app.db"));
+        assert_eq!(parsed.log_dir, Some(PathBuf::from("/tmp/logs")));
         assert_eq!(parsed.qdrant_grpc_port, Some(6334));
         assert_eq!(parsed.initial_repo.as_deref(), Some("llama.cpp-master"));
         assert_eq!(parsed.initial_node_id.as_deref(), Some("method:abc"));

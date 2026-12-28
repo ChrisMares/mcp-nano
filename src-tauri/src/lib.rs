@@ -1,6 +1,7 @@
 pub mod controllers;
 pub mod db;
 pub mod graph_viewer;
+pub mod logging;
 pub mod mcp;
 pub mod models;
 pub mod qdrant;
@@ -17,7 +18,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use controllers::{data, graph, jobs, mcpconfig, rag, website};
+use controllers::{data, frontend, graph, jobs, mcpconfig, rag, website};
 use mcp::{McpAppState, McpState};
 
 const STAGE_PENDING: u8 = 0;
@@ -93,293 +94,37 @@ fn embedders_stage(s: &StartupSignals) -> &watch::Sender<u8> {
     &s.embedders
 }
 
-// ---------------------------------------------------------------------------
-// Logging: debug builds → stderr + rotating file under app data `logs/`;
-//          release builds → async flexi_logger to file (unchanged).
-// ---------------------------------------------------------------------------
+pub use logging::{
+    log_dir, log_directory, log_size_bytes, panic_payload_to_string, write_ingest_breadcrumb,
+};
 
-/// Directory used for app logs and crash breadcrumbs. Set during `init_logging`.
-static LOG_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-pub fn log_dir() -> Option<&'static std::path::PathBuf> {
-    LOG_DIR.get()
-}
-
-pub fn log_directory(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path()
-        .app_local_data_dir()
-        .map(|path| path.join("logs"))
-        .map_err(|error| format!("failed to resolve log directory: {error}"))
-}
-
-pub fn log_size_bytes(app: &tauri::AppHandle) -> Option<u64> {
-    let entries = std::fs::read_dir(log_directory(app).ok()?).ok()?;
-    Some(
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.metadata().ok())
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.len())
-            .sum(),
-    )
-}
-
-/// Write a single-line breadcrumb that survives panics (flushed). Overwrites
-/// `logs/ingest-current.txt` so the last in-flight stage is always visible.
-pub fn write_ingest_breadcrumb(stage: &str, detail: &str) {
-    let Some(dir) = LOG_DIR.get() else {
-        return;
-    };
-    let path = dir.join("ingest-current.txt");
-    let line = format!(
-        "{}\t{}\t{}\n",
-        chrono_lite_now(),
-        stage,
-        detail.replace('\n', " ")
-    );
-    if let Ok(mut f) = std::fs::File::create(&path) {
-        use std::io::Write;
-        let _ = f.write_all(line.as_bytes());
-        let _ = f.flush();
-    }
-}
-
-fn chrono_lite_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
-}
-
-/// Extract a human-readable message from a `catch_unwind` panic payload.
-pub fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_string()
-    }
-}
-
-fn install_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".into());
-        let payload = panic_payload_to_string(info.payload());
-        let thread = std::thread::current();
-        let thread_name = thread.name().unwrap_or("<unnamed>");
-        let breadcrumb = LOG_DIR
-            .get()
-            .and_then(|d| std::fs::read_to_string(d.join("ingest-current.txt")).ok())
-            .unwrap_or_default();
-        let bt = std::backtrace::Backtrace::force_capture();
-        let dump = format!(
-            "=== mcp-nano panic ===\n\
-             time_unix={}\n\
-             thread={thread_name}\n\
-             location={location}\n\
-             payload={payload}\n\
-             ingest_breadcrumb:\n{breadcrumb}\n\
-             backtrace:\n{bt}\n",
-            chrono_lite_now()
-        );
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), dump.as_bytes());
-        if let Some(dir) = LOG_DIR.get() {
-            let path = dir.join("last-panic.log");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "{dump}");
-                let _ = f.flush();
-            }
-            // Also stamp the live breadcrumb so a paused debugger still leaves
-            // a clear "this was a panic" marker even before catch_unwind runs.
-            let panic_crumb = format!(
-                "{}\tpanic\tthread={thread_name} loc={location} payload={}\n",
-                chrono_lite_now(),
-                payload.replace('\n', " ")
-            );
-            if let Ok(mut f) = std::fs::File::create(dir.join("ingest-current.txt")) {
-                use std::io::Write;
-                let _ = f.write_all(panic_crumb.as_bytes());
-                let _ = f.flush();
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("mcp-nano-debug.log"))
-            {
-                use std::io::Write;
-                let _ = writeln!(
-                    f,
-                    "ERROR panic_hook: {location} | {payload} | crumb={breadcrumb}"
-                );
-                let _ = f.flush();
-            }
-        }
-        default_hook(info);
-    }));
-}
-
-#[cfg(debug_assertions)]
 fn init_logging(app: &tauri::AppHandle) {
-    use std::fs::OpenOptions;
-    use std::io::{self, Write};
-    use std::sync::{Arc, Mutex, OnceLock};
-    use tracing_subscriber::{fmt, EnvFilter};
-
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let log_level = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
-
-        let mut file_writer: Option<Arc<Mutex<std::fs::File>>> = None;
-        if let Ok(data_dir) = app.path().app_local_data_dir() {
-            let log_dir = data_dir.join("logs");
-            if std::fs::create_dir_all(&log_dir).is_ok() {
-                let _ = LOG_DIR.set(log_dir.clone());
-                let log_path = log_dir.join("mcp-nano-debug.log");
-                match OpenOptions::new().create(true).append(true).open(&log_path) {
-                    Ok(f) => {
-                        file_writer = Some(Arc::new(Mutex::new(f)));
-                        let _ = writeln!(
-                            io::stderr(),
-                            "[mcp-nano] debug log file: {} (level={log_level})",
-                            log_path.display()
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "[mcp-nano] failed to open debug log file: {e}"
-                        );
-                    }
-                }
-            }
-        }
-
-        install_panic_hook();
-
-        #[derive(Clone)]
-        struct TeeWriter {
-            file: Option<Arc<Mutex<std::fs::File>>>,
-        }
-
-        impl Write for TeeWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                let _ = io::stderr().write_all(buf);
-                if let Some(f) = &self.file {
-                    if let Ok(mut g) = f.lock() {
-                        let _ = g.write_all(buf);
-                    }
-                }
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                let _ = io::stderr().flush();
-                if let Some(f) = &self.file {
-                    if let Ok(mut g) = f.lock() {
-                        let _ = g.flush();
-                    }
-                }
-                Ok(())
-            }
-        }
-
-        let make = TeeWriter { file: file_writer };
-        fmt()
-            .with_env_filter(EnvFilter::new(&log_level))
-            .with_timer(fmt::time::SystemTime)
-            .with_writer(move || make.clone())
-            .with_ansi(false)
-            .init();
-        info!("logging initialized (debug, dual stderr+file)");
-    });
-}
-
-#[cfg(not(debug_assertions))]
-mod prod_logging {
-    use std::io::{IsTerminal, Write};
-    use std::sync::OnceLock;
-
-    use flexi_logger::{
-        Cleanup, Criterion, Duplicate, FileSpec, Logger, LoggerHandle, Naming, WriteMode,
-    };
-    use tauri::Manager;
-    use tracing::info;
-
-    /// Must outlive the process — dropping it shuts down `WriteMode::Async`.
-    static LOGGER_HANDLE: OnceLock<LoggerHandle> = OnceLock::new();
-
-    pub fn init(app: &tauri::AppHandle) {
-        if LOGGER_HANDLE.get().is_some() {
+    let log_dir = match log_directory(app) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("[mcp-nano] {error}\n").as_bytes(),
+            );
+            logging::install_app_panic_hook_fallback();
             return;
         }
-        if let Ok(data_dir) = app.path().app_local_data_dir() {
-            let log_dir = data_dir.join("logs");
-            if std::fs::create_dir_all(&log_dir).is_ok() {
-                let _ = crate::LOG_DIR.set(log_dir.clone());
-                crate::install_panic_hook();
-                match Logger::try_with_str("info")
-                    .unwrap()
-                    .panic_if_error_channel_is_broken(false)
-                    .log_to_file(
-                        FileSpec::default()
-                            .directory(&log_dir)
-                            .basename("mcp-nano")
-                            .suffix("log"),
-                    )
-                    .append()
-                    .rotate(
-                        Criterion::Size(5_000_000),
-                        Naming::Numbers,
-                        Cleanup::KeepLogFiles(3),
-                    )
-                    .write_mode(WriteMode::Async)
-                    .format_for_files(flexi_logger::detailed_format)
-                    .format_for_stderr(flexi_logger::detailed_format)
-                    .duplicate_to_stderr(if std::io::stderr().is_terminal() {
-                        Duplicate::Warn
-                    } else {
-                        Duplicate::None
-                    })
-                    .start()
-                {
-                    Ok(handle) => {
-                        let _ = LOGGER_HANDLE.set(handle);
-                        info!("Log directory: {}", log_dir.display());
-                    }
-                    Err(e) => {
-                        let _ = writeln!(std::io::stderr(), "Logger init failed: {e}");
-                    }
-                }
-                return;
-            }
+    };
+    match logging::init_app_logging(&log_dir) {
+        Ok(()) => {
+            info!(
+                "MCP Nano {} starting (logs: {})",
+                env!("CARGO_PKG_VERSION"),
+                log_dir.display()
+            );
         }
-        crate::install_panic_hook();
-        if let Ok(handle) = Logger::try_with_str("info")
-            .unwrap()
-            .panic_if_error_channel_is_broken(false)
-            .format_for_stderr(flexi_logger::detailed_format)
-            .duplicate_to_stderr(Duplicate::Info)
-            .start()
-        {
-            let _ = LOGGER_HANDLE.set(handle);
+        Err(error) => {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("[mcp-nano] logger init failed: {error}\n").as_bytes(),
+            );
         }
     }
-}
-
-#[cfg(not(debug_assertions))]
-fn init_logging(app: &tauri::AppHandle) {
-    prod_logging::init(app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -527,8 +272,9 @@ pub fn run() {
                                 let device_mode = state.device_mode().to_string();
                                 let model_statuses = state.model_statuses();
                                 info!(
-                                    "Embedder models loaded from {} using {device_mode}",
-                                    dir.display()
+                                    "Embedder models loaded from {}: dense={device_mode}, reranker={}",
+                                    dir.display(),
+                                    state.reranker.device().label()
                                 );
                                 app_handle.manage(Arc::new(state));
                                 qdrant::publish_status(&app_handle, |s| {
@@ -640,7 +386,6 @@ pub fn run() {
                             port,
                             cancel: cancel.child_token(),
                         });
-                        info!("MCP endpoint started on port {port}");
                     }
                     Err(e) => {
                         error!("MCP endpoint failed to start: {e}");
@@ -720,6 +465,7 @@ pub fn run() {
             website::clear_website_cache,
             website::embed_website,
             graph::open_graph_viewer,
+            frontend::log_frontend_error,
         ])
         .build(context)
         .expect("error while building tauri application")

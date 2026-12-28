@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use ort::inputs;
 use tokenizers::Tokenizer;
-use tracing::info;
+use tracing::debug;
 
 use super::dense::{
     build_bert_input_tensors, build_session, clamp_text_for_tokenize, inference_run_error,
@@ -116,7 +116,7 @@ impl RerankerModel {
             .map(|d| clamp_text_for_tokenize(d.as_ref()))
             .collect();
         let total_batches = pair_texts.len().div_ceil(batch_size.max(1));
-        info!(
+        debug!(
             "reranker start device={} docs={} batch_size={} batches={}",
             self.device.label(),
             documents.len(),
@@ -161,7 +161,7 @@ impl RerankerModel {
                     "token_type_ids" => token_type_ids,
                 })
                 .map_err(|error| inference_run_error(self.device, error))?;
-            info!(
+            tracing::debug!(
                 "reranker ORT run device={} batch={batch_idx}/{total_batches} size={batch} seq_len={seq_len} tokenize_ms={tokenize_ms} run_ms={}",
                 self.device.label(),
                 run_start.elapsed().as_millis()

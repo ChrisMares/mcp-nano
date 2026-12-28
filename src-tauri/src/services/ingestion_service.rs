@@ -316,7 +316,7 @@ impl IngestionService {
         let extract_dir = PathBuf::from(format!("{}_extracted", strip_zip_ext(&p.zip_path)));
         tokio::task::block_in_place(|| unzip_to(&p.zip_path, &extract_dir))
             .with_context(|| format!("unzipping {}", p.zip_path))?;
-        info!("extracted zip to {}", extract_dir.display());
+        debug!("extracted zip to {}", extract_dir.display());
         ensure_not_cancelled(&cancel)?;
         progress(20, Some("Zip extraction complete".to_string())).await;
 
@@ -351,7 +351,7 @@ impl IngestionService {
             if let Some(zf) = p.zip_filename.as_deref().filter(|s| !s.is_empty()) {
                 let default_name = repo_name_from_zip_filename(zf);
                 if !default_name.is_empty() {
-                    info!("process_zip_upload: defaulting repo_name to {default_name} from zip");
+                    debug!("process_zip_upload: defaulting repo_name to {default_name} from zip");
                     embedding_options.repo_name = Some(default_name);
                 }
             }
@@ -673,7 +673,7 @@ impl IngestionService {
     ) -> Result<String> {
         let task = "process_documents_upload";
         let p: ProcessDocParams = parse_params(params, task)?;
-        info!("{task}: path={} group={:?}", p.path, p.group);
+        debug!("{task}: path={} group={:?}", p.path, p.group);
         start_upload(task, &p.path, "document", &progress, &cancel).await?;
         let collection = p.collection.unwrap_or_else(|| "general".to_string());
         self.qdrant.ensure_collection(&collection).await?;
@@ -726,7 +726,7 @@ impl IngestionService {
     ) -> Result<String> {
         let task = "process_code_file_upload";
         let p: ProcessCodeFileParams = parse_params(params, task)?;
-        info!("{task}: path={} collection={}", p.path, p.collection);
+        debug!("{task}: path={} collection={}", p.path, p.collection);
         start_upload(task, &p.path, "code", &progress, &cancel).await?;
         self.qdrant.ensure_collection(&p.collection).await?;
         let delete_conditions = upload_conditions(
@@ -827,7 +827,7 @@ impl IngestionService {
         cancel: CancellationToken,
     ) -> Result<String> {
         let p: ProcessWebsiteParams = parse_params(params, "process_website_embed")?;
-        info!(
+        debug!(
             "process_website_embed: {} urls, group={}",
             p.urls.len(),
             p.group

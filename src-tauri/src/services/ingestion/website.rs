@@ -238,7 +238,7 @@ fn remove_order_key(cache: &mut HtmlCache, key: &str) {
 fn store_cached_page(url_str: &str, content_type: &str, response_url: &Url, body: &str) {
     if body.is_empty() || body.len() > MAX_CACHED_PAGE_BYTES {
         if body.len() > MAX_CACHED_PAGE_BYTES {
-            tracing::warn!(
+            tracing::debug!(
                 "crawl: cache skip url={url_str} bytes={} reason=too_large",
                 body.len()
             );
@@ -974,7 +974,7 @@ async fn fetch_http_page(
         .unwrap_or_default()
         .to_string();
     let response_url = resp.url().clone();
-    tracing::info!(
+    tracing::debug!(
         "crawl: fetch url={url_str} status={} content_type={content_type:?} final={response_url}",
         status.as_u16()
     );
@@ -1021,7 +1021,7 @@ async fn fetch_page(
     }
     match cancel_aware(render_page(url_str, browser), cancellation).await? {
         Ok(rendered) if !rendered.trim().is_empty() => {
-            tracing::info!("crawl: rendered url={url_str} bytes={}", rendered.len());
+            tracing::debug!("crawl: rendered url={url_str} bytes={}", rendered.len());
             let parsed = Url::parse(url_str).ok()?;
             return Some(("text/html".to_string(), parsed, rendered));
         }
@@ -1174,7 +1174,7 @@ async fn discover_sitemap_urls(
 
     urls.sort();
     urls.dedup();
-    tracing::info!(
+    tracing::debug!(
         "sitemap: discovered urls={} sitemaps={}",
         urls.len(),
         seen_sitemaps.len()
@@ -1352,7 +1352,7 @@ pub async fn crawl_website_with_options_and_cancellation(
         on_progress.as_ref(),
     )
     .await;
-    tracing::info!(
+    tracing::debug!(
         "crawl: sitemap discovery done url={} urls={}",
         start,
         sitemap_urls.len()
@@ -1385,7 +1385,7 @@ pub async fn crawl_website_with_options_and_cancellation(
     enqueue_sitemap_urls(&run, sitemap_urls).await;
 
     let concurrency = crawl_concurrency(render_javascript);
-    tracing::info!(
+    tracing::debug!(
         "crawl: queue start url={} concurrency={concurrency} max_pages={}",
         start,
         run.max_pages
@@ -1554,7 +1554,7 @@ async fn crawl_page(run: Arc<CrawlRun>, url_str: String, cur_depth: usize) {
         tracing::debug!("crawl: page skipped (cancelled) url={url_str}");
         return;
     }
-    tracing::info!("crawl: page start url={url_str} depth={cur_depth}");
+    tracing::debug!("crawl: page start url={url_str} depth={cur_depth}");
     let Some((content_type, response_url, body)) = fetch_page(
         &run.client,
         &url_str,
@@ -1563,13 +1563,13 @@ async fn crawl_page(run: Arc<CrawlRun>, url_str: String, cur_depth: usize) {
     )
     .await
     else {
-        tracing::info!("crawl: page failed url={url_str} depth={cur_depth}");
+        tracing::debug!("crawl: page failed url={url_str} depth={cur_depth}");
         return;
     };
     let document_base = resolve_document_base(&url_str, response_url);
     let result_key = canonical_url(&document_base);
     if !is_html_response(&content_type, &body) {
-        tracing::info!(
+        tracing::debug!(
             "crawl: page skipped url={url_str} content_type={content_type:?} bytes={} reason=not_html",
             body.len()
         );
@@ -1584,7 +1584,7 @@ async fn crawl_page(run: Arc<CrawlRun>, url_str: String, cur_depth: usize) {
         }
         results.len()
     };
-    tracing::info!(
+    tracing::debug!(
         "crawl: page done url={url_str} final={result_key} depth={cur_depth} bytes={} found_count={found_count}",
         body.len()
     );
@@ -1600,7 +1600,7 @@ async fn crawl_page(run: Arc<CrawlRun>, url_str: String, cur_depth: usize) {
         return;
     }
     let found = extract_page_links(&body, &document_base, run.same_domain_only, &run.start);
-    tracing::info!(
+    tracing::debug!(
         "crawl: links url={url_str} depth={cur_depth} found={}",
         found.len()
     );
@@ -2624,14 +2624,22 @@ mod tests {
         assert!(non_overlap.len() > 1);
         assert_eq!(non_overlap.concat(), text);
         for c in &non_overlap {
-            assert!(c.chars().count() <= 768 * 4, "chunk over target: {}", c.len());
+            assert!(
+                c.chars().count() <= 768 * 4,
+                "chunk over target: {}",
+                c.len()
+            );
         }
 
         let overlapped = simple_chunk(&text, 768, 50);
         assert!(overlapped.len() >= non_overlap.len());
         assert!(overlapped[0].ends_with(&overlapped[1][..50]));
         for c in &overlapped {
-            assert!(c.chars().count() <= 768 * 4, "chunk over target: {}", c.len());
+            assert!(
+                c.chars().count() <= 768 * 4,
+                "chunk over target: {}",
+                c.len()
+            );
         }
     }
 
