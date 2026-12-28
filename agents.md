@@ -182,11 +182,25 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 cargo test --manifest-path src-tauri/Cargo.toml --tests
 cargo test --manifest-path src-tauri/Cargo.toml --tests -- --ignored
+
+# Clippy (matches CI; run both before finishing Rust changes)
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --features cuda -- -D warnings
+
 npm run tauri dev
 ```
 
 - Run the focused checks affected by a change. Run both frontend and Rust checks
   for cross-boundary contract changes.
+- Always run both Clippy commands above before declaring Rust work complete;
+  `cargo test` and `cargo check` do not replace Clippy. CI runs Clippy with
+  `-D warnings` for both default features and `--features cuda`, and the CUDA
+  check must pass even on CPU-only machines. A PR previously failed CI because
+  local checks omitted Clippy: `clippy::neg_cmp_op_on_partial_ord` rejected the
+  float pattern `!(x > threshold)` (use an explicit `!x.is_finite() || x <=
+  threshold` check), and `clippy::items_after_test_module` required moving a
+  `#[cfg(test)] mod tests` block to the end of the file after all helper
+  functions.
 - Frontend tests live in `src/test/` (vitest). `tsconfig.json` excludes
   `src/test` from `tsc -b` type-checking, matching the pre-move behavior;
   several test files have latent type errors if that exclusion is ever

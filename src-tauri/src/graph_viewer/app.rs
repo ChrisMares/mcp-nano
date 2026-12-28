@@ -5565,7 +5565,8 @@ fn walk_dashed_polyline(
             let a = pair[0];
             let b = pair[1];
             let delta = b - a;
-            if !(delta.length() > 0.0001) {
+            let seg_len = delta.length();
+            if !seg_len.is_finite() || seg_len <= 0.0001 {
                 continue;
             }
             if let Some(clip_rect) = clip {
@@ -5687,84 +5688,6 @@ fn paint_dashed_polyline(
     walk_dashed_polyline(pts, dash_len, gap_len, Some(clip), |start, end| {
         painter.line_segment([start, end], stroke);
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dashed_polyline_terminates_across_fractional_zooms() {
-        let pts = sample_cubic_bezier(
-            Pos2::new(48.0, 34.0),
-            Pos2::new(420.0, -260.0),
-            Pos2::new(880.0, 420.0),
-            Pos2::new(1210.0, 34.0),
-            18,
-        );
-        let total_len: f32 = pts.windows(2).map(|pair| (pair[1] - pair[0]).length()).sum();
-
-        for i in 0..4000 {
-            let zoom = 0.006 + i as f32 * 0.0011;
-            let dash = (6.0 * zoom).clamp(3.0, 20.0);
-            let gap = (4.0 * zoom).clamp(2.0, 14.0);
-            let segments = dashed_polyline_segments(&pts, dash, gap);
-            let max_segments =
-                (total_len / (dash + gap)).ceil() as usize + pts.len() + 2;
-            assert!(!segments.is_empty());
-            assert!(
-                segments.len() <= max_segments,
-                "zoom={zoom} dash={dash} gap={gap} segments={} max={max_segments}",
-                segments.len()
-            );
-            for (start, end) in segments {
-                assert!(start.x.is_finite() && start.y.is_finite());
-                assert!(end.x.is_finite() && end.y.is_finite());
-            }
-        }
-
-        for i in 0..1000 {
-            let zoom = 0.4 + i as f32 * 0.0021;
-            let segments = dashed_polyline_segments(&pts, 6.0 * zoom, 4.0 * zoom);
-            assert!(!segments.is_empty());
-            assert!(segments.iter().all(|(start, end)| {
-                start.x.is_finite()
-                    && start.y.is_finite()
-                    && end.x.is_finite()
-                    && end.y.is_finite()
-            }));
-        }
-
-        assert!(dashed_polyline_segments(&[], 4.0, 2.0).is_empty());
-        let solid = dashed_polyline_segments(&pts, 4.0, 0.0);
-        assert_eq!(solid.len(), pts.len() - 1);
-    }
-
-    #[test]
-    fn dashed_polyline_clips_offscreen_parts_and_preserves_phase() {
-        let pts = [Pos2::new(0.0, 0.0), Pos2::new(100.0, 0.0), Pos2::new(100.0, 100.0)];
-        let clip = Rect::from_min_max(Pos2::new(90.0, 20.0), Pos2::new(110.0, 40.0));
-        let mut clipped = Vec::new();
-        walk_dashed_polyline(&pts, 10.0, 5.0, Some(clip), |start, end| {
-            clipped.push((start, end));
-        });
-        assert_eq!(clipped.len(), 2);
-        assert!((clipped[0].0.x - 100.0).abs() < 1e-3);
-        assert!((clipped[0].0.y - 20.0).abs() < 1e-3);
-        assert!((clipped[0].1.x - 100.0).abs() < 1e-3);
-        assert!((clipped[0].1.y - 30.0).abs() < 1e-3);
-        assert!((clipped[1].0.x - 100.0).abs() < 1e-3);
-        assert!((clipped[1].0.y - 35.0).abs() < 1e-3);
-        assert!((clipped[1].1.x - 100.0).abs() < 1e-3);
-        assert!((clipped[1].1.y - 40.0).abs() < 1e-3);
-
-        let far_clip = Rect::from_min_max(Pos2::new(-50.0, -50.0), Pos2::new(-40.0, -40.0));
-        let mut far_segments = Vec::new();
-        walk_dashed_polyline(&pts, 10.0, 5.0, Some(far_clip), |start, end| {
-            far_segments.push((start, end));
-        });
-        assert!(far_segments.is_empty());
-    }
 }
 
 fn paint_arrowhead(
@@ -6020,6 +5943,84 @@ fn node_health_summary(
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashed_polyline_terminates_across_fractional_zooms() {
+        let pts = sample_cubic_bezier(
+            Pos2::new(48.0, 34.0),
+            Pos2::new(420.0, -260.0),
+            Pos2::new(880.0, 420.0),
+            Pos2::new(1210.0, 34.0),
+            18,
+        );
+        let total_len: f32 = pts.windows(2).map(|pair| (pair[1] - pair[0]).length()).sum();
+
+        for i in 0..4000 {
+            let zoom = 0.006 + i as f32 * 0.0011;
+            let dash = (6.0 * zoom).clamp(3.0, 20.0);
+            let gap = (4.0 * zoom).clamp(2.0, 14.0);
+            let segments = dashed_polyline_segments(&pts, dash, gap);
+            let max_segments =
+                (total_len / (dash + gap)).ceil() as usize + pts.len() + 2;
+            assert!(!segments.is_empty());
+            assert!(
+                segments.len() <= max_segments,
+                "zoom={zoom} dash={dash} gap={gap} segments={} max={max_segments}",
+                segments.len()
+            );
+            for (start, end) in segments {
+                assert!(start.x.is_finite() && start.y.is_finite());
+                assert!(end.x.is_finite() && end.y.is_finite());
+            }
+        }
+
+        for i in 0..1000 {
+            let zoom = 0.4 + i as f32 * 0.0021;
+            let segments = dashed_polyline_segments(&pts, 6.0 * zoom, 4.0 * zoom);
+            assert!(!segments.is_empty());
+            assert!(segments.iter().all(|(start, end)| {
+                start.x.is_finite()
+                    && start.y.is_finite()
+                    && end.x.is_finite()
+                    && end.y.is_finite()
+            }));
+        }
+
+        assert!(dashed_polyline_segments(&[], 4.0, 2.0).is_empty());
+        let solid = dashed_polyline_segments(&pts, 4.0, 0.0);
+        assert_eq!(solid.len(), pts.len() - 1);
+    }
+
+    #[test]
+    fn dashed_polyline_clips_offscreen_parts_and_preserves_phase() {
+        let pts = [Pos2::new(0.0, 0.0), Pos2::new(100.0, 0.0), Pos2::new(100.0, 100.0)];
+        let clip = Rect::from_min_max(Pos2::new(90.0, 20.0), Pos2::new(110.0, 40.0));
+        let mut clipped = Vec::new();
+        walk_dashed_polyline(&pts, 10.0, 5.0, Some(clip), |start, end| {
+            clipped.push((start, end));
+        });
+        assert_eq!(clipped.len(), 2);
+        assert!((clipped[0].0.x - 100.0).abs() < 1e-3);
+        assert!((clipped[0].0.y - 20.0).abs() < 1e-3);
+        assert!((clipped[0].1.x - 100.0).abs() < 1e-3);
+        assert!((clipped[0].1.y - 30.0).abs() < 1e-3);
+        assert!((clipped[1].0.x - 100.0).abs() < 1e-3);
+        assert!((clipped[1].0.y - 35.0).abs() < 1e-3);
+        assert!((clipped[1].1.x - 100.0).abs() < 1e-3);
+        assert!((clipped[1].1.y - 40.0).abs() < 1e-3);
+
+        let far_clip = Rect::from_min_max(Pos2::new(-50.0, -50.0), Pos2::new(-40.0, -40.0));
+        let mut far_segments = Vec::new();
+        walk_dashed_polyline(&pts, 10.0, 5.0, Some(far_clip), |start, end| {
+            far_segments.push((start, end));
+        });
+        assert!(far_segments.is_empty());
     }
 }
 
